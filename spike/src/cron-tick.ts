@@ -48,7 +48,13 @@ function finish(summary: Json, exitCode: number): never {
 /** The database part of the stdout line: whether it worked and the error's code, never its text. */
 function dbForOutput(db: Json): Json {
   const error = db.error as { code?: unknown } | string | undefined;
-  return { configured: db.configured === true, ok: db.ok === true, ...(error ? { errorCode: typeof error === 'object' && typeof error.code === 'string' ? error.code : 'error' } : {}) };
+  return {
+    configured: db.configured === true,
+    ok: db.ok === true,
+    ...(typeof db.lockHeldToEnd === 'boolean' ? { lockHeldToEnd: db.lockHeldToEnd } : {}),
+    ...(typeof db.lostAfterSeconds === 'number' ? { lostAfterSeconds: db.lostAfterSeconds } : {}),
+    ...(error ? { errorCode: typeof error === 'object' && typeof error.code === 'string' ? error.code : 'connection closed or other error without a code' } : {}),
+  };
 }
 
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
@@ -97,6 +103,7 @@ async function main(): Promise<void> {
 
   // Wake every 5 s, as the dispatcher will, and measure how late each wake-up is.
   let ticks = 0;
+  let keepAlives = 0;
   let maxDriftMs = 0;
   let totalDriftMs = 0;
   const steps = Math.floor((hold * 1000) / STEP_MS);
@@ -104,6 +111,18 @@ async function main(): Promise<void> {
     const target = startedMs + i * STEP_MS;
     await sleep(Math.max(0, target - Date.now()));
     const drift = Date.now() - target;
+    // The server closes a connection that sits idle (20 s on Hostinger), and the lock dies with
+    // it. A small query on every wake-up keeps the connection, and so the lock, alive.
+    if (conn && db.ok === true) {
+      try {
+        await query(conn, 'SELECT 1');
+        keepAlives++;
+      } catch (err) {
+        db.ok = false;
+        db.error = dbError(err);
+        db.lostAfterSeconds = Math.round((Date.now() - startedMs) / 1000);
+      }
+    }
     ticks++;
     totalDriftMs += drift;
     maxDriftMs = Math.max(maxDriftMs, drift);
@@ -113,7 +132,10 @@ async function main(): Promise<void> {
   if (conn && rowId) {
     try {
       await execute(conn, 'UPDATE spike_run SET ended_at = UTC_TIMESTAMP(3), note = ? WHERE id = ?', [`ticks=${ticks} maxDriftMs=${maxDriftMs}`, rowId]);
-      await query(conn, 'SELECT RELEASE_LOCK(?) AS v', [LOCK_NAME]);
+      // 1 means this connection still held the lock: it was never lost during the run.
+      const [released] = await query(conn, 'SELECT RELEASE_LOCK(?) AS v', [LOCK_NAME]);
+      db.lockHeldToEnd = Number(released?.v) === 1;
+      db.keepAlives = keepAlives;
     } catch (err) {
       db.ok = false;
       db.error = dbError(err);
