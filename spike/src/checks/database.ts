@@ -164,21 +164,37 @@ export async function databaseCheck(): Promise<Json> {
       true,
       'Replaces Postgres partial unique indexes: the ledger rules "one open attempt" and "one success" per part',
       async () => {
-        await a.query(
-          `CREATE TABLE ${T.attempt} (
-             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-             workspace_id CHAR(36) NOT NULL,
-             part_id CHAR(36) NOT NULL,
-             outcome VARCHAR(32) NOT NULL,
-             dispatched_at DATETIME(3) NOT NULL,
-             meta JSON NULL,
-             open_part_id CHAR(36) AS (CASE WHEN outcome IN ('dispatching', 'unknown') THEN part_id END) STORED,
-             won_part_id CHAR(36) AS (CASE WHEN outcome IN ('accepted', 'reconciled_found') THEN part_id END) STORED,
-             PRIMARY KEY (id),
-             UNIQUE KEY uq_open_attempt (open_part_id),
-             UNIQUE KEY uq_won_attempt (won_part_id)
-           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
-        );
+        // MariaDB refuses a stored generated column built from a CHAR column (error 1901): how a
+        // CHAR value reads back depends on a session setting, so it is not allowed to be stored.
+        // Try the id column types in order and keep the first the server accepts; the rest of the
+        // check then runs on that table. The answer decides the id type for the real schema.
+        const tried: Record<string, string> = {};
+        for (const idType of ['CHAR(36)', 'VARCHAR(36)', 'UUID']) {
+          try {
+            await a.query(`DROP TABLE IF EXISTS ${T.attempt}`);
+            await a.query(
+              `CREATE TABLE ${T.attempt} (
+                 id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                 workspace_id ${idType} NOT NULL,
+                 part_id ${idType} NOT NULL,
+                 outcome VARCHAR(32) NOT NULL,
+                 dispatched_at DATETIME(3) NOT NULL,
+                 meta JSON NULL,
+                 open_part_id ${idType} AS (CASE WHEN outcome IN ('dispatching', 'unknown') THEN part_id END) STORED,
+                 won_part_id ${idType} AS (CASE WHEN outcome IN ('accepted', 'reconciled_found') THEN part_id END) STORED,
+                 PRIMARY KEY (id),
+                 UNIQUE KEY uq_open_attempt (open_part_id),
+                 UNIQUE KEY uq_won_attempt (won_part_id)
+               ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+            );
+            tried[idType] = 'ok';
+            return { idColumnType: idType, tried };
+          } catch (err) {
+            const e = dbError(err);
+            tried[idType] = `refused (${e.errno ?? '?'}): ${e.message.slice(0, 160)}`;
+          }
+        }
+        throw new Error(`no id column type works for the ledger columns: ${JSON.stringify(tried)}`);
       },
     );
 
