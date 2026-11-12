@@ -1,0 +1,62 @@
+# Distinctive identifiers from the clean-room reference (Postiz).
+# One extended regular expression per line, matched case-sensitively.
+# These must not appear in CloudClipp code. Use our own names (docs/PLAN.md §4.3, docs/spec/engine.md).
+# A line that genuinely needs one (e.g. an importer calling Postiz's public API) can carry the marker
+# "clean-room-allow" in a comment on the same line.
+# Lines starting with # and blank lines are ignored.
+
+# Product and org names
+[Pp][Oo][Ss][Tt][Ii][Zz]
+[Gg][Ii][Tt][Rr][Oo][Oo][Mm]
+
+# Provider contract and registry
+SocialAbstract
+socialIntegrationList
+IntegrationManager
+ISocialMediaIntegration
+IAuthenticator
+AuthTokenDetails
+GenerateAuthUrlResponse
+PendingCheckResponse
+FetchPageInformationResult
+fetchPageInformation
+migrationMatch
+isBetweenSteps
+inBetweenSteps
+customInstanceDetails
+maxConcurrentJob
+rootInternalId
+refreshCron
+refreshWait
+refreshNeeded
+handleErrors
+extensionCookies
+isChromeExtension
+mentionFormat
+
+# Publishing workflow and errors
+postWorkflowV[0-9]+
+postSocialPending
+checkPostStatus
+finalizePost
+PublishedWithError
+\bBadBody\b
+
+# Data model fields
+intervalInDays
+parentPostId
+releaseURL
+approvedSubmitForOrder
+
+# Frontend / misc helpers
+withProvider
+DashboardFunction
+PostPlug
+stripHtmlValidation
+fixedEncryption
+fixedDecryption
+ThrottlerBehindProxyGuard
+
+# Package layout
+nestjs-libraries
+react-shared-libraries

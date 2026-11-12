@@ -1,0 +1,38 @@
+{
+  "name": "cloudy",
+  "private": true,
+  "type": "module",
+  "version": "0.0.1",
+  "description": "Cloudy. Phase 0: a hosting test app that answers the open questions in docs/PLAN.md §2 on the real Hostinger plan.",
+  "main": "dist/server.js",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node dist/server.js",
+    "dev": "node --env-file-if-exists=.env --import tsx spike/src/server.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "probe": "node --env-file-if-exists=.env --import tsx spike/client/probe.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.7",
+    "esbuild": "0.28.2",
+    "hono": "4.13.18",
+    "mysql2": "3.24.6",
+    "nodemailer": "10.3.1",
+    "sharp": "0.35.5"
+  },
+  "optionalDependencies": {
+    "ffmpeg-static": "5.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "ffmpeg-static@5.3.0": true
+  }
+}

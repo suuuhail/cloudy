@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+.claude/settings.local.json
+# Local data: the hosting test's notes, the app's dev database and media
+.data/
+# Staging copy made for a browser upload to GitHub
+/upload/
+# Probe results: they include server paths and the hosting username
+/spike/results/
+*.tsbuildinfo

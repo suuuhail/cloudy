@@ -1,0 +1,11 @@
+# Normalise line endings so scripts and SQL behave the same on Windows and Linux CI.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.mp4 binary
+*.mov binary
+*.webm binary
+*.pdf binary

@@ -1,0 +1,12 @@
+# Decision records
+
+One file per decision: dated, in plain language, written or reviewed by the owner. A new decision gets the next number. A decision that changes an earlier one says which.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-independent-clean-room-rebuild.md) | Independent clean-room rebuild (carried over from CloudClipp; applies here unchanged) | Accepted |
+| [0002](0002-hostinger-business-hosting.md) | Run on Hostinger Business web hosting, with the engine driven by cron | Accepted; cron design proposed until the hosting test |
+| [0003](0003-mariadb-instead-of-postgres.md) | MariaDB instead of Postgres | Accepted |
+| [0004](0004-single-owner.md) | A single owner with many channels | Accepted |
+
+CloudClipp's records 0002 (Postgres only) and 0003 (first-run scope) are not copied: 0002 is replaced here by 0003, and the first-run scope is described in `docs/spec/first-run.md`.
