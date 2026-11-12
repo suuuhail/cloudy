@@ -1,0 +1,487 @@
+/**
+ * Instagram connector contract tests (connectors.md §6, first-run.md §13.4) against a fake Graph
+ * API behind the shared HTTP client's injectable fetch. Error fixtures follow the Graph error shape
+ * `{ error: { message, type, code, error_subcode, fbtrace_id } }` from Meta's reference.
+ */
+import { describe, expect, it } from 'vitest';
+import { INSTAGRAM_LIMITS, INSTAGRAM_PREPARE_LEAD_SECONDS, instagramSettingsSchema, type InstagramSettings, type MediaProbe } from '@cloudclipp/shared';
+import { captureLogger, FakeMedia, FakePlatform, formOf, testConnectCtx, testCtx, testRefreshCtx, transportError, type FakeReply } from '../../../test/connectors/fake-platform';
+import { matchErrorTable } from '../error-table';
+import { ConnectorError, validateManifest, type AttemptInput, type PartInput, type PartMedia, type PreparedRef } from '../sdk';
+import { classifyInstagramError, errorTable, isMissingObject } from './errors';
+import { createInstagramConnector, instagramConnector } from './index';
+
+const IG = '17841400000000001';
+const TOKEN = 'IGQVJ-secret-long-lived-token-value-0123456789';
+const NEW_TOKEN = 'IGQVJ-refreshed-token-value-9876543210';
+const V = '/v25.0';
+const NOW = new Date('2026-11-11T12:00:00.000Z');
+const IMG_ID = '11111111-1111-4111-8111-111111111111';
+const IMG2_ID = '22222222-2222-4222-8222-222222222222';
+const VID_ID = '33333333-3333-4333-8333-333333333333';
+
+const fast = createInstagramConnector({ sleep: async () => undefined, pollIntervalMs: 15_000 });
+
+function graphError(status: number, code: number | undefined, subcode?: number, message = 'An error occurred', type = 'OAuthException'): FakeReply {
+  return { status, json: { error: { message, type, ...(code !== undefined ? { code } : {}), ...(subcode !== undefined ? { error_subcode: subcode } : {}), fbtrace_id: 'AbCdEf123' } } };
+}
+
+const imageProbe: MediaProbe = { kind: 'image', format: 'jpeg', width: 1080, height: 1350, orientation: 1, bytes: 400_000 };
+const videoProbe: MediaProbe = {
+  kind: 'video', container: 'mp4', formatName: 'mov,mp4', durationSec: 20, bytes: 5_000_000, bitrate: 2_000_000, width: 1080, height: 1920, rotation: 0, fps: 30,
+  videoCodec: 'h264', videoCodecName: 'h264', videoProfile: 'High', pixFmt: 'yuv420p', colorTransfer: null, colorPrimaries: null, hdr: false, videoBitrate: 1_900_000,
+  audio: { codec: 'aac', codecName: 'aac', sampleRate: 48_000, channels: 2, bitrate: 128_000 },
+};
+
+function media(assetId: string, kind: 'image' | 'video', extra: Partial<PartMedia> = {}): PartMedia {
+  return { assetId, renditionId: null, kind, mime: kind === 'image' ? 'image/jpeg' : 'video/mp4', bytes: kind === 'image' ? 400_000 : 5_000_000, probe: kind === 'image' ? imageProbe : videoProbe, altText: null, coverMs: null, ...extra };
+}
+
+function part(postTypeId: string, items: PartMedia[], text = 'Launch day! #cloudclipp'): PartInput {
+  return { id: '44444444-4444-4444-8444-444444444444', deliveryId: '55555555-5555-4555-8555-555555555555', seq: 1, kind: 'root', text, postTypeId, media: items, parentPlatformId: null, dueAt: new Date(NOW.getTime() + 3600_000) };
+}
+
+function settings(s: Partial<InstagramSettings> & { postType: InstagramSettings['postType'] }): InstagramSettings {
+  return instagramSettingsSchema.parse(s);
+}
+
+function attempt(dispatchedAt: Date): AttemptInput {
+  return { id: '66666666-6666-4666-8666-666666666666', attemptNo: 1, idemKey: 'cc:part', outcome: 'unknown', dispatchedAt, deadlineAt: new Date(dispatchedAt.getTime() + 30_000), platformId: null };
+}
+
+function ctxFor(fp: FakePlatform, o: { now?: Date; media?: FakeMedia; log?: ReturnType<typeof captureLogger>['log']; mediaPublicUrl?: string | undefined } = {}) {
+  const now = o.now ?? NOW;
+  return testCtx({
+    fp,
+    connectorId: 'instagram',
+    externalId: IG,
+    token: TOKEN,
+    now: () => now,
+    media: o.media ?? new FakeMedia(),
+    ...(o.log ? { log: o.log } : {}),
+    config: { mediaPublicUrl: 'mediaPublicUrl' in o ? o.mediaPublicUrl : 'https://media.example.test' },
+  });
+}
+
+describe('instagram manifest', () => {
+  it('validates and matches platforms/instagram.md §4-5', () => {
+    const m = instagramConnector.manifest;
+    expect(validateManifest(m)).toEqual({ ok: true });
+    expect(m.connect).toBe('token_paste');
+    expect(m.idempotency).toBe('container');
+    expect(m.secondaryIdempotency).toBe('lookup');
+    expect(m.postTypes.map((t) => t.id)).toEqual(['image', 'carousel', 'reel']);
+    expect(m.text.maxChars).toBe(2200);
+    expect(INSTAGRAM_LIMITS.maxHashtags).toBe(30);
+    expect(INSTAGRAM_LIMITS.maxMentions).toBe(20);
+    expect(m.mediaRules.image?.image).toMatchObject({ formats: ['jpeg'], maxBytes: 8 * 1024 * 1024, aspect: { min: 0.8, max: 1.91 }, minWidth: 320, maxWidth: 1440 });
+    expect(m.mediaRules.reel?.video).toMatchObject({ minDurationSec: 3, maxDurationSec: 900, maxFps: 60, maxWidth: 1920 });
+    expect(INSTAGRAM_PREPARE_LEAD_SECONDS).toEqual({ image: 300, carousel: 600, reel: 1200 });
+    expect(m.prepareLeadSeconds({ postTypeId: 'reel', media: [], nativeSchedule: false })).toBe(1200);
+    expect(m.rate[0]).toMatchObject({ scope: 'channel', op: 'publish', kind: 'rolling', capacity: 50, windowSeconds: 86_400 });
+    expect(m.scopes).toEqual(['instagram_business_basic', 'instagram_business_content_publish']);
+    expect(instagramConnector.needsPublicMediaUrl).toBe(true);
+  });
+});
+
+describe('instagram error table', () => {
+  const fixtures: { name: string; reply: FakeReply; kind: string; field?: string; rule?: string }[] = [
+    { name: '190 expired session', reply: graphError(400, 190, 463, 'Error validating access token: Session has expired.'), kind: 'auth_revoked' },
+    { name: '401 OAuthException', reply: graphError(401, 102, undefined, 'Session key invalid.'), kind: 'auth_revoked' },
+    { name: 'spam restriction 4/2207051', reply: graphError(400, 4, 2207051, 'We restrict certain activity'), kind: 'policy_blocked' },
+    { name: 'restricted account 25/2207050', reply: graphError(400, 25, 2207050, 'The Instagram account is restricted.'), kind: 'policy_blocked' },
+    { name: 'publishing limit 9/2207042', reply: graphError(400, 9, 2207042, 'Reached maximum number of posts'), kind: 'quota_exhausted' },
+    { name: 'publishing limit sub-code alone', reply: graphError(400, 100, 2207042, 'Reached maximum number of posts'), kind: 'quota_exhausted' },
+    { name: 'app rate limit 4', reply: graphError(400, 4, undefined, 'Application request limit reached'), kind: 'rate_limited' },
+    { name: 'user rate limit 17', reply: graphError(400, 17, undefined, 'User request limit reached'), kind: 'rate_limited' },
+    { name: '429 without code', reply: { status: 429, json: { error: { message: 'Too many requests', type: 'OAuthException' } } }, kind: 'rate_limited' },
+    { name: 'permission 10', reply: graphError(403, 10, undefined, 'Application does not have permission for this action'), kind: 'permission_missing' },
+    { name: 'permission 200', reply: graphError(403, 200, undefined, 'Requires instagram_business_content_publish permission'), kind: 'permission_missing' },
+    { name: 'media not ready 9007/2207027', reply: graphError(400, 9007, 2207027, 'Media ID is not available'), kind: 'transient' },
+    { name: 'container expired 24/2207008', reply: graphError(400, 24, 2207008, 'The media container has expired'), kind: 'transient' },
+    { name: 'media not found 24/2207006', reply: graphError(400, 24, 2207006, 'The media could not be found'), kind: 'validation' },
+    { name: 'fetch failure 9004/2207052', reply: graphError(400, 9004, 2207052, 'The media could not be fetched from this uri'), kind: 'media_rejected', rule: 'media.public_url' },
+    { name: 'fetch failure sub-code alone', reply: graphError(400, -2, 2207052, 'The media could not be fetched'), kind: 'media_rejected', rule: 'media.public_url' },
+    { name: 'download timeout -2/2207003', reply: graphError(400, -2, 2207003, 'Timeout downloading media'), kind: 'transient' },
+    { name: 'media expired -2/2207020', reply: graphError(400, -2, 2207020, 'The media you are trying to access has expired'), kind: 'transient' },
+    { name: 'server error -1/2207001', reply: graphError(400, -1, 2207001, 'Instagram server error'), kind: 'transient' },
+    { name: 'video format 352/2207026', reply: graphError(400, 352, 2207026, 'Unsupported video format'), kind: 'media_rejected', rule: 'video.format' },
+    { name: 'image size 36000', reply: graphError(400, 36000, 2207004, 'Image is too large'), kind: 'media_rejected', rule: 'image.size' },
+    { name: 'image format 36001', reply: graphError(400, 36001, 2207005, 'Unsupported image format'), kind: 'media_rejected', rule: 'image.format' },
+    { name: 'aspect 36003', reply: graphError(400, 36003, 2207009, 'Aspect ratio not supported'), kind: 'media_rejected', rule: 'image.aspect' },
+    { name: 'caption 36004', reply: graphError(400, 36004, 2207010, 'Caption too long'), kind: 'validation', field: 'caption' },
+    { name: 'thumb offset 1/2207057', reply: graphError(400, 1, 2207057, 'Thumbnail offset out of range'), kind: 'validation', field: 'thumbOffsetMs' },
+    { name: 'carousel count 100/2207028', reply: graphError(400, 100, 2207028, 'Carousel item count'), kind: 'validation', field: 'media' },
+    { name: 'too many tags 100/2207040', reply: graphError(400, 100, 2207040, 'Cannot use more than 20 tags'), kind: 'validation', field: 'caption' },
+    { name: 'product tags 100/2207035', reply: graphError(400, 100, 2207035, 'Product tag positions'), kind: 'validation' },
+    { name: 'media type 100/2207023', reply: graphError(400, 100, 2207023, 'Unknown media type'), kind: 'media_rejected', rule: 'media.type' },
+    { name: 'media sub-code under 100', reply: graphError(400, 100, 2207032, 'Create media failed'), kind: 'media_rejected', rule: 'media' },
+    { name: 'invalid parameter 100', reply: graphError(400, 100, 33, 'Invalid parameter'), kind: 'validation' },
+    { name: 'unknown error 1', reply: graphError(500, 1, undefined, 'An unknown error occurred'), kind: 'transient' },
+    { name: '503 without body', reply: { status: 503, text: 'Service Unavailable' }, kind: 'transient' },
+  ];
+
+  it('maps every documented error shape and exercises every row', async () => {
+    const hit = new Set<object>();
+    for (const f of fixtures) {
+      const c = classifyInstagramError({ status: f.reply.status ?? 200, json: f.reply.json, retryAfter: null }, NOW);
+      expect(c.row.kind, f.name).toBe(f.kind);
+      if (f.field) expect(c.row.field, f.name).toBe(f.field);
+      if (f.rule) expect(c.row.rule, f.name).toBe(f.rule);
+      const row = matchErrorTable(errorTable, c.facts);
+      if (row) hit.add(row);
+    }
+    const missed = errorTable.filter((r) => !hit.has(r)).map((r) => JSON.stringify(r.match));
+    expect(missed).toEqual([]);
+  });
+
+  it('sets retryAt: Retry-After or +15 min for rate limits, a re-check for the quota', () => {
+    const later = new Date(NOW.getTime() + 120_000);
+    expect(classifyInstagramError({ status: 400, json: graphError(400, 4).json, retryAfter: later }, NOW).retryAt).toEqual(later);
+    expect(classifyInstagramError({ status: 400, json: graphError(400, 4).json, retryAfter: null }, NOW).retryAt).toEqual(new Date(NOW.getTime() + 15 * 60_000));
+    const q = classifyInstagramError({ status: 400, json: graphError(400, 9, 2207042).json, retryAfter: null }, NOW);
+    expect(q.retryAt && q.retryAt.getTime()).toBeGreaterThan(NOW.getTime());
+    expect(q.platformCode).toBe('9/2207042');
+  });
+
+  it('turns unmapped 4xx into a permanent validation error showing the raw code', () => {
+    const c = classifyInstagramError({ status: 400, json: graphError(400, 12345, 999).json, retryAfter: null }, NOW);
+    expect(c.mapped).toBe(false);
+    expect(c.row.kind).toBe('validation');
+    expect(c.row.userMessage).toMatch(/400\/12345\/999/);
+  });
+
+  it('recognises a vanished media object', () => {
+    expect(isMissingObject({ status: 404, json: undefined })).toBe(true);
+    expect(isMissingObject({ status: 400, json: graphError(400, 100, 33, "Unsupported get request. Object with ID '1' does not exist").json })).toBe(true);
+    expect(isMissingObject({ status: 400, json: graphError(400, 190).json })).toBe(false);
+  });
+});
+
+describe('instagram connect and refresh', () => {
+  it('validates the token with /me and stores a 60-day token refreshable after 24 h', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/me`, { json: { user_id: IG, id: '999', username: 'acme.studio', name: 'Acme Studio', account_type: 'BUSINESS', profile_picture_url: 'https://cdn.example/p.jpg' } });
+    const r = await instagramConnector.connect(testConnectCtx({ fp, now: () => NOW }), { kind: 'token', accessToken: `  ${TOKEN} ` });
+    expect(r.externalId).toBe(IG);
+    expect(r.handle).toBe('acme.studio');
+    expect(r.displayName).toBe('Acme Studio');
+    expect(r.credential?.secret.accessToken).toBe(TOKEN);
+    expect(r.credential?.expiresAt).toEqual(new Date(NOW.getTime() + 60 * 86_400_000));
+    expect(r.credential?.refreshAfter).toEqual(new Date(NOW.getTime() + 86_400_000));
+    expect(r.info).toEqual({ username: 'acme.studio', accountType: 'BUSINESS' });
+    const call = fp.calls[0];
+    expect(call?.url.searchParams.get('fields')).toBe('user_id,username,name,account_type,profile_picture_url');
+    expect(call?.url.searchParams.get('access_token')).toBe(TOKEN);
+  });
+
+  it('refuses personal accounts and revoked tokens', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/me`, { json: { user_id: IG, username: 'me', account_type: 'PERSONAL' } });
+    await expect(instagramConnector.connect(testConnectCtx({ fp }), { kind: 'token', accessToken: TOKEN })).rejects.toMatchObject({ kind: 'validation', userMessage: 'Switch this account to a professional account.' });
+    const fp2 = new FakePlatform();
+    fp2.on('GET', `${V}/me`, graphError(400, 190, 460, 'The session has been invalidated'));
+    await expect(instagramConnector.connect(testConnectCtx({ fp: fp2 }), { kind: 'token', accessToken: TOKEN })).rejects.toMatchObject({ kind: 'auth_revoked' });
+  });
+
+  it('refreshes with ig_refresh_token and schedules the next refresh 50 days before expiry', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', '/refresh_access_token', { json: { access_token: NEW_TOKEN, token_type: 'bearer', expires_in: 5_184_000 } });
+    const cred = { kind: 'token' as const, secret: { accessToken: TOKEN }, expiresAt: new Date(NOW.getTime() + 50 * 86_400_000), refreshAfter: new Date(NOW.getTime() - 1000) };
+    const r = await instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', externalId: IG, now: () => NOW }), cred);
+    expect(r.credential.secret.accessToken).toBe(NEW_TOKEN);
+    expect(r.credential.expiresAt).toEqual(new Date(NOW.getTime() + 5_184_000_000));
+    expect(r.credential.refreshAfter).toEqual(new Date(NOW.getTime() + 10 * 86_400_000));
+    expect(fp.calls[0]?.url.searchParams.get('grant_type')).toBe('ig_refresh_token');
+  });
+
+  it('does not refresh a token younger than 24 h, maps 190 to auth_revoked and 5xx to transient', async () => {
+    const fp = new FakePlatform();
+    const young = { kind: 'token' as const, secret: { accessToken: TOKEN }, expiresAt: new Date(NOW.getTime() + 60 * 86_400_000), refreshAfter: new Date(NOW.getTime() + 3600_000) };
+    const r = await instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), young);
+    expect(r.credential).toBe(young);
+    expect(fp.calls).toHaveLength(0);
+    const due = { ...young, refreshAfter: new Date(NOW.getTime() - 1) };
+    fp.on('GET', '/refresh_access_token', graphError(400, 190, 463));
+    await expect(instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), due)).rejects.toMatchObject({ kind: 'auth_revoked' });
+    fp.on('GET', '/refresh_access_token', { status: 502, text: 'bad gateway' });
+    await expect(instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), due)).rejects.toMatchObject({ kind: 'transient' });
+  });
+});
+
+describe('instagram probe and validate', () => {
+  it('reads the live publishing quota', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/${IG}/content_publishing_limit`, { json: { data: [{ config: { quota_total: 100, quota_duration: 86_400 }, quota_usage: 7 }] } });
+    expect(await instagramConnector.probe(ctxFor(fp))).toEqual({ health: 'healthy', quota: { used: 7, total: 100, resetAt: null } });
+    fp.on('GET', `${V}/${IG}/content_publishing_limit`, graphError(400, 190, 460));
+    expect(await instagramConnector.probe(ctxFor(fp))).toMatchObject({ health: 'needs_reconnect' });
+    fp.on('GET', `${V}/${IG}/content_publishing_limit`, { status: 500, json: { error: { code: 2, message: 'Service temporarily unavailable' } } });
+    expect(await instagramConnector.probe(ctxFor(fp))).toMatchObject({ health: 'degraded' });
+  });
+
+  it('checks post type, media count and kinds, caption, hashtags and mentions', () => {
+    const asset = (id: string, kind: 'image' | 'video') => ({ assetId: id, kind, mime: 'x', bytes: 1, probe: kind === 'image' ? imageProbe : videoProbe });
+    expect(instagramConnector.validate(part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), [asset(IMG_ID, 'image')])).toEqual([]);
+    const tooFew = instagramConnector.validate(part('carousel', [media(IMG_ID, 'image')]), settings({ postType: 'carousel' }), [asset(IMG_ID, 'image')]);
+    expect(tooFew.map((r) => r.rule)).toEqual(['media.count']);
+    const wrongKind = instagramConnector.validate(part('reel', [media(IMG_ID, 'image')]), settings({ postType: 'reel' }), [asset(IMG_ID, 'image')]);
+    expect(wrongKind.map((r) => r.rule)).toEqual(['media.kind']);
+    const longText = 'x'.repeat(2201) + ' #a'.repeat(31) + ' @b'.repeat(21);
+    const rules = instagramConnector.validate(part('image', [media(IMG_ID, 'image')], longText), settings({ postType: 'carousel' }), [asset(IMG_ID, 'image')]).map((r) => r.rule);
+    expect(rules).toEqual(['post_type.mismatch', 'text.caption.max', 'text.caption.hashtags', 'text.caption.mentions']);
+  });
+});
+
+describe('instagram container lifecycle (prepare)', () => {
+  it('image: creates a container with the public URL, caption and alt text, polls until FINISHED', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media`, { json: { id: 'ctr-1' } });
+    fp.on('GET', `${V}/ctr-1`, [{ json: { status_code: 'IN_PROGRESS', status: 'In Progress' } }, { json: { status_code: 'FINISHED', status: 'Finished' } }]);
+    const m = new FakeMedia();
+    const out = await fast.prepare(ctxFor(fp, { media: m }), part('image', [media(IMG_ID, 'image', { altText: 'A red bike' })]), settings({ postType: 'image' }), null);
+    expect(out.status).toBe('prepared');
+    if (out.status !== 'prepared') return;
+    expect(out.preparedRef).toMatchObject({ v: 1, kind: 'instagram_container', igUserId: IG, containerId: 'ctr-1', childIds: [], mediaType: 'IMAGE', createdAt: NOW.toISOString() });
+    expect(out.expiresAt).toEqual(new Date(NOW.getTime() + 24 * 3600_000));
+    const form = formOf(fp.callsTo('POST', `${V}/${IG}/media`)[0]!);
+    expect(form.get('image_url')).toBe(`https://media.example.test/m/tok-${IMG_ID}`);
+    expect(form.get('caption')).toBe('Launch day! #cloudclipp');
+    expect(form.get('alt_text')).toBe('A red bike');
+    expect(form.get('access_token')).toBe(TOKEN);
+    expect(fp.callsTo('GET', `${V}/ctr-1`)).toHaveLength(2);
+  });
+
+  it('reel: REELS with share_to_feed and thumb_offset; waits through IN_PROGRESS', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media`, { json: { id: 'ctr-9' } });
+    fp.on('GET', `${V}/ctr-9`, [{ json: { status_code: 'IN_PROGRESS' } }, { json: { status_code: 'IN_PROGRESS' } }, { json: { status_code: 'FINISHED' } }]);
+    const out = await fast.prepare(ctxFor(fp), part('reel', [media(VID_ID, 'video')]), settings({ postType: 'reel', shareToFeed: false, thumbOffsetMs: 1500 }), null);
+    expect(out).toMatchObject({ status: 'prepared', preparedRef: { mediaType: 'REELS', containerId: 'ctr-9' } });
+    const form = formOf(fp.callsTo('POST', `${V}/${IG}/media`)[0]!);
+    expect(Object.fromEntries(form)).toMatchObject({ media_type: 'REELS', video_url: `https://media.example.test/m/tok-${VID_ID}`, share_to_feed: 'false', thumb_offset: '1500' });
+  });
+
+  it('carousel: one child per item (video as VIDEO), each FINISHED, then the CAROUSEL parent', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media`, [{ json: { id: 'ctr-c1' } }, { json: { id: 'ctr-c2' } }, { json: { id: 'ctr-c3' } }, { json: { id: 'ctr-p' } }]);
+    fp.on('GET', /\/v25\.0\/ctr-(c1|c2|c3|p)$/, { json: { status_code: 'FINISHED' } });
+    const items = [media(IMG_ID, 'image'), media(IMG2_ID, 'image'), media(VID_ID, 'video')];
+    const out = await fast.prepare(ctxFor(fp), part('carousel', items), settings({ postType: 'carousel' }), null);
+    expect(out).toMatchObject({ status: 'prepared', preparedRef: { mediaType: 'CAROUSEL', containerId: 'ctr-p', childIds: ['ctr-c1', 'ctr-c2', 'ctr-c3'] } });
+    const forms = fp.callsTo('POST', `${V}/${IG}/media`).map((c) => Object.fromEntries(formOf(c)));
+    expect(forms[0]).toMatchObject({ image_url: expect.stringContaining(IMG_ID), is_carousel_item: 'true' });
+    expect(forms[2]).toMatchObject({ media_type: 'VIDEO', video_url: expect.stringContaining(VID_ID), is_carousel_item: 'true' });
+    expect(forms[3]).toMatchObject({ media_type: 'CAROUSEL', children: 'ctr-c1,ctr-c2,ctr-c3', caption: 'Launch day! #cloudclipp' });
+    // children are finished before the parent exists
+    const order = fp.calls.map((c) => `${c.method} ${c.path}`);
+    expect(order.indexOf(`GET ${V}/ctr-c3`)).toBeLessThan(order.lastIndexOf(`POST ${V}/${IG}/media`));
+  });
+
+  it('is idempotent: a valid prepared ref with the same content is reused, nothing is created', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media`, { json: { id: 'ctr-1' } });
+    fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'FINISHED' } });
+    const p = part('image', [media(IMG_ID, 'image')]);
+    const first = await fast.prepare(ctxFor(fp), p, settings({ postType: 'image' }), null);
+    if (first.status !== 'prepared') throw new Error('expected prepared');
+    const posts = fp.callsTo('POST', `${V}/${IG}/media`).length;
+    const second = await fast.prepare(ctxFor(fp, { now: new Date(NOW.getTime() + 60_000) }), p, settings({ postType: 'image' }), first.preparedRef);
+    expect(second).toMatchObject({ status: 'prepared', preparedRef: first.preparedRef });
+    expect(fp.callsTo('POST', `${V}/${IG}/media`).length).toBe(posts);
+    // edited content: a new container
+    const third = await fast.prepare(ctxFor(fp), part('image', [media(IMG_ID, 'image')], 'Edited caption'), settings({ postType: 'image' }), first.preparedRef);
+    expect(third.status).toBe('prepared');
+    expect(fp.callsTo('POST', `${V}/${IG}/media`).length).toBe(posts + 1);
+  });
+
+  it('fails cleanly: container ERROR, fetch failure, no MEDIA_PUBLIC_URL, still processing', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media`, { json: { id: 'ctr-e' } });
+    fp.on('GET', `${V}/ctr-e`, { json: { status_code: 'ERROR', status: 'Error: Unsupported video format (2207026)' } });
+    expect(await fast.prepare(ctxFor(fp), part('reel', [media(VID_ID, 'video')]), settings({ postType: 'reel' }), null)).toMatchObject({ status: 'failed', kind: 'media_rejected', rule: 'media.container' });
+
+    const fp2 = new FakePlatform();
+    fp2.on('POST', `${V}/${IG}/media`, graphError(400, 9004, 2207052, 'The media could not be fetched from this uri'));
+    expect(await fast.prepare(ctxFor(fp2), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), null)).toMatchObject({ status: 'failed', kind: 'media_rejected', rule: 'media.public_url', platformCode: '9004/2207052' });
+
+    const fp3 = new FakePlatform();
+    expect(await fast.prepare(ctxFor(fp3, { mediaPublicUrl: undefined }), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), null)).toMatchObject({ status: 'failed', kind: 'validation', rule: 'media.public_url' });
+    expect(fp3.calls).toHaveLength(0);
+
+    const fp4 = new FakePlatform();
+    fp4.on('POST', `${V}/${IG}/media`, { json: { id: 'ctr-s' } });
+    fp4.on('GET', `${V}/ctr-s`, { json: { status_code: 'IN_PROGRESS' } });
+    const slow = createInstagramConnector({ sleep: async () => undefined, pollIntervalMs: 1000, maxImageWaitMs: 3000 });
+    expect(await slow.prepare(ctxFor(fp4), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), null)).toMatchObject({ status: 'failed', kind: 'transient' });
+    expect(fp4.callsTo('GET', `${V}/ctr-s`).length).toBe(4);
+  });
+});
+
+function preparedRef(overrides: Partial<Record<string, unknown>> = {}): PreparedRef {
+  return { v: 1, kind: 'instagram_container', igUserId: IG, containerId: 'ctr-1', childIds: [], mediaType: 'IMAGE', createdAt: NOW.toISOString(), fingerprint: 'f', ...overrides } as PreparedRef;
+}
+
+describe('instagram publish (commit)', () => {
+  const p = part('image', [media(IMG_ID, 'image')]);
+  const s = settings({ postType: 'image' });
+
+  it('publishes the container once and returns accepted with id and permalink', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media_publish`, { json: { id: '17900000000000001' } });
+    fp.on('GET', `${V}/17900000000000001`, { json: { id: '17900000000000001', permalink: 'https://www.instagram.com/p/AbC123/', timestamp: '2026-11-11T12:00:03+0000' } });
+    const out = await fast.commit(ctxFor(fp), p, s, preparedRef(), 'cc:part');
+    expect(out).toEqual({ outcome: 'accepted', platformId: '17900000000000001', permalink: 'https://www.instagram.com/p/AbC123/' });
+    const call = fp.callsTo('POST', `${V}/${IG}/media_publish`);
+    expect(call).toHaveLength(1);
+    expect(formOf(call[0]!).get('creation_id')).toBe('ctr-1');
+  });
+
+  it('stays accepted without a permalink when the read fails', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media_publish`, { json: { id: '179' } });
+    fp.on('GET', `${V}/179`, { status: 500, text: 'oops' });
+    expect(await fast.commit(ctxFor(fp), p, s, preparedRef(), 'cc:part')).toEqual({ outcome: 'accepted', platformId: '179' });
+  });
+
+  it('5xx, a reset, an ambiguous code or a 2xx without id are unknown; never re-sent', async () => {
+    const cases: (FakeReply | (() => never))[] = [
+      { status: 500, json: { error: { code: 2, message: 'Service temporarily unavailable' } } },
+      () => {
+        throw transportError('ECONNRESET');
+      },
+      graphError(400, 1, undefined, 'An unknown error occurred'),
+      { status: 200, json: { success: true } },
+      { status: 400, text: '<html>bad</html>' },
+    ];
+    for (const reply of cases) {
+      const fp = new FakePlatform();
+      fp.on('POST', `${V}/${IG}/media_publish`, reply);
+      const out = await fast.commit(ctxFor(fp), p, s, preparedRef(), 'cc:part');
+      expect(out.outcome).toBe('unknown');
+      expect(fp.callsTo('POST', `${V}/${IG}/media_publish`)).toHaveLength(1);
+    }
+  });
+
+  it('a refused connection is not_sent; definite refusals are rejected with their kind', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media_publish`, () => {
+      throw transportError('ECONNREFUSED');
+    });
+    expect(await fast.commit(ctxFor(fp), p, s, preparedRef(), 'cc:part')).toMatchObject({ outcome: 'not_sent', kind: 'transient' });
+
+    fp.on('POST', `${V}/${IG}/media_publish`, graphError(400, 9, 2207042, 'Reached maximum number of posts'));
+    expect(await fast.commit(ctxFor(fp), p, s, preparedRef(), 'cc:part')).toMatchObject({ outcome: 'rejected', kind: 'quota_exhausted', platformCode: '9/2207042' });
+
+    fp.on('POST', `${V}/${IG}/media_publish`, { ...graphError(400, 4, undefined, 'Application request limit reached'), headers: { 'retry-after': '120' } });
+    const rl = await fast.commit(ctxFor(fp), p, s, preparedRef(), 'cc:part');
+    expect(rl).toMatchObject({ outcome: 'rejected', kind: 'rate_limited' });
+
+    fp.on('POST', `${V}/${IG}/media_publish`, graphError(400, 190, 463));
+    expect(await fast.commit(ctxFor(fp), p, s, preparedRef(), 'cc:part')).toMatchObject({ outcome: 'rejected', kind: 'auth_revoked' });
+  });
+
+  it('refuses to send with an expired or missing container', async () => {
+    const fp = new FakePlatform();
+    const old = preparedRef({ createdAt: new Date(NOW.getTime() - 25 * 3600_000).toISOString() });
+    expect(await fast.commit(ctxFor(fp), p, s, old, 'cc:part')).toMatchObject({ outcome: 'not_sent' });
+    expect(await fast.commit(ctxFor(fp), p, s, null, 'cc:part')).toMatchObject({ outcome: 'not_sent' });
+    expect(fp.calls).toHaveLength(0);
+  });
+
+  it('accepted always carries a platform id', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media_publish`, { json: { id: '' } });
+    expect((await fast.commit(ctxFor(fp), p, s, preparedRef(), 'cc:part')).outcome).toBe('unknown');
+  });
+});
+
+describe('instagram reconcile (container, then lookup)', () => {
+  const p = part('image', [media(IMG_ID, 'image')], 'Launch day!  #cloudclipp ');
+  const dispatched = new Date(NOW.getTime() - 90_000);
+
+  it('PUBLISHED: found, with the media id from the recent-media fingerprint lookup', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'PUBLISHED', status: 'Published' } });
+    fp.on('GET', `${V}/${IG}/media`, {
+      json: {
+        data: [
+          { id: '170', caption: 'Launch day! #cloudclipp', timestamp: '2026-11-10T09:00:00+0000', media_type: 'IMAGE', permalink: 'https://www.instagram.com/p/old/' },
+          { id: '171', caption: 'Something else', timestamp: '2026-11-11T11:58:40+0000', media_type: 'IMAGE' },
+          { id: '172', caption: 'Launch day! #cloudclipp', timestamp: '2026-11-11T11:58:35+0000', media_type: 'IMAGE', permalink: 'https://www.instagram.com/p/new/' },
+        ],
+      },
+    });
+    expect(await fast.reconcile(ctxFor(fp), attempt(dispatched), p, preparedRef())).toEqual({ found: { platformId: '172', permalink: 'https://www.instagram.com/p/new/' } });
+  });
+
+  it('FINISHED (valid, not published): absent, so publishing the same container again is safe', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'FINISHED' } });
+    const r = await fast.reconcile(ctxFor(fp), attempt(dispatched), p, preparedRef());
+    expect(r).toMatchObject({ absent: true });
+    expect('reprepare' in r && r.reprepare).toBeFalsy();
+  });
+
+  it('EXPIRED: absent and re-prepare; ERROR: rejected with the container status', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'EXPIRED' } });
+    expect(await fast.reconcile(ctxFor(fp), attempt(dispatched), p, preparedRef())).toMatchObject({ absent: true, reprepare: true });
+    fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'ERROR', status: 'Error: media failed' } });
+    expect(await fast.reconcile(ctxFor(fp), attempt(dispatched), p, preparedRef())).toMatchObject({ rejected: { kind: 'media_rejected' } });
+  });
+
+  it('PUBLISHED but not listed yet: retry at +5 min, then unknowable', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'PUBLISHED' } });
+    fp.on('GET', `${V}/${IG}/media`, { json: { data: [] } });
+    const early = fast.reconcile(ctxFor(fp), attempt(dispatched), p, preparedRef());
+    await expect(early).rejects.toBeInstanceOf(ConnectorError);
+    await expect(fast.reconcile(ctxFor(fp), attempt(dispatched), p, preparedRef())).rejects.toMatchObject({ kind: 'transient', retryAt: new Date(dispatched.getTime() + 300_000) });
+    const late = await fast.reconcile(ctxFor(fp, { now: new Date(dispatched.getTime() + 301_000) }), attempt(dispatched), p, preparedRef());
+    expect(late).toMatchObject({ unknowable: true });
+  });
+
+  it('container gone: lookup only, two reads before absent', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/ctr-1`, graphError(400, 24, 2207008, 'The media container has expired'));
+    fp.on('GET', `${V}/${IG}/media`, { json: { data: [] } });
+    await expect(fast.reconcile(ctxFor(fp, { now: new Date(dispatched.getTime() + 30_000) }), attempt(dispatched), p, preparedRef())).rejects.toMatchObject({ retryAt: new Date(dispatched.getTime() + 60_000) });
+    await expect(fast.reconcile(ctxFor(fp), attempt(dispatched), p, preparedRef())).rejects.toMatchObject({ retryAt: new Date(dispatched.getTime() + 300_000) });
+    expect(await fast.reconcile(ctxFor(fp, { now: new Date(dispatched.getTime() + 300_000) }), attempt(dispatched), p, preparedRef())).toMatchObject({ absent: true, reprepare: true });
+  });
+});
+
+describe('instagram verify', () => {
+  it('live with permalink; missing on 404 or "does not exist"', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/179`, { json: { id: '179', permalink: 'https://www.instagram.com/p/x/' } });
+    expect(await fast.verify!(ctxFor(fp), '179')).toEqual({ status: 'live', permalink: 'https://www.instagram.com/p/x/' });
+    fp.on('GET', `${V}/179`, graphError(400, 100, 33, "Unsupported get request. Object with ID '179' does not exist"));
+    expect(await fast.verify!(ctxFor(fp), '179')).toMatchObject({ status: 'missing' });
+    fp.on('GET', `${V}/179`, { status: 404, text: 'not found' });
+    expect(await fast.verify!(ctxFor(fp), '179')).toMatchObject({ status: 'missing' });
+  });
+});
+
+describe('instagram logs', () => {
+  it('never write the access token', async () => {
+    const cap = captureLogger();
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/me`, { json: { user_id: IG, username: 'acme', account_type: 'MEDIA_CREATOR' } });
+    fp.on('POST', `${V}/${IG}/media`, { json: { id: 'ctr-1' } });
+    fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'FINISHED' } });
+    fp.on('POST', `${V}/${IG}/media_publish`, { status: 500, text: `{"error":{"message":"bad access_token=${TOKEN}"}}` });
+    fp.on('GET', '/refresh_access_token', { json: { access_token: NEW_TOKEN, expires_in: 5_184_000 } });
+    await instagramConnector.connect(testConnectCtx({ fp, log: cap.log }), { kind: 'token', accessToken: TOKEN });
+    const prepared = await fast.prepare(ctxFor(fp, { log: cap.log }), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), null);
+    if (prepared.status !== 'prepared') throw new Error('expected prepared');
+    const out = await fast.commit(ctxFor(fp, { log: cap.log }), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), prepared.preparedRef, 'cc:p');
+    expect(out.outcome).toBe('unknown');
+    if (out.outcome === 'unknown') expect(out.excerpt ?? '').not.toContain(TOKEN);
+    await instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', log: cap.log }), { kind: 'token', secret: { accessToken: TOKEN }, expiresAt: null, refreshAfter: null });
+    expect(cap.lines.length).toBeGreaterThan(3);
+    expect(cap.text()).not.toContain(TOKEN);
+    expect(cap.text()).not.toContain(NEW_TOKEN);
+  });
+});
