@@ -1,0 +1,173 @@
+/**
+ * Media, first-run.md §8 and §10. OWNER: media builder.
+ *
+ * POST   /api/media              multipart (field MEDIA_UPLOAD_FIELD = "file"), streamed with busboy into
+ *                                deps.media.saveUpload() -> 201 mediaAssetResponseSchema (200 when the
+ *                                workspace already had the identical file: deduplicated)
+ * GET    /api/media/:id          -> mediaAssetResponseSchema (asset, renditions, validation matrix)
+ * DELETE /api/media/:id          -> 204; 409 while a non-terminal delivery references it
+ * POST   /api/media/:id/fix      body mediaFixBodySchema -> 202 mediaFixResponseSchema
+ * GET    /api/media/:id/content  authenticated bytes for previews (Range, HEAD; ?rendition=<id>)
+ *
+ * The public signed URL GET /m/:token lives on the media listener (media/listener.ts), not here.
+ */
+import { Readable } from 'node:stream';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
+import { Hono } from 'hono';
+import {
+  displaySize,
+  MEDIA_UPLOAD_LIMITS,
+  mediaAssetResponseSchema,
+  mediaFixBodySchema,
+  mediaFixResponseSchema,
+  mediaProbeSchema,
+  type Asset,
+  type Rendition,
+} from '@cloudclipp/shared';
+import { isUuid } from '../../db/index';
+import type { AssetRow, RenditionRow } from '../../db/types';
+import { isMediaError } from '../../media/errors';
+import { serveMedia } from '../../media/http';
+import { mediaSourceFor } from '../../media/listener';
+import { receiveSingleFile } from '../../media/upload';
+import { ProblemError, problems } from '../problem';
+import type { AppDeps, AppEnv } from '../types';
+import { parseJson, respond, uuidParam } from '../validate';
+
+/** Multipart framing on top of the largest file. */
+const MULTIPART_OVERHEAD_BYTES = 1024 * 1024;
+
+const PROBLEM_TITLES: Readonly<Record<number, string>> = {
+  400: 'Bad request',
+  404: 'Not found',
+  409: 'Conflict',
+  413: 'Payload too large',
+  415: 'Unsupported media type',
+  416: 'Range not satisfiable',
+  422: 'Unprocessable',
+  503: 'Service unavailable',
+};
+
+/** MediaError -> problem+json (other errors pass through to the app error handler). */
+export function mediaProblem(err: unknown): unknown {
+  if (!isMediaError(err)) return err;
+  return new ProblemError(err.status, PROBLEM_TITLES[err.status] ?? 'Media error', {
+    detail: err.message,
+    code: err.code,
+    ...(err.extra ? { extra: err.extra } : {}),
+  });
+}
+
+async function guard<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    throw mediaProblem(err);
+  }
+}
+
+export function toAssetDto(row: AssetRow): Asset {
+  const probe = mediaProbeSchema.safeParse(row.probe);
+  const size = probe.success ? displaySize(probe.data) : null;
+  return {
+    id: row.id,
+    kind: row.kind,
+    mime: row.mime,
+    bytes: row.bytes,
+    originalName: row.original_name,
+    sha256: row.sha256 ?? '',
+    status: row.status,
+    probe: row.probe ?? null,
+    width: size?.width ?? null,
+    height: size?.height ?? null,
+    durationMs: probe.success && probe.data.kind === 'video' ? Math.round(probe.data.durationSec * 1000) : null,
+    contentUrl: `/api/media/${row.id}/content`,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export function toRenditionDto(row: RenditionRow): Rendition {
+  return {
+    id: row.id,
+    assetId: row.asset_id,
+    profile: row.profile,
+    status: row.status,
+    mime: row.mime,
+    bytes: row.bytes,
+    probe: row.probe ?? null,
+    error: row.error,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+export function mediaRoutes(deps: AppDeps): Hono<AppEnv> {
+  const r = new Hono<AppEnv>();
+
+  async function assetResponse(workspaceId: string, asset: AssetRow) {
+    const [renditions, validation] = await Promise.all([deps.media.listRenditions(workspaceId, asset.id), deps.media.validationMatrix(workspaceId, asset.id)]);
+    return { asset: toAssetDto(asset), renditions: renditions.map(toRenditionDto), validation };
+  }
+
+  r.post('/api/media', async (c) => {
+    const contentType = c.req.header('content-type') ?? '';
+    if (!/^multipart\/form-data\s*;/i.test(contentType)) {
+      throw new ProblemError(415, 'Unsupported media type', { detail: 'Send the file as multipart/form-data with the field "file".', code: 'bad_multipart' });
+    }
+    const maxFile = MEDIA_UPLOAD_LIMITS.videoMaxBytes;
+    const declared = Number(c.req.header('content-length') ?? Number.NaN);
+    if (Number.isFinite(declared) && declared > maxFile + MULTIPART_OVERHEAD_BYTES) {
+      throw new ProblemError(413, 'Payload too large', { detail: 'Videos can be at most 2 GB and images at most 30 MB.', code: 'too_large' });
+    }
+    const body = c.req.raw.body;
+    if (!body) throw problems.badRequest('The upload is empty.', { code: 'missing_file' });
+    const workspaceId = c.var.workspaceId;
+    const source = Readable.fromWeb(body as unknown as WebReadableStream<Uint8Array>);
+    const saved = await guard(() =>
+      receiveSingleFile(source, contentType, maxFile, (file, info) =>
+        deps.media.saveUpload({ workspaceId, stream: file, originalName: info.filename, declaredMime: info.mimeType, signal: c.req.raw.signal }),
+      ),
+    );
+    const data = await guard(() => assetResponse(workspaceId, saved.asset));
+    if (saved.deduplicated) c.header('x-cloudclipp-deduplicated', 'true');
+    return respond(c, mediaAssetResponseSchema, data, saved.deduplicated ? 200 : 201);
+  });
+
+  r.get('/api/media/:id', async (c) => {
+    const id = uuidParam(c, 'id');
+    const asset = await deps.media.getAsset(c.var.workspaceId, id);
+    if (!asset) throw problems.notFound('Media');
+    return respond(c, mediaAssetResponseSchema, await guard(() => assetResponse(c.var.workspaceId, asset)));
+  });
+
+  r.delete('/api/media/:id', async (c) => {
+    const id = uuidParam(c, 'id');
+    await guard(() => deps.media.deleteAsset(c.var.workspaceId, id));
+    return c.body(null, 204);
+  });
+
+  r.post('/api/media/:id/fix', async (c) => {
+    const id = uuidParam(c, 'id');
+    const body = await parseJson(c, mediaFixBodySchema);
+    const rows = await guard(() => deps.media.requestFix(c.var.workspaceId, id, body.channelIds));
+    return respond(c, mediaFixResponseSchema, { renditions: rows.map(toRenditionDto) }, 202);
+  });
+
+  r.on(['GET', 'HEAD'], '/api/media/:id/content', async (c) => {
+    const id = uuidParam(c, 'id');
+    const rendition = c.req.query('rendition');
+    if (rendition !== undefined && !isUuid(rendition)) throw problems.notFound('Media');
+    const ref = { assetId: id, renditionId: rendition ?? null };
+    try {
+      return await serveMedia(mediaSourceFor(deps.media, c.var.workspaceId, ref), {
+        method: c.req.method,
+        rangeHeader: c.req.header('range'),
+        cacheControl: 'private, max-age=300',
+      });
+    } catch (err) {
+      throw mediaProblem(err);
+    }
+  });
+
+  return r;
+}

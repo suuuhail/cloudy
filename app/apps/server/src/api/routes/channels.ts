@@ -1,0 +1,600 @@
+/**
+ * Connectors and channels, first-run.md §8. Also exports the helpers the connect routes share
+ * (channel DTO, saving a connected channel, the single-flight refresh, route contexts).
+ *
+ * GET    /api/connectors              -> listConnectorsResponseSchema (manifests via settingsJsonSchema(); setup status)
+ * GET    /api/channels                -> listChannelsResponseSchema (health, token expiry, quota)
+ * DELETE /api/channels/:id            -> 204, soft delete; 409 while deliveries are active or in flight
+ * POST   /api/channels/:id/refresh    -> channelResponseSchema (force a token refresh)
+ * POST   /api/channels/:id/check      -> channelCheckResponseSchema (connector.probe())
+ *
+ * Platform-agnostic: everything platform-specific comes from the connector manifest, the connector
+ * operations and the CONNECTOR_SETUP data. All database work runs through withWorkspace on the
+ * app role (RLS).
+ */
+import { randomUUID } from 'node:crypto';
+import { Hono } from 'hono';
+import { sql } from 'kysely';
+import {
+  channelCheckResponseSchema,
+  channelResponseSchema,
+  isConnectorId,
+  listChannelsResponseSchema,
+  listConnectorsResponseSchema,
+  settingsJsonSchema,
+  type Channel,
+  type ChannelHealth,
+  type ConnectorId,
+  type ConnectorInfo,
+  type Quota,
+  type RateBucketDef,
+} from '@cloudclipp/shared';
+import { CONNECTOR_SETUP, nextMidnightInZone, startOfDayInZone } from '@cloudclipp/shared/connectors-extra/index';
+import { appCredentialAccess, channelRefFromRow, connectorRuntimeConfig, createCtx, createRefreshCtx } from '../../connectors/context';
+import { listConnectors } from '../../connectors/registry';
+import { ConnectorError, type AppCredentialAccess, type ConnectResult, type Connector, type CredentialSecret, type Ctx } from '../../connectors/sdk';
+import { toJson, withWorkspaceOn, type Trx } from '../../db/index';
+import type { ChannelRow, JsonObject, RateBucketRow } from '../../db/types';
+import { emitEvent } from '../../events/index';
+import type { Logger } from '../../log';
+import { clientSecretSchema, insertCredential, readCredential, replaceCredentialSecret, tokenSecretSchema, type TokenSecret } from '../../vault/credentials';
+import { problems, ProblemError } from '../problem';
+import { respond, uuidParam } from '../validate';
+import type { AppDeps, AppEnv } from '../types';
+
+const MINUTE = 60_000;
+/** Deadline for connect / check / refresh calls made from a request. */
+export const ROUTE_CALL_DEADLINE_MS = 30_000;
+/** A token used by a route call must stay valid this long (deadline + 5 min, engine.md §8 step 3). */
+const TOKEN_MIN_VALIDITY_MS = ROUTE_CALL_DEADLINE_MS + 5 * MINUTE;
+/** Same advisory-lock key as the engine (engine/credentials.ts), so refreshes are single-flight across both. */
+export const credentialLockKey = (credentialId: string): string => `cc:credential:${credentialId}`;
+
+/** Delivery states that block deleting a channel (anything that may still publish, or needs a decision). */
+const ACTIVE_DELIVERY_STATES = [
+  'awaiting_approval',
+  'changes_requested',
+  'scheduled',
+  'preparing',
+  'ready',
+  'blocked',
+  'publishing',
+  'retry_wait',
+  'paused',
+  'needs_review',
+  'partially_published',
+] as const;
+const IN_FLIGHT_STATES = ['preparing', 'publishing'] as const;
+
+const OK_HEALTH: readonly ChannelHealth[] = ['healthy', 'expiring'];
+
+export function connectorFor(deps: Pick<AppDeps, 'connectors'>, connectorId: string): Connector {
+  if (!isConnectorId(connectorId)) throw new ProblemError(500, 'Unknown connector', { detail: `This channel uses an unknown connector (${connectorId}).`, code: 'unknown_connector' });
+  return deps.connectors[connectorId];
+}
+
+// ================================================================================================
+// DTOs: health, token expiry and quota
+// ================================================================================================
+
+function plural(op: string): string {
+  return /(s|sh|ch|x)$/.test(op) ? `${op}es` : `${op}s`;
+}
+
+function quotaLabel(def: RateBucketDef): string {
+  if (def.kind === 'calendar') return `${plural(def.op)} today`;
+  if (def.kind === 'rolling' && def.windowSeconds) return `${plural(def.op)} in ${Math.round(def.windowSeconds / 3600)} h`;
+  return plural(def.op);
+}
+
+/** The bucket shown on the channel card: the manifest's first rate bucket (engine.md §11.2 scope keys). */
+function quotaBucketFor(connector: Connector, row: Pick<ChannelRow, 'id' | 'app_credential_id'>): { def: RateBucketDef; key: string } | null {
+  const def = connector.manifest.rate[0];
+  if (!def) return null;
+  if (def.scope === 'channel') return { def, key: `chan:${row.id}:${def.op}` };
+  if (def.scope === 'app') return row.app_credential_id ? { def, key: `app:${row.app_credential_id}:${def.op}` } : null;
+  return null;
+}
+
+function quotaFrom(def: RateBucketDef, bucket: Pick<RateBucketRow, 'capacity' | 'tokens' | 'used' | 'window_start' | 'blocked_until'> | undefined, now: Date): Quota {
+  const total = bucket?.capacity ?? def.capacity;
+  let used = 0;
+  let resetAt: Date | null = null;
+  if (def.kind === 'calendar') {
+    const tz = def.resetTz ?? 'UTC';
+    const start = startOfDayInZone(now, tz);
+    used = bucket && bucket.window_start && bucket.window_start.getTime() >= start.getTime() ? Number(bucket.used) : 0;
+    resetAt = nextMidnightInZone(now, tz);
+  } else if (def.kind === 'rolling') {
+    used = bucket ? Number(bucket.used) : 0;
+  } else {
+    used = bucket ? Math.max(0, total - Math.floor(Number(bucket.tokens))) : 0;
+    resetAt = bucket?.blocked_until ?? null;
+  }
+  return { used, total, resetAt: resetAt ? resetAt.toISOString() : null, label: quotaLabel(def) };
+}
+
+/**
+ * Health shown to the owner: the stored health, turned into `expiring` when a long-lived token
+ * (no OAuth refresh) is inside its warning window (manifest token policy, e.g. 14 days).
+ */
+function displayHealth(connector: Connector, row: Pick<ChannelRow, 'health' | 'health_reason'>, tokenExpiresAt: Date | null, now: Date): { health: ChannelHealth; reason: string | null } {
+  const stored = row.health;
+  if (stored !== 'healthy' || !tokenExpiresAt) return { health: stored, reason: row.health_reason };
+  const leftMs = tokenExpiresAt.getTime() - now.getTime();
+  if (leftMs <= 0) return { health: 'needs_reconnect', reason: 'The access token expired. Reconnect the channel.' };
+  const warn = Math.max(0, ...(connector.manifest.token.warnBeforeExpirySeconds ?? []));
+  if (warn > 0 && leftMs <= warn * 1000) {
+    const days = Math.max(1, Math.round(leftMs / (24 * 60 * MINUTE)));
+    return { health: 'expiring', reason: `The access token expires in about ${days} day${days === 1 ? '' : 's'}.` };
+  }
+  return { health: stored, reason: row.health_reason };
+}
+
+/** Only long-lived tokens get a countdown; OAuth access tokens renew themselves every hour. */
+function shownTokenExpiry(connector: Connector, expiresAt: Date | null): Date | null {
+  return connector.manifest.token.refresh === 'oauth_refresh' ? null : expiresAt;
+}
+
+export function toChannelDto(row: ChannelRow, view: { health: ChannelHealth; healthReason: string | null; tokenExpiresAt: Date | null; quota: Quota | null }): Channel {
+  return {
+    id: row.id,
+    connectorId: row.connector_id as ConnectorId,
+    externalId: row.external_id,
+    displayName: row.display_name,
+    handle: row.handle,
+    avatarUrl: row.avatar_url,
+    health: view.health,
+    healthReason: view.healthReason,
+    tokenExpiresAt: view.tokenExpiresAt ? view.tokenExpiresAt.toISOString() : null,
+    quota: view.quota,
+    settings: row.settings ?? {},
+    capabilities: row.capabilities ?? {},
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+/** Channel DTOs for rows of one workspace (one credential and one bucket query for all). */
+export async function channelViews(trx: Trx, deps: Pick<AppDeps, 'connectors' | 'now'>, rows: readonly ChannelRow[]): Promise<Channel[]> {
+  if (rows.length === 0) return [];
+  const now = deps.now();
+  const credIds = rows.map((r) => r.credential_id).filter((v): v is string => v !== null);
+  const creds = credIds.length
+    ? await trx.selectFrom('credential').select(['id', 'expires_at']).where('id', 'in', credIds).execute()
+    : [];
+  const keys = rows.map((r) => (isConnectorId(r.connector_id) ? quotaBucketFor(deps.connectors[r.connector_id], r)?.key : undefined)).filter((k): k is string => k !== undefined);
+  const buckets = keys.length
+    ? await trx.selectFrom('rate_bucket').select(['scope_key', 'capacity', 'tokens', 'used', 'window_start', 'blocked_until']).where('scope_key', 'in', keys).execute()
+    : [];
+  return rows.map((row) => {
+    const connector = connectorFor(deps, row.connector_id);
+    const expiresAt = creds.find((c) => c.id === row.credential_id)?.expires_at ?? null;
+    const qb = quotaBucketFor(connector, row);
+    const quota = qb ? quotaFrom(qb.def, buckets.find((b) => b.scope_key === qb.key), now) : null;
+    const h = displayHealth(connector, row, expiresAt, now);
+    return toChannelDto(row, { health: h.health, healthReason: h.reason, tokenExpiresAt: shownTokenExpiry(connector, expiresAt), quota });
+  });
+}
+
+export async function channelView(trx: Trx, deps: Pick<AppDeps, 'connectors' | 'now'>, row: ChannelRow): Promise<Channel> {
+  const [view] = await channelViews(trx, deps, [row]);
+  if (!view) throw new Error('channel view missing');
+  return view;
+}
+
+// ================================================================================================
+// Saving a connected channel (create, or reconnect keeping the channel id)
+// ================================================================================================
+
+function toCredentialSecret(s: TokenSecret): CredentialSecret {
+  const json = JSON.parse(JSON.stringify(s)) as JsonObject;
+  const out: CredentialSecret = { accessToken: s.accessToken };
+  for (const [k, v] of Object.entries(json)) if (k !== 'accessToken') out[k] = v;
+  return out;
+}
+
+export interface SaveChannelInput {
+  workspaceId: string;
+  connectorId: ConnectorId;
+  result: ConnectResult;
+  appCredentialId: string | null;
+  /** When reconnecting a specific channel: its id (the external id must match). */
+  reconnectChannelId?: string | null;
+}
+
+export interface SavedChannel {
+  row: ChannelRow;
+  reconnected: boolean;
+}
+
+export class ChannelMismatchError extends ProblemError {
+  constructor() {
+    super(409, 'Different account', { detail: 'You signed in to a different account than the channel you are reconnecting. Nothing was changed.', code: 'channel_mismatch' });
+  }
+}
+
+export class MissingRefreshTokenError extends ProblemError {
+  constructor() {
+    super(422, 'No refresh token', {
+      detail: 'The platform did not return a refresh token, so the connection would stop working within the hour. Remove CloudClipp from your account permissions and connect again.',
+      code: 'no_refresh_token',
+    });
+  }
+}
+
+/**
+ * first-run.md §9: create the channel, or, when the same external id is already connected, update
+ * its credential and details and keep the channel id (reconnect). An OAuth reconnect that returns
+ * no refresh token keeps the saved one (platforms/youtube.md §7).
+ */
+export async function saveConnectedChannel(trx: Trx, deps: Pick<AppDeps, 'vault' | 'connectors'>, input: SaveChannelInput): Promise<SavedChannel> {
+  const { workspaceId, connectorId, result } = input;
+  const connector = deps.connectors[connectorId];
+  const existing = await trx
+    .selectFrom('channel')
+    .selectAll()
+    .where('workspace_id', '=', workspaceId)
+    .where('connector_id', '=', connectorId)
+    .where('external_id', '=', result.externalId)
+    .where('deleted_at', 'is', null)
+    .forUpdate()
+    .executeTakeFirst();
+  if (input.reconnectChannelId && existing?.id !== input.reconnectChannelId) throw new ChannelMismatchError();
+
+  let secret = result.credential?.secret ?? null;
+  if (result.credential && connector.manifest.token.refresh === 'oauth_refresh' && !secret?.refreshToken) {
+    const old = existing?.credential_id ? await readCredential(trx, deps.vault, workspaceId, existing.credential_id, tokenSecretSchema) : null;
+    if (!old?.secret.refreshToken) throw new MissingRefreshTokenError();
+    secret = { ...(secret ?? { accessToken: '' }), refreshToken: old.secret.refreshToken };
+  }
+
+  if (existing) {
+    let credentialId = existing.credential_id;
+    if (result.credential && secret) {
+      if (credentialId) {
+        await replaceCredentialSecret(trx, deps.vault, { workspaceId, credentialId, secret, expiresAt: result.credential.expiresAt, refreshAfter: result.credential.refreshAfter });
+      } else {
+        credentialId = await insertCredential(trx, deps.vault, {
+          workspaceId,
+          ownerKind: 'channel',
+          ownerId: existing.id,
+          kind: result.credential.kind,
+          secret,
+          expiresAt: result.credential.expiresAt,
+          refreshAfter: result.credential.refreshAfter,
+        });
+      }
+    }
+    const row = await trx
+      .updateTable('channel')
+      .set({
+        display_name: result.displayName,
+        handle: result.handle,
+        avatar_url: result.avatarUrl,
+        credential_id: credentialId,
+        app_credential_id: input.appCredentialId,
+        connector_version: connector.manifest.version,
+        capabilities: toJson(result.capabilities),
+        settings: toJson({ ...(existing.settings ?? {}), ...result.settings }),
+        health: 'healthy',
+        health_reason: null,
+      })
+      .where('id', '=', existing.id)
+      .where('workspace_id', '=', workspaceId)
+      .returningAll()
+      .executeTakeFirstOrThrow();
+    if (!OK_HEALTH.includes(existing.health)) {
+      await emitEvent(trx, {
+        type: 'channel.recovered',
+        subjectKind: 'channel',
+        subjectId: row.id,
+        payload: { channelId: row.id, connectorId, health: 'healthy', previousHealth: existing.health, reason: 'reconnected' },
+      });
+    }
+    return { row, reconnected: true };
+  }
+
+  const channelId = randomUUID();
+  const credentialId =
+    result.credential && secret
+      ? await insertCredential(trx, deps.vault, {
+          workspaceId,
+          ownerKind: 'channel',
+          ownerId: channelId,
+          kind: result.credential.kind,
+          secret,
+          expiresAt: result.credential.expiresAt,
+          refreshAfter: result.credential.refreshAfter,
+        })
+      : null;
+  const row = await trx
+    .insertInto('channel')
+    .values({
+      id: channelId,
+      workspace_id: workspaceId,
+      connector_id: connectorId,
+      connector_version: connector.manifest.version,
+      external_id: result.externalId,
+      display_name: result.displayName,
+      handle: result.handle,
+      avatar_url: result.avatarUrl,
+      app_credential_id: input.appCredentialId,
+      credential_id: credentialId,
+      capabilities: toJson(result.capabilities),
+      settings: toJson(result.settings),
+    })
+    .returningAll()
+    .executeTakeFirstOrThrow();
+  return { row, reconnected: false };
+}
+
+// ================================================================================================
+// Credentials from a request: app access, single-flight refresh, connector contexts
+// ================================================================================================
+
+/** The owner's app credential with the secret decrypted on demand in its own short transaction. */
+export async function appAccessFor(deps: Pick<AppDeps, 'dbs' | 'vault'>, workspaceId: string, appCredentialId: string): Promise<AppCredentialAccess> {
+  const row = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
+    trx.selectFrom('app_credential').select(['id', 'client_id', 'secret_credential_id']).where('id', '=', appCredentialId).executeTakeFirst(),
+  );
+  if (!row) throw problems.conflict('The platform app credential is missing. Add it in Settings → Platform apps.', { code: 'needs_app_credential' });
+  const secretId = row.secret_credential_id;
+  return {
+    id: row.id,
+    clientId: row.client_id,
+    async getClientSecret() {
+      if (!secretId) throw new ConnectorError('permission_missing', 'The platform app has no client secret saved. Add it in Settings → Platform apps.');
+      const cred = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => readCredential(trx, deps.vault, workspaceId, secretId, clientSecretSchema));
+      if (!cred) throw new ConnectorError('permission_missing', 'The platform app secret is missing. Add it again in Settings → Platform apps.');
+      return cred.secret.clientSecret;
+    },
+  };
+}
+
+async function setHealth(trx: Trx, row: Pick<ChannelRow, 'id' | 'workspace_id' | 'health' | 'connector_id'>, health: ChannelHealth, reason: string | null): Promise<void> {
+  await trx.updateTable('channel').set({ health, health_reason: reason }).where('id', '=', row.id).where('workspace_id', '=', row.workspace_id).execute();
+  const wasOk = OK_HEALTH.includes(row.health);
+  const isOk = OK_HEALTH.includes(health);
+  if (wasOk !== isOk) {
+    await emitEvent(trx, {
+      type: isOk ? 'channel.recovered' : 'channel.unhealthy',
+      subjectKind: 'channel',
+      subjectId: row.id,
+      payload: { channelId: row.id, connectorId: row.connector_id, health, previousHealth: row.health, ...(reason ? { reason } : {}) },
+    });
+  }
+}
+
+export interface FreshAccessToken {
+  accessToken: string;
+  refreshed: boolean;
+  expiresAt: Date | null;
+}
+
+/**
+ * Single-flight credential refresh (engine.md §11.4) from a request: advisory lock on the
+ * credential (same key as the engine), re-read, refresh only when forced or about to expire,
+ * compare-and-set write. A definite refusal (auth_revoked / permission_missing) marks the channel
+ * needs_reconnect; a transient failure changes nothing but `last_refresh_error`.
+ */
+export async function refreshChannelCredential(
+  deps: Pick<AppDeps, 'dbs' | 'vault' | 'http' | 'config' | 'connectors' | 'now'>,
+  channel: ChannelRow,
+  log: Logger,
+  opts: { force: boolean; minValidityMs?: number },
+): Promise<FreshAccessToken> {
+  const connector = connectorFor(deps, channel.connector_id);
+  const credentialId = channel.credential_id;
+  const workspaceId = channel.workspace_id;
+  if (!credentialId) throw problems.conflict('This channel has no saved credential. Reconnect it.', { code: 'no_credential' });
+  type Out = { ok: true; token: FreshAccessToken } | { ok: false; error: ConnectorError };
+  const out: Out = await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+    await sql`select pg_advisory_xact_lock(hashtextextended(${credentialLockKey(credentialId)}, 0))`.execute(trx);
+    const cred = await readCredential(trx, deps.vault, workspaceId, credentialId, tokenSecretSchema);
+    if (!cred) return { ok: false, error: new ConnectorError('auth_revoked', 'The channel credential is missing. Reconnect it.') };
+    const now = deps.now();
+    const fresh = cred.expiresAt === null || cred.expiresAt.getTime() - now.getTime() > (opts.minValidityMs ?? 0);
+    if ((!opts.force && fresh) || connector.manifest.token.refresh === 'none') {
+      return { ok: true, token: { accessToken: cred.secret.accessToken, refreshed: false, expiresAt: cred.expiresAt } };
+    }
+    const current = await trx.selectFrom('channel').selectAll().where('id', '=', channel.id).executeTakeFirst();
+    const app = channel.app_credential_id ? await appCredentialAccess(trx, deps.vault, workspaceId, channel.app_credential_id) : undefined;
+    const rctx = createRefreshCtx({
+      channel: channelRefFromRow(current ?? channel),
+      http: deps.http,
+      log,
+      signal: AbortSignal.timeout(ROUTE_CALL_DEADLINE_MS),
+      config: connectorRuntimeConfig(deps.config),
+      now: deps.now,
+      ...(app ? { app } : {}),
+    });
+    let refreshed;
+    try {
+      refreshed = await connector.refresh(rctx, { kind: cred.kind, secret: toCredentialSecret(cred.secret), expiresAt: cred.expiresAt, refreshAfter: cred.refreshAfter });
+    } catch (err) {
+      if (!(err instanceof ConnectorError)) throw err;
+      await trx.updateTable('credential').set({ last_refresh_error: err.userMessage }).where('id', '=', credentialId).execute();
+      if (err.kind === 'auth_revoked' || err.kind === 'permission_missing') await setHealth(trx, current ?? channel, 'needs_reconnect', err.userMessage);
+      log.warn({ channel_id: channel.id, kind: err.kind }, 'credential refresh failed');
+      return { ok: false, error: err };
+    }
+    const c = refreshed.credential;
+    const written = await replaceCredentialSecret(trx, deps.vault, { workspaceId, credentialId, secret: c.secret, expiresAt: c.expiresAt, refreshAfter: c.refreshAfter, expectedVersion: cred.version });
+    if (!written) {
+      const again = await readCredential(trx, deps.vault, workspaceId, credentialId, tokenSecretSchema);
+      if (!again) return { ok: false, error: new ConnectorError('auth_revoked', 'The channel credential is missing. Reconnect it.') };
+      return { ok: true, token: { accessToken: again.secret.accessToken, refreshed: false, expiresAt: again.expiresAt } };
+    }
+    if (current && !OK_HEALTH.includes(current.health) && current.health !== 'degraded') await setHealth(trx, current, 'healthy', null);
+    log.info({ channel_id: channel.id, expires_at: c.expiresAt ? c.expiresAt.toISOString() : null }, 'credential refreshed');
+    return { ok: true, token: { accessToken: c.secret.accessToken, refreshed: true, expiresAt: c.expiresAt } };
+  });
+  if (!out.ok) throw out.error;
+  return out.token;
+}
+
+/** A connector Ctx for a request (check / probe). `getAccessToken` refreshes single-flight when needed. */
+export async function routeCtx(deps: AppDeps, channel: ChannelRow, log: Logger): Promise<Ctx> {
+  const app = channel.app_credential_id ? await appAccessFor(deps, channel.workspace_id, channel.app_credential_id) : undefined;
+  // Same rule as the engine (engine/credentials.ts getAccessToken): a channel of a `connect: 'none'`
+  // connector (Sandbox) has no credential and gets an empty token; any other channel needs one.
+  const noCredential = !channel.credential_id && connectorFor(deps, channel.connector_id).manifest.connect === 'none';
+  return createCtx({
+    channel: channelRefFromRow(channel),
+    http: deps.http,
+    log,
+    signal: AbortSignal.timeout(ROUTE_CALL_DEADLINE_MS),
+    config: connectorRuntimeConfig(deps.config),
+    now: deps.now,
+    media: deps.media.helpersFor(channel.workspace_id),
+    getAccessToken: async () =>
+      noCredential ? '' : (await refreshChannelCredential(deps, channel, log, { force: false, minValidityMs: TOKEN_MIN_VALIDITY_MS })).accessToken,
+    ...(app ? { app } : {}),
+  });
+}
+
+async function loadChannel(deps: AppDeps, workspaceId: string, id: string): Promise<ChannelRow> {
+  const row = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
+    trx.selectFrom('channel').selectAll().where('id', '=', id).where('deleted_at', 'is', null).executeTakeFirst(),
+  );
+  if (!row) throw problems.notFound('Channel');
+  return row;
+}
+
+// ================================================================================================
+// GET /api/connectors
+// ================================================================================================
+
+async function connectorInfos(deps: AppDeps, workspaceId: string): Promise<ConnectorInfo[]> {
+  const apps = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => trx.selectFrom('app_credential').select(['platform', 'secret_credential_id']).execute());
+  return listConnectors({ sandboxEnabled: deps.config.ENABLE_SANDBOX })
+    .map((c) => deps.connectors[c.manifest.id])
+    .map((c) => {
+      const m = c.manifest;
+      const setup = CONNECTOR_SETUP[m.id];
+      const issues: ConnectorInfo['setup']['issues'] = [];
+      if (m.appCredential === 'required' && !apps.some((a) => a.platform === m.id && a.secret_credential_id !== null)) {
+        issues.push({ code: 'needs_app_credential', message: `Add your ${m.name} app (client ID and secret) in Settings → Platform apps.` });
+      }
+      if (setup.mediaPublicUrl && !deps.config.MEDIA_PUBLIC_URL) {
+        issues.push({ code: 'needs_media_public_url', message: `${m.name} downloads media from a public link. Set MEDIA_PUBLIC_URL (see docs/guides/public-media-tunnel.md).` });
+      }
+      const apiVersion = setup.apiVersionConfigKey ? { ...m.apiVersion, value: deps.config[setup.apiVersionConfigKey] } : { ...m.apiVersion };
+      return {
+        id: m.id,
+        name: m.name,
+        version: m.version,
+        connect: m.connect,
+        appCredential: m.appCredential,
+        scopes: [...m.scopes],
+        postTypes: m.postTypes.map((t) => ({ id: t.id, label: t.label, media: { min: t.media.min, max: t.media.max, kinds: [...t.media.kinds] } })),
+        capabilities: { ...m.capabilities },
+        text: { maxChars: m.text.maxChars, counting: m.text.counting, fields: m.text.fields.map((f) => ({ ...f })) },
+        mediaRules: Object.fromEntries(Object.entries(m.mediaRules).map(([k, v]) => [k, JSON.parse(JSON.stringify(v)) as Record<string, unknown>])),
+        settingsJsonSchema: settingsJsonSchema(m.id),
+        idempotency: m.idempotency,
+        apiVersion,
+        setup: { ready: issues.length === 0, issues },
+      };
+    });
+}
+
+// ================================================================================================
+// routes
+// ================================================================================================
+
+export function channelRoutes(deps: AppDeps): Hono<AppEnv> {
+  const r = new Hono<AppEnv>();
+
+  r.get('/api/connectors', async (c) => respond(c, listConnectorsResponseSchema, { items: await connectorInfos(deps, c.var.workspaceId) }));
+
+  r.get('/api/channels', async (c) => {
+    // Channels of connectors that are not offered (the Sandbox when ENABLE_SANDBOX is off) are hidden.
+    const offered = new Set<string>(listConnectors({ sandboxEnabled: deps.config.ENABLE_SANDBOX }).map((k) => k.manifest.id));
+    const items = await withWorkspaceOn(deps.dbs.app, c.var.workspaceId, async (trx) => {
+      const rows = await trx.selectFrom('channel').selectAll().where('deleted_at', 'is', null).orderBy('created_at', 'asc').execute();
+      return channelViews(trx, deps, rows.filter((row) => offered.has(row.connector_id)));
+    });
+    return respond(c, listChannelsResponseSchema, { items });
+  });
+
+  r.delete('/api/channels/:id', async (c) => {
+    const id = uuidParam(c, 'id');
+    const workspaceId = c.var.workspaceId;
+    await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+      const row = await trx.selectFrom('channel').selectAll().where('id', '=', id).where('deleted_at', 'is', null).forUpdate().executeTakeFirst();
+      if (!row) throw problems.notFound('Channel');
+      const active = await trx
+        .selectFrom('delivery')
+        .select(['state'])
+        .where('channel_id', '=', id)
+        .where('state', 'in', [...ACTIVE_DELIVERY_STATES])
+        .forShare()
+        .execute();
+      const openAttempts = await trx
+        .selectFrom('attempt')
+        .innerJoin('part', (j) => j.onRef('part.id', '=', 'attempt.part_id').onRef('part.workspace_id', '=', 'attempt.workspace_id'))
+        .innerJoin('delivery', (j) => j.onRef('delivery.id', '=', 'part.delivery_id').onRef('delivery.workspace_id', '=', 'part.workspace_id'))
+        .select(['attempt.id'])
+        .where('delivery.channel_id', '=', id)
+        .where('attempt.outcome', 'in', ['dispatching', 'unknown'])
+        .limit(1)
+        .execute();
+      if (openAttempts.length > 0 || active.some((d) => (IN_FLIGHT_STATES as readonly string[]).includes(d.state))) {
+        throw problems.conflict('Posts on this channel are being published right now. Try again when they finish.', { code: 'publishing_in_progress' });
+      }
+      if (active.length > 0) {
+        throw problems.conflict(`${active.length} scheduled or unresolved post${active.length === 1 ? '' : 's'} still use this channel. Cancel or resolve them first.`, {
+          code: 'channel_in_use',
+          extra: { activeDeliveries: active.length },
+        });
+      }
+      await trx.updateTable('channel').set({ deleted_at: deps.now(), credential_id: null, health: 'revoked', health_reason: 'Removed by the owner.' }).where('id', '=', id).execute();
+      // The token is useless once the channel is gone: delete it (secrets are not kept for removed channels).
+      if (row.credential_id) await trx.deleteFrom('credential').where('id', '=', row.credential_id).execute();
+    });
+    return c.body(null, 204);
+  });
+
+  r.post('/api/channels/:id/refresh', async (c) => {
+    const id = uuidParam(c, 'id');
+    const row = await loadChannel(deps, c.var.workspaceId, id);
+    const connector = connectorFor(deps, row.connector_id);
+    if (connector.manifest.token.refresh === 'none' || !row.credential_id) {
+      throw problems.conflict('This channel has no token to refresh.', { code: 'no_credential' });
+    }
+    await refreshChannelCredential(deps, row, c.var.log, { force: true });
+    const channel = await withWorkspaceOn(deps.dbs.app, c.var.workspaceId, async (trx) => {
+      const fresh = await trx.selectFrom('channel').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+      return channelView(trx, deps, fresh);
+    });
+    return respond(c, channelResponseSchema, { channel });
+  });
+
+  r.post('/api/channels/:id/check', async (c) => {
+    const id = uuidParam(c, 'id');
+    const workspaceId = c.var.workspaceId;
+    const row = await loadChannel(deps, workspaceId, id);
+    const connector = connectorFor(deps, row.connector_id);
+    const log = c.var.log.child({ channel_id: id });
+    const ctx = await routeCtx(deps, row, log);
+    const probe = await connector.probe(ctx);
+    const result = await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+      const current = await trx.selectFrom('channel').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+      // `expiring` is derived from the token expiry when shown; the stored health is the probe's verdict.
+      await setHealth(trx, current, probe.health === 'expiring' ? 'healthy' : probe.health, probe.health === 'healthy' ? null : (probe.reason ?? null));
+      const updated = await trx.selectFrom('channel').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+      const view = await channelView(trx, deps, updated);
+      const firstBucket = connector.manifest.rate[0];
+      const label = view.quota?.label ?? (firstBucket ? quotaLabel(firstBucket) : 'posts');
+      const quota: Quota | null = probe.quota
+        ? { used: probe.quota.used, total: probe.quota.total, resetAt: probe.quota.resetAt ? probe.quota.resetAt.toISOString() : null, label }
+        : view.quota;
+      return { channel: { ...view, ...(probe.quota ? { quota } : {}) }, probe: { health: probe.health, reason: probe.reason ?? null, quota } };
+    });
+    return respond(c, channelCheckResponseSchema, result);
+  });
+
+  return r;
+}
