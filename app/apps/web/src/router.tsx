@@ -1,0 +1,245 @@
+/**
+ * TanStack Router (code-based route tree) for the screens in docs/spec/ui.md §3.
+ *
+ * - /signin                 sign up / sign in (public)
+ * - _app layout             requires a session (GET /api/me); app shell around every screen
+ *   - /                     Dashboard ("Mission control")
+ *   - /compose              Compose (?pieceId= edits an existing piece)
+ *   - /calendar             Calendar (week / month)
+ *   - /deliveries           Deliveries list
+ *   - /deliveries/$id       Delivery detail + timeline
+ *   - /channels             Channels + connect wizard (?connected= / ?error= after a YouTube or LinkedIn callback)
+ *   - /settings             Settings
+ *   - /sandbox              Sandbox feed (dev only)
+ *
+ * Each route has a loader for its main data, so loading and error states are route-level
+ * (pendingComponent / errorComponent); secondary panels handle their own states.
+ */
+import type { QueryClient } from '@tanstack/react-query';
+import { createRootRouteWithContext, createRoute, createRouter, isRedirect, Outlet, redirect } from '@tanstack/react-router';
+import { MotionConfig } from 'motion/react';
+import { lazy } from 'react';
+import { Aurora } from './components/Brand';
+import { NotFound, RouteError, RoutePending } from './components/RouteStates';
+import { ToastProvider } from './components/ui';
+import { AuthScreen } from './features/auth/AuthScreen';
+import { ChannelsScreen } from './features/channels/ChannelsScreen';
+import { DashboardScreen } from './features/dashboard/DashboardScreen';
+import { DeliveriesScreen } from './features/deliveries/DeliveriesScreen';
+import { DeliveryDetailScreen } from './features/deliveries/DeliveryDetailScreen';
+import { SandboxFeedScreen } from './features/sandbox/SandboxFeedScreen';
+import { SettingsScreen } from './features/settings/SettingsScreen';
+import { AppShell } from './features/shell/AppShell';
+import { appCredentialsQuery, channelsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, meQuery, pieceQuery, sandboxFeedQuery } from './lib/queries';
+import { queryClient } from './lib/query';
+import type { CalendarSearch, ChannelsSearch, DeliveriesSearch } from './lib/search';
+
+// The heaviest screens (TipTap editor, drag and drop) load on demand; the router's pending state
+// covers the download.
+const ComposeScreen = lazy(() => import('./features/compose/ComposeScreen').then((m) => ({ default: m.ComposeScreen })));
+const CalendarScreen = lazy(() => import('./features/calendar/CalendarScreen').then((m) => ({ default: m.CalendarScreen })));
+
+export interface RouterContext {
+  queryClient: QueryClient;
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 && v.length < 500 ? v : undefined;
+}
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function uuid(v: unknown): string | undefined {
+  const s = str(v);
+  return s && UUID.test(s) ? s : undefined;
+}
+
+function RootLayout() {
+  return (
+    <MotionConfig reducedMotion="user">
+      <ToastProvider>
+        <Aurora />
+        <Outlet />
+      </ToastProvider>
+    </MotionConfig>
+  );
+}
+
+const rootRoute = createRootRouteWithContext<RouterContext>()({
+  component: RootLayout,
+  notFoundComponent: NotFound,
+  errorComponent: RouteError,
+});
+
+const signInRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/signin',
+  validateSearch: (s: Record<string, unknown>): { next?: string } => {
+    const next = str(s.next);
+    return next ? { next } : {};
+  },
+  component: function SignInRoute() {
+    const { next } = signInRoute.useSearch();
+    return <AuthScreen {...(next ? { next } : {})} />;
+  },
+});
+
+/** Layout for signed-in screens. 401 → /signin; other failures → route error boundary. */
+const appRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  id: 'app',
+  beforeLoad: async ({ context, location }) => {
+    // The rail needs install status (Sandbox feed item); fetch it alongside the session.
+    void context.queryClient.prefetchQuery(installQuery);
+    try {
+      await context.queryClient.ensureQueryData(meQuery);
+    } catch (err) {
+      if (isRedirect(err)) throw err;
+      if (isUnauthorized(err)) throw redirect({ to: '/signin', search: location.href === '/' ? {} : { next: location.href } });
+      throw err;
+    }
+  },
+  component: AppShell,
+  errorComponent: RouteError,
+  pendingComponent: RoutePending,
+});
+
+const dashboardRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/',
+  loader: ({ context }) => context.queryClient.ensureQueryData(channelsQuery),
+  component: DashboardScreen,
+});
+
+const composeRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/compose',
+  validateSearch: (s: Record<string, unknown>): { pieceId?: string } => {
+    const pieceId = uuid(s.pieceId);
+    return pieceId ? { pieceId } : {};
+  },
+  loaderDeps: ({ search }) => ({ pieceId: search.pieceId }),
+  loader: async ({ context, deps }) => {
+    await context.queryClient.ensureQueryData(channelsQuery);
+    if (deps.pieceId) await context.queryClient.ensureQueryData(pieceQuery(deps.pieceId));
+  },
+  component: function ComposeRoute() {
+    const { pieceId } = composeRoute.useSearch();
+    return <ComposeScreen key={pieceId ?? 'new'} {...(pieceId ? { pieceId } : {})} />;
+  },
+});
+
+const calendarRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/calendar',
+  validateSearch: (s: Record<string, unknown>): CalendarSearch => {
+    const out: CalendarSearch = {};
+    if (s.view === 'week' || s.view === 'month') out.view = s.view;
+    const date = str(s.date);
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) out.date = date;
+    const channelId = uuid(s.channelId);
+    if (channelId) out.channelId = channelId;
+    const state = str(s.state);
+    if (state) out.state = state;
+    return out;
+  },
+  loader: ({ context }) => context.queryClient.ensureQueryData(channelsQuery),
+  component: function CalendarRoute() {
+    const search = calendarRoute.useSearch();
+    return <CalendarScreen search={search} />;
+  },
+});
+
+const deliveriesRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/deliveries',
+  validateSearch: (s: Record<string, unknown>): DeliveriesSearch => {
+    const out: DeliveriesSearch = {};
+    const state = str(s.state);
+    if (state) out.state = state;
+    const channelId = uuid(s.channelId);
+    if (channelId) out.channelId = channelId;
+    return out;
+  },
+  loaderDeps: ({ search }) => search,
+  loader: ({ context, deps }) =>
+    context.queryClient.ensureQueryData(
+      deliveriesQuery({ ...(deps.state ? { state: deps.state.split(',') } : {}), ...(deps.channelId ? { channelId: deps.channelId } : {}) }),
+    ),
+  component: function DeliveriesRoute() {
+    const search = deliveriesRoute.useSearch();
+    return <DeliveriesScreen search={search} />;
+  },
+});
+
+const deliveryRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/deliveries/$id',
+  loader: ({ context, params }) => context.queryClient.ensureQueryData(deliveryQuery(params.id)),
+  component: function DeliveryRoute() {
+    const { id } = deliveryRoute.useParams();
+    return <DeliveryDetailScreen id={id} />;
+  },
+});
+
+const channelsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/channels',
+  validateSearch: (s: Record<string, unknown>): ChannelsSearch => {
+    const out: ChannelsSearch = {};
+    const connected = str(s.connected);
+    if (connected) out.connected = connected;
+    const error = str(s.error);
+    if (error) out.error = error;
+    return out;
+  },
+  loader: ({ context }) => context.queryClient.ensureQueryData(channelsQuery),
+  component: function ChannelsRoute() {
+    const search = channelsRoute.useSearch();
+    return <ChannelsScreen search={search} />;
+  },
+});
+
+const settingsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/settings',
+  loader: ({ context }) => context.queryClient.ensureQueryData(appCredentialsQuery),
+  component: SettingsScreen,
+});
+
+const sandboxRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/sandbox',
+  validateSearch: (s: Record<string, unknown>): { channelId?: string } => {
+    const channelId = uuid(s.channelId);
+    return channelId ? { channelId } : {};
+  },
+  loaderDeps: ({ search }) => ({ channelId: search.channelId }),
+  loader: ({ context, deps }) => context.queryClient.ensureQueryData(sandboxFeedQuery(deps.channelId)),
+  component: function SandboxRoute() {
+    const { channelId } = sandboxRoute.useSearch();
+    return <SandboxFeedScreen {...(channelId ? { channelId } : {})} />;
+  },
+});
+
+export const routeTree = rootRoute.addChildren([
+  signInRoute,
+  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, settingsRoute, sandboxRoute]),
+]);
+
+export const router = createRouter({
+  routeTree,
+  context: { queryClient },
+  defaultPreload: 'intent',
+  // Data freshness is TanStack Query's job; the router only waits for ensureQueryData.
+  defaultPreloadStaleTime: 0,
+  defaultPendingMs: 150,
+  defaultPendingComponent: RoutePending,
+  defaultErrorComponent: RouteError,
+  defaultNotFoundComponent: NotFound,
+  scrollRestoration: true,
+});
+
+declare module '@tanstack/react-router' {
+  interface Register {
+    router: typeof router;
+  }
+}

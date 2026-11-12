@@ -1,0 +1,403 @@
+@import 'tailwindcss';
+
+/*
+ * Design tokens (docs/spec/ui.md §1, "white glass mission control").
+ * Restyle by changing tokens here, not components. Tailwind v4 reads them through @theme, so every
+ * utility (bg-glass, text-ink-2, rounded-card, ...) follows these values.
+ */
+:root {
+  /* surfaces */
+  --cc-bg: #f7f8fc;
+  --cc-glass-fill: rgba(255, 255, 255, 0.55);
+  --cc-glass-fill-strong: rgba(255, 255, 255, 0.78);
+  --cc-glass-fill-soft: rgba(255, 255, 255, 0.4);
+  --cc-glass-border: rgba(255, 255, 255, 0.7);
+  --cc-glass-highlight: rgba(255, 255, 255, 0.9);
+  --cc-glass-blur: 18px;
+  --cc-glass-saturate: 160%;
+  --cc-glass-shadow: 0 8px 32px rgba(31, 38, 135, 0.08);
+  --cc-glass-shadow-lift: 0 14px 40px rgba(31, 38, 135, 0.14);
+  --cc-hairline: rgba(15, 23, 42, 0.08);
+
+  /* text */
+  --cc-ink: #0f172a;
+  --cc-ink-2: #475569;
+  --cc-muted: #94a3b8;
+  /* muted text that still reaches 4.5:1 on white glass */
+  --cc-muted-strong: #64748b;
+
+  /* aurora */
+  --cc-violet: #8b5cf6;
+  --cc-cyan: #22d3ee;
+  --cc-pink: #f472b6;
+  --cc-aurora-opacity: 0.22;
+
+  /* accent */
+  --cc-accent-from: #7c3aed;
+  --cc-accent-to: #06b6d4;
+  --cc-accent-gradient: linear-gradient(120deg, var(--cc-accent-from), var(--cc-accent-to));
+
+  /* state tones (ui.md §1 table) */
+  --cc-tone-slate: #64748b;
+  --cc-tone-indigo: #4f46e5;
+  --cc-tone-cyan: #0891b2;
+  --cc-tone-emerald: #059669;
+  --cc-tone-amber: #d97706;
+  --cc-tone-orange: #ea580c;
+  --cc-tone-rose: #e11d48;
+  --cc-tone-gray: #6b7280;
+  --cc-tone-violet: #7c3aed;
+
+  /* shape */
+  --cc-radius-card: 20px;
+  --cc-radius-control: 14px;
+  --cc-radius-pill: 999px;
+
+  /* motion */
+  --cc-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --cc-dur-fast: 140ms;
+  --cc-dur: 220ms;
+
+  /* layout */
+  --cc-rail-width: 232px;
+  --cc-rail-width-collapsed: 76px;
+  --cc-topbar-height: 64px;
+}
+
+@theme {
+  --font-sans: 'Plus Jakarta Sans Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+
+  --color-bg: var(--cc-bg);
+  --color-ink: var(--cc-ink);
+  --color-ink-2: var(--cc-ink-2);
+  --color-muted: var(--cc-muted);
+  --color-muted-strong: var(--cc-muted-strong);
+  --color-hairline: var(--cc-hairline);
+  --color-glass: var(--cc-glass-fill);
+  --color-glass-strong: var(--cc-glass-fill-strong);
+  --color-glass-soft: var(--cc-glass-fill-soft);
+  --color-accent-from: var(--cc-accent-from);
+  --color-accent-to: var(--cc-accent-to);
+  --color-violet: var(--cc-violet);
+  --color-cyan: var(--cc-cyan);
+  --color-pink: var(--cc-pink);
+
+  --color-tone-slate: var(--cc-tone-slate);
+  --color-tone-indigo: var(--cc-tone-indigo);
+  --color-tone-cyan: var(--cc-tone-cyan);
+  --color-tone-emerald: var(--cc-tone-emerald);
+  --color-tone-amber: var(--cc-tone-amber);
+  --color-tone-orange: var(--cc-tone-orange);
+  --color-tone-rose: var(--cc-tone-rose);
+  --color-tone-gray: var(--cc-tone-gray);
+  --color-tone-violet: var(--cc-tone-violet);
+
+  --radius-card: var(--cc-radius-card);
+  --radius-control: var(--cc-radius-control);
+  --radius-pill: var(--cc-radius-pill);
+
+  --shadow-glass: var(--cc-glass-shadow);
+  --shadow-lift: var(--cc-glass-shadow-lift);
+}
+
+/* ------------------------------------------------------------------------------------ base */
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--cc-bg);
+  color: var(--cc-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--cc-accent-from) 22%, transparent);
+}
+
+/* Fallback focus ring for anything without the gradient ring (2 px, accent). */
+:focus-visible {
+  outline: 2px solid var(--cc-accent-from);
+  outline-offset: 2px;
+}
+
+/* ------------------------------------------------------------------------------------ components */
+
+@layer components {
+  /* Frosted glass panel (ui.md §1). Text sits on fill >= 0.55, never on the aurora directly. */
+  .cc-glass {
+    background: var(--cc-glass-fill);
+    -webkit-backdrop-filter: blur(var(--cc-glass-blur)) saturate(var(--cc-glass-saturate));
+    backdrop-filter: blur(var(--cc-glass-blur)) saturate(var(--cc-glass-saturate));
+    border: 1px solid var(--cc-glass-border);
+    box-shadow:
+      var(--cc-glass-shadow),
+      inset 0 1px 0 var(--cc-glass-highlight);
+  }
+  .cc-glass-strong {
+    background: var(--cc-glass-fill-strong);
+    -webkit-backdrop-filter: blur(var(--cc-glass-blur)) saturate(var(--cc-glass-saturate));
+    backdrop-filter: blur(var(--cc-glass-blur)) saturate(var(--cc-glass-saturate));
+    border: 1px solid var(--cc-glass-border);
+    box-shadow:
+      var(--cc-glass-shadow-lift),
+      inset 0 1px 0 var(--cc-glass-highlight);
+  }
+
+  /* Cards lift 2 px with a stronger shadow on hover (ui.md §1 motion). */
+  .cc-lift {
+    transition:
+      transform var(--cc-dur) var(--cc-ease-out),
+      box-shadow var(--cc-dur) var(--cc-ease-out);
+  }
+  .cc-lift:hover {
+    transform: translateY(-2px);
+    box-shadow:
+      var(--cc-glass-shadow-lift),
+      inset 0 1px 0 var(--cc-glass-highlight);
+  }
+
+  /* Buttons compress on press. */
+  .cc-press {
+    transition:
+      transform var(--cc-dur-fast) var(--cc-ease-out),
+      box-shadow var(--cc-dur) var(--cc-ease-out),
+      background-color var(--cc-dur) var(--cc-ease-out),
+      opacity var(--cc-dur) var(--cc-ease-out);
+  }
+  .cc-press:active:not(:disabled):not([aria-disabled='true']) {
+    transform: scale(0.97);
+  }
+
+  /* Gradient focus ring (2 px accent gradient outline) for buttons, links, chips, cards. */
+  .cc-focus {
+    position: relative;
+  }
+  .cc-focus:focus-visible {
+    outline: none;
+  }
+  .cc-focus:focus-visible::after,
+  .cc-field:has(:focus-visible)::after {
+    content: '';
+    position: absolute;
+    inset: -4px;
+    border-radius: calc(var(--cc-focus-radius, var(--cc-radius-control)) + 4px);
+    padding: 2px;
+    background: var(--cc-accent-gradient);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box exclude,
+      linear-gradient(#000 0 0);
+    pointer-events: none;
+    z-index: 1;
+  }
+  /* Form fields: the wrapper draws the ring, the control itself has none. */
+  .cc-field {
+    position: relative;
+  }
+  .cc-field :focus-visible {
+    outline: none;
+  }
+
+  .cc-accent-bg {
+    background: var(--cc-accent-gradient);
+  }
+  .cc-accent-text {
+    background: var(--cc-accent-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .cc-tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Thin scrollbars inside glass panels. */
+  .cc-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
+  }
+
+  /* TipTap editor surface. */
+  .cc-editor .ProseMirror {
+    min-height: 9rem;
+    outline: none;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.6;
+  }
+  .cc-editor .ProseMirror p {
+    margin: 0;
+  }
+  .cc-editor .ProseMirror p.is-editor-empty:first-child::before {
+    content: attr(data-placeholder);
+    color: var(--cc-muted-strong);
+    float: left;
+    height: 0;
+    pointer-events: none;
+  }
+}
+
+/* ------------------------------------------------------------------------------------ aurora */
+
+.cc-aurora {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.cc-aurora span {
+  position: absolute;
+  width: 46vmax;
+  height: 46vmax;
+  border-radius: 50%;
+  filter: blur(80px);
+  opacity: var(--cc-aurora-opacity);
+  will-change: transform;
+}
+.cc-aurora span:nth-child(1) {
+  background: var(--cc-violet);
+  top: -12vmax;
+  left: -8vmax;
+  animation: cc-drift-a 38s ease-in-out infinite alternate;
+}
+.cc-aurora span:nth-child(2) {
+  background: var(--cc-cyan);
+  top: 18vmax;
+  right: -14vmax;
+  animation: cc-drift-b 44s ease-in-out infinite alternate;
+}
+.cc-aurora span:nth-child(3) {
+  background: var(--cc-pink);
+  bottom: -18vmax;
+  left: 22vmax;
+  animation: cc-drift-c 52s ease-in-out infinite alternate;
+}
+
+@keyframes cc-drift-a {
+  to {
+    transform: translate(14vmax, 10vmax) scale(1.12);
+  }
+}
+@keyframes cc-drift-b {
+  to {
+    transform: translate(-16vmax, 8vmax) scale(0.92);
+  }
+}
+@keyframes cc-drift-c {
+  to {
+    transform: translate(-10vmax, -12vmax) scale(1.08);
+  }
+}
+
+/* ------------------------------------------------------------------------------------ effects */
+
+/* Preparing / publishing chips: animated shimmer. */
+.cc-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+.cc-shimmer::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 20%, rgba(255, 255, 255, 0.75) 50%, transparent 80%);
+  transform: translateX(-100%);
+  animation: cc-shimmer 1.6s ease-in-out infinite;
+}
+@keyframes cc-shimmer {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* needs_review: pulsing dot. */
+.cc-pulse {
+  animation: cc-pulse 1.4s ease-in-out infinite;
+}
+@keyframes cc-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, currentColor 0%, transparent);
+  }
+}
+
+/* Launch button: gradient sweep. */
+.cc-sweep {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+.cc-sweep::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 60%;
+  left: -60%;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.65), transparent);
+}
+.cc-sweep[data-active='true']::before {
+  animation: cc-sweep 700ms var(--cc-ease-out) 1;
+}
+@keyframes cc-sweep {
+  to {
+    left: 120%;
+  }
+}
+
+/* Skeleton shimmer. */
+.cc-skeleton {
+  background: linear-gradient(90deg, rgba(226, 232, 240, 0.7) 0%, rgba(241, 245, 249, 0.95) 50%, rgba(226, 232, 240, 0.7) 100%);
+  background-size: 200% 100%;
+  animation: cc-skeleton 1.4s ease-in-out infinite;
+}
+@keyframes cc-skeleton {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+/* ------------------------------------------------------------------------------------ reduced motion */
+
+/* prefers-reduced-motion turns movement into fades: no drift, no lifts, no presses, no sweeps. */
+@media (prefers-reduced-motion: reduce) {
+  .cc-aurora span,
+  .cc-shimmer::before,
+  .cc-pulse,
+  .cc-skeleton,
+  .cc-sweep[data-active='true']::before {
+    animation: none !important;
+  }
+  .cc-lift:hover {
+    transform: none;
+  }
+  .cc-press:active:not(:disabled) {
+    transform: none;
+  }
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+}
