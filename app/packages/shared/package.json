@@ -1,0 +1,17 @@
+{
+  "name": "@cloudclipp/shared",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Delivery states and transition table, API schemas, platform data and caption counting shared by server and web.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}

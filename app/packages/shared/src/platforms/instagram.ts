@@ -1,0 +1,180 @@
+/**
+ * Instagram platform data, transcribed from docs/spec/platforms/instagram.md (v1, 2026-11-11).
+ * Items marked (verify) in the spec carry a `VERIFY:` comment here; the connector owner confirms
+ * them against Meta's current docs and updates both the spec and this file.
+ */
+import { z } from 'zod';
+import { countCodePoints } from '../text';
+import type { PlatformData } from './types';
+
+const MB = 1024 * 1024;
+
+export const INSTAGRAM_POST_TYPES = ['image', 'carousel', 'reel'] as const;
+export type InstagramPostType = (typeof INSTAGRAM_POST_TYPES)[number];
+
+/** §5 limits. */
+export const INSTAGRAM_LIMITS = {
+  captionMaxChars: 2200,
+  maxHashtags: 30,
+  maxMentions: 20,
+  altTextMaxChars: 1000, // VERIFY: alt_text availability on the pinned Graph version
+  carouselMinItems: 2,
+  carouselMaxItems: 10, // VERIFY: Meta's newer docs list up to 20 items; use the number the docs state
+  imageMaxBytes: 8 * MB,
+  imageMinWidth: 320,
+  imageMaxWidth: 1440,
+  imageAspectMin: 0.8, // 4:5
+  imageAspectMax: 1.91, // 1.91:1
+  reelMinDurationSec: 3,
+  reelMaxDurationSec: 15 * 60,
+  reelMaxBytes: 300 * MB, // VERIFY: current maximum
+  reelMaxWidth: 1920,
+  reelMaxFps: 60,
+  reelMaxAudioSampleRate: 48_000,
+  reelMaxVideoBitrate: 25_000_000, // VBR <= 25 Mbps
+  publishBudgetPer24h: 50, // default when content_publishing_limit is unknown
+  containerLifetimeSeconds: 24 * 3600,
+  tokenLifetimeSeconds: 60 * 24 * 3600,
+} as const;
+
+/** Prepare leads (§4): image 5 min, carousel 10 min, reel 20 min. */
+export const INSTAGRAM_PREPARE_LEAD_SECONDS: Readonly<Record<InstagramPostType, number>> = {
+  image: 5 * 60,
+  carousel: 10 * 60,
+  reel: 20 * 60,
+};
+
+const altText = z
+  .string()
+  .refine((v) => countCodePoints(v) <= INSTAGRAM_LIMITS.altTextMaxChars, `at most ${INSTAGRAM_LIMITS.altTextMaxChars} characters`);
+
+/** Per-variant post settings (ui.md §3.3: post type, alt text per image, share-to-feed and cover for reels). */
+export const instagramSettingsSchema = z.object({
+  postType: z.enum(INSTAGRAM_POST_TYPES),
+  /** Alt text per image asset id (overrides piece_asset.alt_text for this channel). */
+  altTexts: z.record(z.uuid(), altText).optional(),
+  /** Reels: also show in the main feed. */
+  shareToFeed: z.boolean().default(true),
+  /** Reels: cover frame offset in milliseconds (`thumb_offset`). */
+  thumbOffsetMs: z.number().int().min(0).optional(),
+  /** Reels: an image asset used as cover (`cover_url`). Takes precedence over thumbOffsetMs. */
+  coverAssetId: z.uuid().optional(),
+});
+export type InstagramSettings = z.output<typeof instagramSettingsSchema>;
+
+/** Per-channel settings (connector-owned; nothing user-editable in M1). */
+export const instagramChannelSettingsSchema = z.object({
+  accountType: z.enum(['BUSINESS', 'MEDIA_CREATOR']).optional(),
+  username: z.string().optional(),
+});
+
+const IG_IMAGE_RULES = {
+  formats: ['jpeg'],
+  convertible: ['png', 'webp', 'heic', 'gif'],
+  maxBytes: INSTAGRAM_LIMITS.imageMaxBytes,
+  minWidth: INSTAGRAM_LIMITS.imageMinWidth,
+  maxWidth: INSTAGRAM_LIMITS.imageMaxWidth,
+  overMaxWidth: 'fixable',
+  // Not stated in the spec; blocking is the safe reading (pre-flight must not promise a fix that is not specified).
+  underMinWidth: 'blocking',
+  aspect: { min: INSTAGRAM_LIMITS.imageAspectMin, max: INSTAGRAM_LIMITS.imageAspectMax },
+  outsideAspect: 'fixable',
+  fixProfile: 'ig_image_jpeg',
+} as const;
+
+const IG_VIDEO_RULES = {
+  containers: ['mp4', 'mov'],
+  otherContainers: 'fixable',
+  // The platform accepts H.264 and HEVC; M1 fix policy treats HEVC (and HDR) as fixable -> H.264 SDR.
+  videoCodecs: ['h264'],
+  otherCodecs: 'fixable',
+  audioCodecs: ['aac'],
+  maxAudioSampleRate: INSTAGRAM_LIMITS.reelMaxAudioSampleRate,
+  maxFps: INSTAGRAM_LIMITS.reelMaxFps,
+  overMaxFps: 'fixable',
+  maxWidth: INSTAGRAM_LIMITS.reelMaxWidth,
+  overMaxWidth: 'fixable',
+  minDurationSec: INSTAGRAM_LIMITS.reelMinDurationSec,
+  maxDurationSec: INSTAGRAM_LIMITS.reelMaxDurationSec, // longer than 15 min -> blocking
+  maxBytes: INSTAGRAM_LIMITS.reelMaxBytes,
+  maxVideoBitrate: INSTAGRAM_LIMITS.reelMaxVideoBitrate,
+  recommendedAspect: 9 / 16,
+  hdr: 'fixable',
+  noAudio: 'pass',
+  fixProfile: 'ig_reel_h264',
+} as const;
+
+export const instagramPlatform = {
+  id: 'instagram',
+  name: 'Instagram',
+  version: '1',
+  connect: 'token_paste',
+  appCredential: 'none',
+  scopes: ['instagram_business_basic', 'instagram_business_content_publish'],
+  postTypes: [
+    { id: 'image', label: 'Image', media: { min: 1, max: 1, kinds: ['image'] } },
+    {
+      id: 'carousel',
+      label: 'Carousel',
+      media: { min: INSTAGRAM_LIMITS.carouselMinItems, max: INSTAGRAM_LIMITS.carouselMaxItems, kinds: ['image', 'video'] },
+    },
+    { id: 'reel', label: 'Reel', media: { min: 1, max: 1, kinds: ['video'] } },
+  ],
+  capabilities: {
+    nativeSchedule: false,
+    readBack: true,
+    delete: false,
+    metrics: false,
+    altText: true,
+    firstComment: false,
+    threads: false,
+  },
+  text: {
+    maxChars: INSTAGRAM_LIMITS.captionMaxChars,
+    // VERIFY: the spec says "characters"; code points are the stricter of chars/graphemes.
+    counting: 'chars',
+    fields: [
+      {
+        id: 'caption',
+        label: 'Caption',
+        max: INSTAGRAM_LIMITS.captionMaxChars,
+        counting: 'chars',
+        source: 'piece_text',
+        maxHashtags: INSTAGRAM_LIMITS.maxHashtags,
+        maxMentions: INSTAGRAM_LIMITS.maxMentions,
+      },
+      { id: 'alt_text', label: 'Alt text', max: INSTAGRAM_LIMITS.altTextMaxChars, counting: 'chars', source: 'settings', settingsKey: 'altTexts' },
+    ],
+  },
+  mediaRules: {
+    image: { image: IG_IMAGE_RULES },
+    // Each carousel item follows the image or the video rules (§5).
+    carousel: { image: IG_IMAGE_RULES, video: IG_VIDEO_RULES },
+    reel: { video: IG_VIDEO_RULES },
+  },
+  settingsSchema: instagramSettingsSchema,
+  channelSettingsSchema: instagramChannelSettingsSchema,
+  idempotency: 'container',
+  secondaryIdempotency: 'lookup',
+  prepareLeadSeconds: ({ postTypeId }) =>
+    INSTAGRAM_PREPARE_LEAD_SECONDS[postTypeId as InstagramPostType] ?? INSTAGRAM_PREPARE_LEAD_SECONDS.carousel,
+  rate: [
+    // Rolling 24 h publishing quota; live values from content_publishing_limit override the capacity.
+    { scope: 'channel', op: 'publish', kind: 'rolling', capacity: INSTAGRAM_LIMITS.publishBudgetPer24h, windowSeconds: 86_400 },
+  ],
+  token: {
+    lifetimeSeconds: INSTAGRAM_LIMITS.tokenLifetimeSeconds,
+    refresh: 'exchange',
+    refreshAfterSeconds: 24 * 3600, // a token must be at least 24 h old to refresh
+    refreshWhenRemainingSeconds: 50 * 24 * 3600, // refresh when fewer than 50 days remain (about every 10 days)
+    warnBeforeExpirySeconds: [14 * 24 * 3600, 3 * 24 * 3600],
+    skewSeconds: 300,
+  },
+  verifyDelays: [120, 86_400],
+  apiVersion: { value: 'v25.0' }, // runtime value: INSTAGRAM_GRAPH_VERSION
+  permalink: 'deferred', // §4: if the permalink read fails, still accepted with the id; verify fills it later
+  preview: { truncateAtChars: 125 }, // UI cosmetic only
+} as const satisfies PlatformData<typeof instagramSettingsSchema, typeof instagramChannelSettingsSchema>;
+
+/** Accepted account types (§2): anything else is refused with "Switch this account to a professional account." */
+export const INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES = ['BUSINESS', 'MEDIA_CREATOR'] as const;

@@ -1,0 +1,43 @@
+{
+  "name": "cloudclipp",
+  "private": true,
+  "type": "module",
+  "description": "CloudClipp: a social media scheduler that publishes every post exactly once, on time, or tells you before it was due.",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "setup": "tsx apps/server/src/cli/setup.ts",
+    "db:start": "tsx scripts/dev-db.ts start",
+    "db:stop": "tsx scripts/dev-db.ts stop",
+    "db:status": "tsx scripts/dev-db.ts status",
+    "migrate": "tsx apps/server/src/cli/migrate.ts",
+    "dev": "concurrently -k -n server,web -c cyan,magenta \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:server": "node --watch-path=apps/server/src --watch-path=packages/shared/src --import tsx apps/server/src/main.ts",
+    "dev:web": "npm run dev -w @cloudclipp/web",
+    "build": "npm run build -w @cloudclipp/web",
+    "start": "tsx apps/server/src/main.ts --serve-web",
+    "typecheck": "tsc -p packages/shared/tsconfig.json && tsc -p apps/server/tsconfig.json && tsc -p apps/web/tsconfig.json && tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:chaos": "vitest run --config apps/server/vitest.chaos.config.ts",
+    "doctor": "tsx apps/server/src/cli/doctor.ts",
+    "clean-room": "tsx scripts/clean-room.ts"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "concurrently": "10.0.7",
+    "fast-check": "4.10.2",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "@embedded-postgres/windows-x64@18.6.0-beta.19": true
+  }
+}

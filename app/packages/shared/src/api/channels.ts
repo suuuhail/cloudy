@@ -1,0 +1,188 @@
+import { z } from 'zod';
+import { IDEMPOTENCY_STRATEGIES } from '../ledger';
+import { CONNECTOR_IDS } from '../platforms/types';
+import { SANDBOX_PROFILES } from '../platforms/sandbox';
+import { INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES } from '../platforms/instagram';
+import { channelHealthSchema, isoDateTimeSchema, jsonObjectSchema, nullableIsoDateTime, quotaSchema, uuidSchema } from './common';
+
+const connectorId = z.enum(CONNECTOR_IDS);
+
+// ---------------------------------------------------------------- app credentials (Settings → Platform apps)
+
+/** Platforms that take an owner-supplied developer app. */
+export const APP_CREDENTIAL_PLATFORMS = ['youtube', 'linkedin'] as const;
+export type AppCredentialPlatform = (typeof APP_CREDENTIAL_PLATFORMS)[number];
+export const appCredentialPlatformSchema = z.enum(APP_CREDENTIAL_PLATFORMS);
+
+/** Never carries the secret: only `hasSecret`. */
+export const appCredentialSchema = z.object({
+  id: uuidSchema,
+  platform: appCredentialPlatformSchema,
+  mode: z.literal('byo'),
+  clientId: z.string(),
+  label: z.string().nullable(),
+  hasSecret: z.boolean(),
+  createdAt: isoDateTimeSchema,
+  updatedAt: isoDateTimeSchema,
+});
+export type AppCredential = z.infer<typeof appCredentialSchema>;
+
+/** GET /api/app-credentials */
+export const listAppCredentialsResponseSchema = z.object({
+  items: z.array(appCredentialSchema),
+  /** Redirect URIs the owner registers in their platform app (copy buttons in Settings). */
+  redirectUris: z.record(z.string(), z.array(z.string())),
+});
+export type ListAppCredentialsResponse = z.infer<typeof listAppCredentialsResponseSchema>;
+
+/** PUT /api/app-credentials/:platform. `clientSecret` may be omitted to keep the saved one. */
+export const putAppCredentialBodySchema = z.object({
+  clientId: z.string().trim().min(1).max(512),
+  clientSecret: z.string().trim().min(1).max(512).optional(),
+  label: z.string().trim().max(80).nullable().optional(),
+});
+export type PutAppCredentialBody = z.infer<typeof putAppCredentialBodySchema>;
+export const putAppCredentialResponseSchema = z.object({ appCredential: appCredentialSchema });
+
+// ---------------------------------------------------------------- connectors (GET /api/connectors)
+
+export const SETUP_ISSUE_CODES = ['needs_app_credential', 'needs_media_public_url', 'disabled'] as const;
+
+export const connectorInfoSchema = z.object({
+  id: connectorId,
+  name: z.string(),
+  version: z.string(),
+  connect: z.enum(['token_paste', 'oauth2_pkce', 'oauth2', 'none']),
+  appCredential: z.enum(['none', 'required']),
+  scopes: z.array(z.string()),
+  postTypes: z.array(
+    z.object({
+      id: z.string(),
+      label: z.string(),
+      media: z.object({ min: z.number().int(), max: z.number().int(), kinds: z.array(z.enum(['image', 'video'])) }),
+    }),
+  ),
+  capabilities: z.object({
+    nativeSchedule: z.boolean(),
+    readBack: z.boolean(),
+    delete: z.boolean(),
+    metrics: z.boolean(),
+    altText: z.boolean(),
+    firstComment: z.boolean(),
+    threads: z.boolean(),
+  }),
+  text: z.object({
+    maxChars: z.number(),
+    counting: z.enum(['chars', 'graphemes', 'bytes']),
+    fields: z.array(jsonObjectSchema),
+  }),
+  mediaRules: z.record(z.string(), jsonObjectSchema),
+  /** JSON Schema of the post settings (zod → JSON Schema). */
+  settingsJsonSchema: jsonObjectSchema,
+  idempotency: z.enum(IDEMPOTENCY_STRATEGIES),
+  apiVersion: z.object({ value: z.string(), sunset: z.string().optional() }),
+  setup: z.object({
+    ready: z.boolean(),
+    issues: z.array(z.object({ code: z.enum(SETUP_ISSUE_CODES), message: z.string() })),
+  }),
+});
+export type ConnectorInfo = z.infer<typeof connectorInfoSchema>;
+export const listConnectorsResponseSchema = z.object({ items: z.array(connectorInfoSchema) });
+export type ListConnectorsResponse = z.infer<typeof listConnectorsResponseSchema>;
+
+// ---------------------------------------------------------------- channels
+
+export const channelSchema = z.object({
+  id: uuidSchema,
+  connectorId,
+  externalId: z.string(),
+  displayName: z.string(),
+  handle: z.string().nullable(),
+  avatarUrl: z.string().nullable(),
+  health: channelHealthSchema,
+  healthReason: z.string().nullable(),
+  /** Access-token (or long-lived token) expiry, for the countdown on the card. */
+  tokenExpiresAt: nullableIsoDateTime,
+  quota: quotaSchema.nullable(),
+  /** Non-secret connector settings (e.g. sandbox profile). */
+  settings: jsonObjectSchema,
+  capabilities: jsonObjectSchema,
+  createdAt: isoDateTimeSchema,
+  updatedAt: isoDateTimeSchema,
+});
+export type Channel = z.infer<typeof channelSchema>;
+
+/** GET /api/channels */
+export const listChannelsResponseSchema = z.object({ items: z.array(channelSchema) });
+export type ListChannelsResponse = z.infer<typeof listChannelsResponseSchema>;
+
+/** POST /api/channels/:id/refresh */
+export const channelResponseSchema = z.object({ channel: channelSchema });
+export type ChannelResponse = z.infer<typeof channelResponseSchema>;
+
+/** POST /api/channels/:id/check */
+export const channelCheckResponseSchema = z.object({
+  channel: channelSchema,
+  probe: z.object({
+    health: channelHealthSchema,
+    reason: z.string().nullable(),
+    quota: quotaSchema.nullable(),
+  }),
+});
+export type ChannelCheckResponse = z.infer<typeof channelCheckResponseSchema>;
+
+// ---------------------------------------------------------------- connect flows
+
+/** POST /api/connect/instagram/token */
+export const connectInstagramTokenBodySchema = z.object({
+  accessToken: z.string().trim().min(20, 'That does not look like an access token').max(4096),
+});
+export type ConnectInstagramTokenBody = z.infer<typeof connectInstagramTokenBodySchema>;
+
+export const connectInstagramTokenResponseSchema = z.object({
+  channel: channelSchema,
+  /** True when an existing channel (same external id) got the new token. */
+  reconnected: z.boolean(),
+  account: z.object({
+    username: z.string(),
+    accountType: z.enum(INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES),
+    /** Estimated token expiry (now + 60 days). */
+    expiresAt: isoDateTimeSchema,
+  }),
+});
+export type ConnectInstagramTokenResponse = z.infer<typeof connectInstagramTokenResponseSchema>;
+
+/** GET /api/connect/youtube/start: 302 to Google. Optional channel to reconnect. */
+export const youtubeStartQuerySchema = z.object({
+  reconnectChannelId: uuidSchema.optional(),
+});
+
+/** GET /api/connect/youtube/callback: Google's redirect back. Ends in a 302 to APP_URL/channels?connected=… */
+export const youtubeCallbackQuerySchema = z.object({
+  code: z.string().optional(),
+  state: z.string().optional(),
+  error: z.string().optional(),
+  error_description: z.string().optional(),
+  scope: z.string().optional(),
+});
+
+/** GET /api/connect/:connector/start for any OAuth connector (YouTube, LinkedIn). */
+export const oauthStartQuerySchema = youtubeStartQuerySchema;
+/** GET /api/connect/:connector/callback for any OAuth connector: the provider's redirect back. */
+export const oauthCallbackQuerySchema = youtubeCallbackQuerySchema;
+
+/** Query values the callback appends to APP_URL/channels. */
+export const connectResultQuerySchema = z.object({
+  connected: z.string().optional(), // channel id
+  error: z.string().optional(), // short code
+  message: z.string().optional(),
+});
+
+/** POST /api/connect/sandbox */
+export const connectSandboxBodySchema = z.object({
+  displayName: z.string().trim().min(1).max(60).optional(),
+  profile: z.enum(SANDBOX_PROFILES).default('reliable'),
+  idempotency: z.enum(IDEMPOTENCY_STRATEGIES).default('native_key'),
+});
+export type ConnectSandboxBody = z.input<typeof connectSandboxBodySchema>;
+export const connectSandboxResponseSchema = z.object({ channel: channelSchema });
