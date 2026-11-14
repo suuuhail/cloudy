@@ -35,8 +35,10 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
   r.patch('/api/workspace', async (c) => {
     const body = await parseJson(c, workspacePatchSchema);
     const workspaceId = c.var.workspaceId;
-    const row = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
-      trx
+    // No UPDATE … RETURNING on MariaDB: update, then read the row back in the same transaction.
+    // `workspace.id` is this table's workspace condition.
+    const row = await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+      await trx
         .updateTable('workspace')
         .set({
           ...(body.name !== undefined ? { name: body.name } : {}),
@@ -44,9 +46,9 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
           ...(body.maxLatenessMinutes !== undefined ? { max_lateness_minutes: body.maxLatenessMinutes } : {}),
         })
         .where('id', '=', workspaceId)
-        .returningAll()
-        .executeTakeFirst(),
-    );
+        .execute();
+      return trx.selectFrom('workspace').selectAll().where('id', '=', workspaceId).executeTakeFirst();
+    });
     if (!row) throw problems.notFound('Workspace');
     return respond(c, workspacePatchResponseSchema, { workspace: toWorkspaceDto(row) });
   });

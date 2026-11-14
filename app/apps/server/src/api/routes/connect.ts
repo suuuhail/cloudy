@@ -13,7 +13,8 @@
  * sign-in in an `OAuthFlow` (connectors/<id>/oauth.ts); the two routes below are the same code for both.
  *
  * Reconnecting an account that is already connected (same external id) replaces its credential and
- * keeps the channel id. All database work runs through withWorkspace on the app role (RLS).
+ * keeps the channel id. Every query names the workspace itself (`workspace_id` in its WHERE):
+ * nothing in the database does that for it.
  */
 import { randomUUID } from 'node:crypto';
 import { Hono, type Context } from 'hono';
@@ -32,7 +33,7 @@ import { linkedinOAuthFlow } from '../../connectors/linkedin/oauth';
 import { createOAuthState, createPkcePair, hashState, isWellFormedState, OAUTH_STATE_TTL_SECONDS, type OAuthFlow } from '../../connectors/oauth-state';
 import { ConnectorError, type ConnectCtx, type JsonObject } from '../../connectors/sdk';
 import { youtubeOAuthFlow } from '../../connectors/youtube/oauth';
-import { withWorkspaceOn, type Trx } from '../../db/index';
+import { isUuid, retryOnDeadlock, withWorkspaceOn } from '../../db/index';
 import { fromCredentialColumns, toCredentialColumns } from '../../vault/index';
 import { ProblemError, problems } from '../problem';
 import { parseJson, parseQuery, respond } from '../validate';
@@ -42,14 +43,10 @@ import { appAccessFor, channelView, ROUTE_CALL_DEADLINE_MS, saveConnectedChannel
 /** Every connector that signs in on its platform's consent screen. */
 export const OAUTH_FLOWS: readonly OAuthFlow[] = [youtubeOAuthFlow, linkedinOAuthFlow];
 
-// ------------------------------------------------------------------ OAuth state store (migration 0200)
+// ------------------------------------------------------------------ OAuth state store
 
-/** Kysely shape of `oauth_state` (0200_oauth_state.sql), part of `DB` in db/types.ts. */
+/** Kysely shape of `oauth_state` (0003_engine_and_connect.sql), part of `DB` in db/types.ts. */
 export type { OAuthStateTable } from '../../db/types';
-
-function stateTable(trx: Trx): Trx {
-  return trx;
-}
 
 export const oauthStateAad = (id: string): string => `oauth_state:${id}`;
 /** What is sealed with the state row: the PKCE verifier, or null for a flow without PKCE. */
@@ -81,7 +78,11 @@ function connectCtx(deps: AppDeps, c: Context<AppEnv>, connectorId: ConnectorId,
 }
 
 async function saveAndView(deps: AppDeps, input: SaveChannelInput): Promise<SavedChannel & { view: Awaited<ReturnType<typeof channelView>> }> {
-  return withWorkspaceOn(deps.dbs.app, input.workspaceId, async (trx) => {
+  if (!isUuid(input.workspaceId)) throw new Error('workspaceId must be a uuid');
+  // Database work only, after the platform has answered. Two connects of the same account at
+  // once can meet on the channel's unique key as a deadlock: the transaction then runs again
+  // and the loser takes the reconnect path.
+  return retryOnDeadlock(deps.dbs.app, async (trx) => {
     const saved = await saveConnectedChannel(trx, deps, input);
     return { ...saved, view: await channelView(trx, deps, saved.row) };
   });
@@ -126,14 +127,14 @@ export function connectRoutes(deps: AppDeps): Hono<AppEnv> {
       const workspaceId = c.var.workspaceId;
       const now = deps.now();
       const app = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
-        trx.selectFrom('app_credential').select(['id', 'client_id', 'secret_credential_id']).where('platform', '=', connectorId).executeTakeFirst(),
+        trx.selectFrom('app_credential').select(['id', 'client_id', 'secret_credential_id']).where('workspace_id', '=', workspaceId).where('platform', '=', connectorId).executeTakeFirst(),
       );
       if (!app || !app.secret_credential_id) {
         return noStoreRedirect(c, channelsUrl(appUrl, { error: 'needs_app_credential', message: `Add your ${platformName} app (client ID and secret) in Settings → Platform apps first.` }));
       }
       if (q.reconnectChannelId) {
         const ch = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
-          trx.selectFrom('channel').select(['id']).where('id', '=', q.reconnectChannelId ?? '').where('connector_id', '=', connectorId).where('deleted_at', 'is', null).executeTakeFirst(),
+          trx.selectFrom('channel').select(['id']).where('workspace_id', '=', workspaceId).where('id', '=', q.reconnectChannelId ?? '').where('connector_id', '=', connectorId).where('deleted_at', 'is', null).executeTakeFirst(),
         );
         if (!ch) return noStoreRedirect(c, channelsUrl(appUrl, { error: 'not_found', message: 'That channel no longer exists.' }));
       }
@@ -143,8 +144,8 @@ export function connectRoutes(deps: AppDeps): Hono<AppEnv> {
       const id = randomUUID();
       const sealed = deps.vault.sealJson({ codeVerifier: pkce?.codeVerifier ?? null }, { aad: oauthStateAad(id) });
       await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
-        await stateTable(trx).deleteFrom('oauth_state').where('expires_at', '<', now).execute();
-        await stateTable(trx)
+        await trx.deleteFrom('oauth_state').where('workspace_id', '=', workspaceId).where('expires_at', '<', now).execute();
+        await trx
           .insertInto('oauth_state')
           .values({
             id,
@@ -174,9 +175,11 @@ export function connectRoutes(deps: AppDeps): Hono<AppEnv> {
       const invalid = (): Response => back({ error: 'invalid_state', message: 'This sign-in link is invalid, expired or already used. Start again from Channels.' });
 
       if (!isWellFormedState(q.state)) return invalid();
-      // Single use: the row is deleted whatever happens next.
+      // Single use: the row is deleted whatever happens next (DELETE … RETURNING: of two callbacks
+      // with the same state, one gets the row and the other gets nothing). Only a state that was
+      // started in this workspace is found.
       const row = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
-        stateTable(trx).deleteFrom('oauth_state').where('state_hash', '=', hashState(q.state ?? '')).returningAll().executeTakeFirst(),
+        trx.deleteFrom('oauth_state').where('workspace_id', '=', workspaceId).where('state_hash', '=', hashState(q.state ?? '')).returningAll().executeTakeFirst(),
       );
       if (!row || row.connector_id !== connectorId) return invalid();
       if (row.session_id !== c.var.sessionId || row.user_id !== c.var.user.id) {

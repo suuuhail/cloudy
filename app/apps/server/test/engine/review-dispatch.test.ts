@@ -20,7 +20,7 @@ import { useTestDatabase } from '../helpers/db';
 import { createHarness, deliveryRow, newPiece, ownerWorkspace, sandboxChannel, target, type Harness } from '../engine/harness';
 
 describe('review: head-of-line blocking across channels', () => {
-  const tdb = useTestDatabase({ queues: true, workerMax: 8, appMax: 4 });
+  const tdb = useTestDatabase({ workerMax: 8, appMax: 4 });
   let h: Harness;
   beforeAll(async () => {
     // Default engine options (claimBatch 100 -> 200 commit candidates per tick).
@@ -59,11 +59,13 @@ describe('review: head-of-line blocking across channels', () => {
     console.info('R-HOL-1', JSON.stringify({ backlogOnBusyChannel: BACKLOG, idleChannelClaimDelaySeconds: delaySeconds, busyStillReadyWhenMeasured: Number(busyLeft.n) }));
     expect(claimedAt, 'idle-channel delivery never claimed within 5 minutes').not.toBeNull();
     expect(delaySeconds as number, 'I8: claimed more than 60 s after due while its channel was idle').toBeLessThanOrEqual(60);
-  });
+    // 241 pieces and their jobs: about 25 s on a quiet MariaDB, several times that on a busy one.
+    // The limit is on the test's own run time only; the 60 s above is measured on the fake clock.
+  }, 600_000);
 });
 
 describe('review: native commit vs per-channel commit cap', () => {
-  const tdb = useTestDatabase({ queues: true, workerMax: 8, appMax: 4 });
+  const tdb = useTestDatabase({ workerMax: 8, appMax: 4 });
   let h: Harness;
   let inflight = 0;
   let maxInflight = 0;
@@ -97,7 +99,10 @@ describe('review: native commit vs per-channel commit cap', () => {
   } as Connector & ConnectorEngineExtras;
 
   beforeAll(async () => {
-    h = await createHarness(tdb(), { connectors: { sandbox: tracked as Connector } });
+    // A's commit is held open on purpose while two ticks and two drains run. The commit deadline is
+    // wall-clock time, so the harness's 500 ms would make this a race against the database's speed
+    // (a slow run ended A as an unknown outcome instead of published). 60 s keeps the gate inside it.
+    h = await createHarness(tdb(), { connectors: { sandbox: tracked as Connector }, engine: { deadlines: { textCreateMs: 60_000 } } });
   });
   afterAll(async () => {
     release();

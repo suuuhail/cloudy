@@ -4,6 +4,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import { endpoints, healthzResponseSchema, meResponseSchema, problemDetailsSchema } from '@cloudclipp/shared';
+import { toProblem } from '../../src/api/problem';
+import { JSON_MAX_NESTING, jsonNesting, JsonNotStorableError } from '../../src/db/index';
 import { createMediaListenerApp } from '../../src/media/listener';
 import { useTestDatabase } from '../helpers/db';
 import { createTestApp, jsonInit, signUp, silentLogger, type TestApp } from '../helpers/fixtures';
@@ -25,7 +27,7 @@ describe('API skeleton', () => {
     expect(health.status).toBe(200);
     expect(await health.json()).toMatchObject({ status: 'ok' });
     const install = await ta.app.request('/api/install');
-    expect(await install.json()).toEqual({ hasOwner: false, sandboxEnabled: true });
+    expect(await install.json()).toEqual({ hasOwner: false, sandboxEnabled: true, setupKeyRequired: false });
   });
 
   it('requires a session for /api/me', async () => {
@@ -81,6 +83,42 @@ describe('API skeleton', () => {
     const bad = await ta.app.request('/api/workspace', jsonInit(ta.deps, 'PATCH', { timezone: 'Mars/Olympus' }, cookie));
     expect(bad.status).toBe(400);
     expect((await problem(bad)).errors?.[0]?.path).toBe('timezone');
+    // Saving the same values again changes no row; the answer is still the workspace (the row
+    // is read back after the update, there is no UPDATE … RETURNING on MariaDB).
+    const same = await ta.app.request('/api/workspace', jsonInit(ta.deps, 'PATCH', { name: 'Acme', maxLatenessMinutes: 90 }, cookie));
+    expect(same.status).toBe(200);
+    expect(await same.json()).toMatchObject({ workspace: { name: 'Acme', maxLatenessMinutes: 90, timezone: 'Europe/London' } });
+  });
+
+  it('answers 422 to a body nested deeper than a JSON column can hold, whatever the route', async () => {
+    // MariaDB stores JSON up to JSON_MAX_NESTING (31) levels of lists and objects and refuses
+    // more with an unexplained CHECK failure (Postgres had no limit). The API says so itself.
+    const nested = (levels: number): unknown => {
+      let v: unknown = 'leaf';
+      for (let i = 0; i < levels; i++) v = i % 2 === 0 ? [v] : { v };
+      return v;
+    };
+    expect(jsonNesting({ doc: nested(JSON_MAX_NESTING) })).toBe(JSON_MAX_NESTING + 1);
+    for (const [method, path] of [
+      ['PATCH', '/api/workspace'],
+      ['POST', '/api/pieces'],
+      ['POST', '/api/campaigns'],
+    ] as const) {
+      const deep = await ta.app.request(path, jsonInit(ta.deps, method, { doc: nested(JSON_MAX_NESTING) }, cookie));
+      expect(deep.status, path).toBe(422);
+      expect((await problem(deep)).code, path).toBe('json_too_deep');
+    }
+    // One level less is an ordinary body again: judged by the route's own schema.
+    const fits = await ta.app.request('/api/workspace', jsonInit(ta.deps, 'PATCH', { name: 'Acme', doc: nested(JSON_MAX_NESTING - 1) }, cookie));
+    expect(fits.status).not.toBe(422);
+    // The backstop for a value that reaches the database layer anyway is a 422 too, not a 500.
+    expect(toProblem(new JsonNotStorableError('nested too deep')).status).toBe(422);
+  });
+
+  it('does not find an id written in upper case (ids are compared byte for byte)', async () => {
+    const res = await ta.app.request('/api/pieces/00000000-0000-4000-8000-00000000ABCD', { headers: { cookie } });
+    expect(res.status).toBe(404);
+    expect((await problem(res)).code).toBe('not_found');
   });
 
   it('mounts every first-run.md §8 endpoint (no 501 stubs left)', async () => {

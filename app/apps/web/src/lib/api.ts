@@ -18,6 +18,7 @@ import {
   mediaAssetResponseSchema,
   PROBLEM_CONTENT_TYPE,
   problemDetailsSchema,
+  SETUP_KEY_HEADER,
   TIMEZONE_HEADER,
   type EndpointName,
   type Endpoints,
@@ -246,9 +247,9 @@ async function authPost(path: string, body: unknown, extraHeaders: Record<string
 
 export const authApi = {
   /** First user only; sends the browser time zone for the new workspace. */
-  signUp(body: Omit<SignUpBody, 'timezone'>) {
+  signUp(body: Omit<SignUpBody, 'timezone'>, setupKey?: string) {
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return authPost('sign-up/email', { ...body, timezone }, { [TIMEZONE_HEADER]: timezone });
+    return authPost('sign-up/email', { ...body, timezone }, { [TIMEZONE_HEADER]: timezone, ...(setupKey ? { [SETUP_KEY_HEADER]: setupKey } : {}) });
   },
   signIn(body: SignInBody) {
     return authPost('sign-in/email', body);

@@ -7,7 +7,7 @@
  * Every response carries `x-cloudclipp-media: 1` so reachability checks can tell our listener from
  * a tunnel's own error pages (reachability.ts).
  */
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { Logger } from '../log';
 import { isMediaError, MediaError } from './errors';
 import { serveMedia, type MediaSource } from './http';
@@ -55,11 +55,13 @@ function notFoundError(): MediaError {
   return new MediaError('not_found', 'Media not found.');
 }
 
-export function createMediaListenerApp(deps: MediaListenerDeps): Hono {
-  const app = new Hono();
-
-  app.on(['GET', 'HEAD'], '/m/:token', async (c) => {
-    const claims = deps.media.verifyToken(c.req.param('token'));
+/**
+ * The `GET`/`HEAD /m/:token` handler. The media listener mounts it on its own port; on
+ * Hostinger the main app mounts it at the same path (one address, docs/PLAN.md §3.4).
+ */
+export function signedMediaHandler(deps: MediaListenerDeps): (c: Context) => Promise<Response> {
+  return async (c) => {
+    const claims = deps.media.verifyToken(c.req.param('token') ?? '');
     if (!claims) return notFound();
     const ref: MediaRef = { assetId: claims.assetId, renditionId: claims.renditionId };
     try {
@@ -76,7 +78,13 @@ export function createMediaListenerApp(deps: MediaListenerDeps): Hono {
       }
       return notFound();
     }
-  });
+  };
+}
+
+export function createMediaListenerApp(deps: MediaListenerDeps): Hono {
+  const app = new Hono();
+
+  app.on(['GET', 'HEAD'], '/m/:token', signedMediaHandler(deps));
 
   // Nothing else exists on this port.
   app.all('*', () => notFound());

@@ -1,7 +1,8 @@
 /**
  * Piece services behind POST /api/pieces and PATCH /api/pieces/:id (first-run.md §8; engine.md
- * §13.1 edits, I7 edit lock). They run inside the request's withWorkspace() transaction (app role,
- * RLS) and change delivery states only through the guarded `transition()`.
+ * §13.1 edits, I7 edit lock). They run inside the request's withWorkspace() transaction, filter
+ * every query by the workspace themselves, and change delivery states only through the guarded
+ * `transition()`.
  *
  * Validation per target: the connector's settings schema, post-type media counts and kinds, the
  * connector's pure `validate()` for every part, and the media service's per-channel media rules.
@@ -21,7 +22,7 @@ import {
 } from '@cloudclipp/shared';
 import { isKnownConnector, listConnectors } from '../connectors/registry';
 import { NotImplementedError, type AssetProbeInput, type Connector, type PartInput } from '../connectors/sdk';
-import { toJson, type Trx } from '../db/index';
+import { JSON_MAX_NESTING, jsonNesting, toJson, type Trx } from '../db/index';
 import type { AssetRow, ChannelRow, DeliveryRow, JsonObject } from '../db/types';
 import { usesNativeSchedule } from './connector-extras';
 import { connectorFor, type EngineCore } from './core';
@@ -61,6 +62,18 @@ interface TargetPlan {
 }
 
 const PAST_TOLERANCE_MS = 60_000;
+
+/**
+ * A JSON column on MariaDB takes at most JSON_MAX_NESTING nested objects / arrays. A document
+ * nested deeper is refused here with a plain 422, before anything is written.
+ */
+function assertDocStorable(doc: unknown): void {
+  if (jsonNesting(doc) > JSON_MAX_NESTING) {
+    throw new ServiceError(422, 'doc_too_deep', 'Invalid request', `The post document is nested too deeply (at most ${JSON_MAX_NESTING} levels).`, {
+      fieldErrors: [{ path: 'doc', message: `Nest at most ${JSON_MAX_NESTING} levels.` }],
+    });
+  }
+}
 
 function dueFor(schedule: ScheduleInput, now: Date): Date {
   if (schedule.mode === 'now') return now;
@@ -292,6 +305,7 @@ export type CreatePieceResult = { created: true; piece: ReturnType<typeof pieceD
 /** POST /api/pieces */
 export async function createPiece(core: EngineCore, trx: Trx, ctx: { workspaceId: string; userId: string | null; source?: 'web' | 'api' | 'sandbox_test' }, body: CreatePieceInput): Promise<CreatePieceResult> {
   const now = core.now();
+  assertDocStorable(body.doc);
   const due = dueFor(body.schedule, now);
   const assets = await loadAssets(trx, ctx.workspaceId, body.assets);
   const plans = await planTargets(core, trx, ctx.workspaceId, body.text, assets, body.assets, body.targets, due);
@@ -388,6 +402,7 @@ async function syncParts(trx: Trx, workspaceId: string, s: DeliveryState, plan: 
       await trx
         .updateTable('part')
         .set({ kind: want.kind, delay_after_prev_seconds: want.delayAfterPrevSeconds, prepared_ref: null, prepared_expires_at: null, state: 'pending' })
+        .where('workspace_id', '=', workspaceId)
         .where('id', '=', have.id)
         .where('state', '<>', 'live')
         .execute();
@@ -403,11 +418,11 @@ async function syncParts(trx: Trx, workspaceId: string, s: DeliveryState, plan: 
       if (have.attempts > 0) {
         throw new ServiceError(409, 'part_has_attempts', 'Conflict', `Part ${have.seq} was already attempted and cannot be removed. Cancel this delivery and create a new post instead.`);
       }
-      await trx.deleteFrom('part').where('id', '=', have.id).execute();
+      await trx.deleteFrom('part').where('workspace_id', '=', workspaceId).where('id', '=', have.id).execute();
     }
   }
   if (assets && rootId) {
-    await trx.deleteFrom('part_asset').where('part_id', '=', rootId).execute();
+    await trx.deleteFrom('part_asset').where('workspace_id', '=', workspaceId).where('part_id', '=', rootId).execute();
     if (assets.length) await trx.insertInto('part_asset').values(assets.map((a, i) => ({ workspace_id: workspaceId, part_id: rootId, asset_id: a.id, position: i }))).execute();
   }
 }
@@ -416,6 +431,7 @@ async function syncParts(trx: Trx, workspaceId: string, s: DeliveryState, plan: 
 export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId: string }, pieceId: string, body: PatchPieceInput): Promise<{ ok: true } | { ok: false; results: TargetResult[] }> {
   const now = core.now();
   const etrx: ETrx = edb(trx);
+  if (body.doc !== undefined) assertDocStorable(body.doc);
   const piece = await trx.selectFrom('piece').selectAll().where('workspace_id', '=', ctx.workspaceId).where('id', '=', pieceId).forUpdate().executeTakeFirst();
   if (!piece) throw new ServiceError(404, 'not_found', 'Not found', 'Piece not found.');
   if (piece.content_version !== body.expectedContentVersion) {
@@ -485,6 +501,7 @@ export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId:
         ...(body.doc !== undefined ? { base_doc: toJson(body.doc) } : {}),
         ...(body.text !== undefined ? { base_text: body.text } : {}),
       })
+      .where('workspace_id', '=', ctx.workspaceId)
       .where('id', '=', pieceId)
       .execute();
   }
@@ -500,7 +517,7 @@ export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId:
       if (keep.has(s.row.channel_id) || s.row.state === 'cancelled') continue;
       if (canTransition(s.row.state, 'cancelled', { anyPartLive: s.live, actor: 'user', trigger: 'cancel' })) {
         await transition(etrx, { delivery: s.row, to: 'cancelled', trigger: 'cancel', actor: 'user', reason: 'Channel removed from the post.', anyPartLive: s.live, at: now });
-        await clearTimer(etrx, s.row.id, 'precheck');
+        await clearTimer(etrx, ctx.workspaceId, s.row.id, 'precheck');
       } else if (!['published', 'failed', 'missed'].includes(s.row.state)) {
         throw new ServiceError(409, 'target_locked', 'Conflict', `The delivery to this channel is ${s.row.state} and cannot be removed.`);
       }
@@ -515,7 +532,7 @@ export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId:
       // A new target joins with the post's schedule.
       const schedule: ScheduleInput = body.schedule ?? (draftAfter ? { mode: 'draft', at: due.toISOString() } : { mode: 'at', at: due.toISOString() });
       if (variant) {
-        await trx.deleteFrom('variant').where('id', '=', variant.id).execute();
+        await trx.deleteFrom('variant').where('workspace_id', '=', ctx.workspaceId).where('id', '=', variant.id).execute();
       }
       await createDelivery(core, trx, ctx.workspaceId, pieceId, plan, assets, schedule, due, ws.max_lateness_minutes);
       continue;
@@ -524,6 +541,7 @@ export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId:
       await trx
         .updateTable('variant')
         .set({ overrides: toJson(plan.input.overrides ?? {}), settings: toJson(plan.storedSettings), validation: toJson(plan.validation) })
+        .where('workspace_id', '=', ctx.workspaceId)
         .where('id', '=', variant.id)
         .execute();
     }
@@ -534,7 +552,7 @@ export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId:
     let d = s.row;
     if (contentChanged) {
       await syncParts(trx, ctx.workspaceId, s, plan, assets);
-      await trx.updateTable('delivery').set({ content_version: newVersion }).where('id', '=', d.id).execute();
+      await trx.updateTable('delivery').set({ content_version: newVersion }).where('workspace_id', '=', ctx.workspaceId).where('id', '=', d.id).execute();
       if (d.state === 'ready') {
         await transition(etrx, { delivery: d, to: 'scheduled', trigger: 'content_edited', actor: 'user', reason: 'Edited; preparing again.', anyPartLive: false, at: now, set: { retry_at: null } });
       } else if (d.state === 'scheduled') {
@@ -542,21 +560,21 @@ export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId:
       }
     }
     if (body.schedule) {
-      d = (await trx.selectFrom('delivery').selectAll().where('id', '=', d.id).executeTakeFirstOrThrow()) as DeliveryRow;
+      d = (await trx.selectFrom('delivery').selectAll().where('workspace_id', '=', ctx.workspaceId).where('id', '=', d.id).executeTakeFirstOrThrow()) as DeliveryRow;
       if (body.schedule.mode === 'draft') {
         if (canTransition(d.state, 'draft', { anyPartLive: false, actor: 'user', trigger: 'unschedule' })) {
           await transition(etrx, { delivery: d, to: 'draft', trigger: 'unschedule', actor: 'user', reason: 'Moved back to drafts.', anyPartLive: false, at: now, set: { retry_at: null } });
-          await clearTimer(etrx, d.id, 'precheck');
+          await clearTimer(etrx, ctx.workspaceId, d.id, 'precheck');
         }
       } else {
         const prepareAt = prepareAtFor(plan, assets, due, body.schedule.mode, now);
-        await trx.updateTable('delivery').set({ due_at: due, prepare_at: prepareAt, ...(d.state === 'retry_wait' ? { retry_at: due } : {}) }).where('id', '=', d.id).execute();
+        await trx.updateTable('delivery').set({ due_at: due, prepare_at: prepareAt, ...(d.state === 'retry_wait' ? { retry_at: due } : {}) }).where('workspace_id', '=', ctx.workspaceId).where('id', '=', d.id).execute();
         d = { ...d, due_at: due, prepare_at: prepareAt };
         if (d.state === 'draft') await scheduleDraft(core, trx, d, due, body.schedule.mode === 'now');
         else {
           if (d.state === 'ready') {
             await transition(etrx, { delivery: d, to: 'scheduled', trigger: 'content_edited', actor: 'user', reason: 'Rescheduled; preparing again.', anyPartLive: false, at: now, set: { retry_at: null } });
-            await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('delivery_id', '=', d.id).where('state', '<>', 'live').execute();
+            await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('workspace_id', '=', ctx.workspaceId).where('delivery_id', '=', d.id).where('state', '<>', 'live').execute();
           }
           await schedulePrecheck(etrx, d, now);
         }
@@ -567,7 +585,7 @@ export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId:
       if (contentChanged) {
         await setTimer(etrx, { workspaceId: ctx.workspaceId, deliveryId: d.id, kind: 'precheck', runAt: now, payload: { stage: 'recheck', attempt: 0, contentVersion: newVersion - 1, platformRejected: false } });
       } else {
-        await etrx.updateTable('engine_timer').set({ run_at: now }).where('delivery_id', '=', d.id).where('kind', '=', 'precheck').execute();
+        await etrx.updateTable('engine_timer').set({ run_at: now }).where('workspace_id', '=', ctx.workspaceId).where('delivery_id', '=', d.id).where('kind', '=', 'precheck').execute();
       }
     }
   }

@@ -18,7 +18,7 @@ import {
   setPieceCampaignResponseSchema,
 } from '@cloudclipp/shared';
 import { addCampaign, assignCampaign, listCampaigns, removeCampaign, type AssignCampaignResult } from '../../campaigns';
-import { withWorkspaceOn } from '../../db/index';
+import { isUuid, retryOnDeadlock, withWorkspaceOn } from '../../db/index';
 import { ProblemError, problems } from '../problem';
 import type { AppDeps, AppEnv } from '../types';
 import { parseJson, respond, uuidParam } from '../validate';
@@ -44,7 +44,10 @@ export function campaignRoutes(deps: AppDeps): Hono<AppEnv> {
   r.post('/api/campaigns', async (c) => {
     const body = await parseJson(c, createCampaignBodySchema);
     const workspaceId = c.var.workspaceId;
-    const res = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => addCampaign(trx, workspaceId, body.name));
+    if (!isUuid(workspaceId)) throw new Error('workspaceId must be a uuid');
+    // Database work only: two requests adding the same name at once can meet as a deadlock
+    // instead of a duplicate key; the second run then finds the name and answers "exists".
+    const res = await retryOnDeadlock(deps.dbs.app, (trx) => addCampaign(trx, workspaceId, body.name));
     if (!res.ok) {
       if (res.reason === 'limit') throw problems.unprocessable(`You can keep up to ${CAMPAIGN_LIMIT} campaigns. Remove one you no longer use first.`, { code: 'campaign_limit' });
       throw problems.conflict('A campaign with that name is already in the list.', { code: 'campaign_exists', errors: [{ path: 'name', message: 'This name is already in the list.' }] });

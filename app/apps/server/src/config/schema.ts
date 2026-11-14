@@ -3,21 +3,33 @@
  * (`npm run setup -- --example`) and a unit test keeps the two in sync.
  */
 import { z } from 'zod';
+import { databaseUrlProblem, parseDatabaseUrl } from '../db/pool';
 
 export const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 export type LogLevel = (typeof LOG_LEVELS)[number];
 
 const emptyToUndefined = (v: unknown): unknown => (typeof v === 'string' && v.trim() === '' ? undefined : v);
 
-const postgresUrl = z
+/** The dev MariaDB started by `npm run db:start` (scripts/dev-mariadb.ts). */
+export const DEV_DATABASE_URL = 'mysql://root:cloudy-dev-only@127.0.0.1:33306/cloudy';
+
+// The message never repeats the value: it holds the password.
+const mariadbUrl = z
   .string()
-  .refine((v) => /^postgres(ql)?:\/\/[^\s]+$/.test(v) && URL.canParse(v), 'must be a postgres:// connection URL');
+  .refine(
+    (v) => databaseUrlProblem(v) === null,
+    'must look like mysql://USER:PASSWORD@127.0.0.1:3306/DATABASE (mysql:// or mariadb://; percent-encode special characters in the password, such as # as %23 and @ as %40; no ?options)',
+  );
 
 const httpUrl = z
   .string()
   .refine((v) => URL.canParse(v) && /^https?:$/.test(new URL(v).protocol), 'must be an http(s) URL');
 
 const port = z.coerce.number().int().min(1).max(65535);
+
+/** Where the app runs: on this PC, or on Hostinger web hosting (docs/PLAN.md §3.1). */
+export const HOSTING_MODES = ['local', 'hostinger'] as const;
+export type HostingMode = (typeof HOSTING_MODES)[number];
 
 const base64Key32 = z.string().refine((v) => {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(v.trim())) return false;
@@ -26,9 +38,11 @@ const base64Key32 = z.string().refine((v) => {
 
 export const configSchema = z
   .object({
-    DATABASE_URL: postgresUrl.default('postgres://cloudclipp_owner:cloudclipp@127.0.0.1:54329/cloudclipp'),
-    APP_DATABASE_URL: postgresUrl.default('postgres://cloudclipp_app:cloudclipp@127.0.0.1:54329/cloudclipp'),
-    WORKER_DATABASE_URL: postgresUrl.default('postgres://cloudclipp_worker:cloudclipp@127.0.0.1:54329/cloudclipp'),
+    HOSTING: z.preprocess(emptyToUndefined, z.enum(HOSTING_MODES).default('local')),
+    DATABASE_URL: mariadbUrl.default(DEV_DATABASE_URL),
+    // Optional second login for the running app (web and publisher). Absent or empty: the app
+    // runs on DATABASE_URL, which is the default and always enough.
+    APP_DATABASE_URL: z.preprocess(emptyToUndefined, mariadbUrl.optional()),
     PORT: port.default(8787),
     APP_URL: httpUrl.default('http://localhost:5173'),
     MEDIA_PORT: port.default(8788),
@@ -42,6 +56,16 @@ export const configSchema = z
     ),
     CLOUDCLIPP_KEK: base64Key32,
     AUTH_SECRET: z.string().min(32, 'must be at least 32 characters (run npm run setup)'),
+    // The one-time key the sign-up screen asks for (PLAN §3.5). Never logged, never sent back.
+    SETUP_KEY: z.preprocess(emptyToUndefined, z.string().min(24, 'must be at least 24 characters').optional()),
+    // Dead-man switch: fetched (GET) at the end of every publisher run (PLAN §3.3).
+    HEARTBEAT_PING_URL: z.preprocess(
+      emptyToUndefined,
+      z
+        .string()
+        .refine((v) => URL.canParse(v) && new URL(v).protocol === 'https:', 'must be an https:// URL')
+        .optional(),
+    ),
     DATA_DIR: z.preprocess(emptyToUndefined, z.string().default('./.data')),
     FFMPEG_PATH: z.preprocess(emptyToUndefined, z.string().optional()),
     FFPROBE_PATH: z.preprocess(emptyToUndefined, z.string().optional()),
@@ -53,10 +77,33 @@ export const configSchema = z
       .string()
       .regex(/^\d{6}$/, 'must look like 202610 (YYYYMM)')
       .default('202610'),
-    ENABLE_SANDBOX: z.preprocess(emptyToUndefined, z.stringbool().default(true)),
+    // Default: on locally, off on Hostinger.
+    ENABLE_SANDBOX: z.preprocess(emptyToUndefined, z.stringbool().optional()),
     LOG_LEVEL: z.preprocess(emptyToUndefined, z.enum(LOG_LEVELS).default('info')),
   })
-  .refine((c) => c.PORT !== c.MEDIA_PORT, { path: ['MEDIA_PORT'], message: 'must differ from PORT' });
+  .refine((c) => c.PORT !== c.MEDIA_PORT, { path: ['MEDIA_PORT'], message: 'must differ from PORT' })
+  // On the public internet nothing may run on a development default (plan item H13), and nobody
+  // may be able to claim the install without the setup key (H1).
+  .superRefine((c, ctx) => {
+    if (c.HOSTING !== 'hostinger') return;
+    const issue = (name: string, message: string) => ctx.addIssue({ code: 'custom', path: [name], message });
+    if (!c.APP_URL.startsWith('https://')) issue('APP_URL', 'must be the https:// address of the site when HOSTING=hostinger');
+    if (c.DATABASE_URL === DEV_DATABASE_URL) issue('DATABASE_URL', 'required when HOSTING=hostinger (the development default is not allowed)');
+    if (!c.SETUP_KEY) issue('SETUP_KEY', 'required when HOSTING=hostinger: without it anyone could create the owner account');
+    // Windows drive paths count as absolute too, so a rehearsal on this PC works.
+    if (!/^(\/|[A-Za-z]:[\\/])/.test(c.DATA_DIR)) issue('DATA_DIR', 'must be a full path when HOSTING=hostinger (the web app and cron start in different folders)');
+    if (c.ENABLE_SANDBOX === true) issue('ENABLE_SANDBOX', 'the Sandbox is not available on Hostinger yet: leave it empty or false');
+  })
+  // Two logins, one database: the restricted login must reach the tables DATABASE_URL owns.
+  .refine(
+    (c) => {
+      const app = c.APP_DATABASE_URL;
+      // A malformed URL is reported by its own field; nothing to compare then.
+      if (app === undefined || databaseUrlProblem(app) !== null || databaseUrlProblem(c.DATABASE_URL) !== null) return true;
+      return parseDatabaseUrl(app).database === parseDatabaseUrl(c.DATABASE_URL).database;
+    },
+    { path: ['APP_DATABASE_URL'], message: 'must name the same database as DATABASE_URL (only the user and password differ)' },
+  );
 
 export type EnvConfig = z.output<typeof configSchema>;
 export type ConfigKey = keyof z.input<typeof configSchema>;
@@ -71,21 +118,38 @@ export interface ConfigVarDoc {
 }
 
 export const CONFIG_VARS: readonly ConfigVarDoc[] = [
-  { name: 'DATABASE_URL', example: 'postgres://cloudclipp_owner:cloudclipp@127.0.0.1:54329/cloudclipp', description: 'Owner role, used for migrations (dev only password).' },
-  { name: 'APP_DATABASE_URL', example: 'postgres://cloudclipp_app:cloudclipp@127.0.0.1:54329/cloudclipp', description: 'Runtime role: no superuser, subject to row-level security.' },
-  { name: 'WORKER_DATABASE_URL', example: 'postgres://cloudclipp_worker:cloudclipp@127.0.0.1:54329/cloudclipp', description: 'Engine role: BYPASSRLS, used by the dispatcher, jobs and sweeper.' },
+  {
+    name: 'HOSTING',
+    example: 'local',
+    description:
+      'local (this PC: one process does everything) or hostinger (the website only answers requests; publishing runs from the cron job dist/engine-tick.js; signed media is served on the main address; the web app is always served). hostinger needs an https APP_URL, a real DATABASE_URL, SETUP_KEY and a full-path DATA_DIR.',
+  },
+  {
+    name: 'DATABASE_URL',
+    example: DEV_DATABASE_URL,
+    description:
+      'MariaDB connection (the example is the dev server of npm run db:start). On Hostinger: mysql://USER:PASSWORD@127.0.0.1:3306/DATABASE, with special characters in the password percent-encoded. This is the login that owns the tables: migrations, setup and the doctor use it. With APP_DATABASE_URL left empty the running app uses it too (the default; one login is enough).',
+  },
+  {
+    name: 'APP_DATABASE_URL',
+    example: '',
+    description:
+      'Optional second login for the running app (web and publisher), same database as DATABASE_URL: mysql://APP_USER:PASSWORD@127.0.0.1:3306/DATABASE. Give that user only SELECT, INSERT, UPDATE and DELETE on the database, so the running app cannot drop or alter tables or change triggers. Leave empty to run everything on DATABASE_URL.',
+  },
   { name: 'PORT', example: '8787', description: 'App + API port. Keep private: never expose it through a tunnel.' },
   { name: 'APP_URL', example: 'http://localhost:5173', description: 'URL the owner opens; used for OAuth redirects, links and the Origin check. Use http://localhost:8787 with npm run build/start.' },
   { name: 'MEDIA_PORT', example: '8788', description: 'Separate listener that serves only GET/HEAD /m/:token (signed media). The only port a tunnel should expose.' },
-  { name: 'MEDIA_PUBLIC_URL', example: '', description: 'Public https base that reaches MEDIA_PORT (e.g. a Cloudflare quick tunnel to http://localhost:8788). Required for Instagram.' },
+  { name: 'MEDIA_PUBLIC_URL', example: '', description: 'Public https base that reaches MEDIA_PORT (e.g. a Cloudflare quick tunnel to http://localhost:8788). Required for Instagram. Leave empty on Hostinger: signed media is then served at APP_URL/m/… and no second port is opened.' },
   { name: 'CLOUDCLIPP_KEK', example: '', description: 'Base64 32-byte key-encryption key (generated by npm run setup). Back it up separately: losing it forces every channel to reconnect.', generated: true },
   { name: 'AUTH_SECRET', example: '', description: 'Better Auth secret (generated by npm run setup).', generated: true },
-  { name: 'DATA_DIR', example: './.data', description: 'Media files (media/), renditions and the dev Postgres data (pg/). Relative paths start at the repository root.' },
+  { name: 'SETUP_KEY', example: '', description: 'One-time key the sign-up screen asks for before the owner account can be created (at least 24 characters). Required on Hostinger; optional locally. It does nothing once the owner exists.' },
+  { name: 'HEARTBEAT_PING_URL', example: '', description: 'Optional https address fetched at the end of every publisher run (a dead-man switch such as a Healthchecks.io check), so you get an email if cron stops.' },
+  { name: 'DATA_DIR', example: './.data', description: 'Media files (media/), renditions and the dev MariaDB data (mariadb/). Relative paths start at the repository root. On Hostinger: a full path outside the build folder, for example /home/ACCOUNT/domains/YOUR-DOMAIN/cloudy-data.' },
   { name: 'FFMPEG_PATH', example: '', description: 'ffmpeg binary (detected on PATH by npm run setup).' },
   { name: 'FFPROBE_PATH', example: '', description: 'ffprobe binary (detected on PATH by npm run setup).' },
   { name: 'INSTAGRAM_GRAPH_VERSION', example: 'v25.0', description: 'Pinned Instagram Graph API version.' },
   { name: 'LINKEDIN_API_VERSION', example: '202610', description: 'Pinned LinkedIn API version (YYYYMM). LinkedIn retires each version after about a year; raise it before then.' },
-  { name: 'ENABLE_SANDBOX', example: 'true', description: 'Show the Sandbox connector and mount the fake platform.' },
+  { name: 'ENABLE_SANDBOX', example: '', description: 'Show the Sandbox connector and mount the fake platform. Empty: on locally, off on Hostinger (where it is not available yet).' },
   { name: 'LOG_LEVEL', example: 'info', description: 'pino level: fatal, error, warn, info, debug, trace or silent.' },
 ];
 

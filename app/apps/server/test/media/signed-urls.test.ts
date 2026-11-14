@@ -182,8 +182,12 @@ describe('media listener and public URLs', () => {
       .values({ workspace_id: ws, connector_id: 'instagram', external_id: 'ig-1', display_name: 'IG' })
       .returning('id')
       .executeTakeFirstOrThrow();
-    const [pending] = await media.requestFix(ws, png.asset.id, [channel.id]); // no queue: stays pending
+    const [pending] = await media.requestFix(ws, png.asset.id, [channel.id]); // no worker started: stays pending
     expect(pending?.status).toBe('pending');
+    // Its job waits in the queue table, committed with the rendition.
+    expect(await t.dbs.owner.selectFrom('queue_job').select(['queue', 'dedupe_key']).where('workspace_id', '=', ws).execute()).toEqual([
+      { queue: 'cc.media', dedupe_key: `rendition:${pending?.id}` },
+    ]);
     const done = await media.processRendition(ws, pending?.id ?? '');
     expect(done).toMatchObject({ status: 'ready', mime: 'image/jpeg' });
     // A second run is a no-op (claimed only from pending).

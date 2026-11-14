@@ -8,10 +8,24 @@ import { parseEnv } from 'node:util';
 import { configSchema, type EnvConfig } from './schema';
 import { REPO_ROOT, resolveFromRoot } from './paths';
 
-export { CONFIG_VARS, LOG_LEVELS, configSchema, renderEnvExample, type EnvConfig, type LogLevel } from './schema';
+export { CONFIG_VARS, DEV_DATABASE_URL, LOG_LEVELS, configSchema, renderEnvExample, type EnvConfig, type LogLevel } from './schema';
 export { REPO_ROOT, WEB_DIST_DIR, MIGRATIONS_DIR, resolveFromRoot } from './paths';
 
-export interface Config extends EnvConfig {
+export interface Config extends Omit<EnvConfig, 'ENABLE_SANDBOX'> {
+  /** ENABLE_SANDBOX, with its default filled in: on locally, off on Hostinger. */
+  readonly ENABLE_SANDBOX: boolean;
+  /** True on Hostinger: the website answers requests only; publishing runs from cron (ADR 0002). */
+  readonly hosted: boolean;
+  /**
+   * True when signed media (/m/:token) is served by the main app at APP_URL, with no second
+   * listener: MEDIA_PUBLIC_URL is empty and APP_URL is https. MEDIA_PUBLIC_URL then holds APP_URL's origin.
+   */
+  readonly mediaOnMainAddress: boolean;
+  /**
+   * The login the running app (web and publisher) connects with: APP_DATABASE_URL when it is set,
+   * else DATABASE_URL. Migrations, setup and the doctor's schema checks always use DATABASE_URL.
+   */
+  readonly runtimeDatabaseUrl: string;
   /** Absolute DATA_DIR. */
   readonly dataDir: string;
   /** Absolute `DATA_DIR/media`. */
@@ -60,11 +74,18 @@ export function parseConfig(raw: Record<string, string | undefined>): Config {
   }
   const c = result.data;
   const dataDir = resolveFromRoot(c.DATA_DIR);
+  const appOrigin = new URL(c.APP_URL).origin;
+  const mediaOnMainAddress = c.MEDIA_PUBLIC_URL === undefined && appOrigin.startsWith('https://');
   return Object.freeze({
     ...c,
+    ENABLE_SANDBOX: c.ENABLE_SANDBOX ?? c.HOSTING === 'local',
+    MEDIA_PUBLIC_URL: mediaOnMainAddress ? appOrigin : c.MEDIA_PUBLIC_URL,
+    hosted: c.HOSTING === 'hostinger',
+    mediaOnMainAddress,
+    runtimeDatabaseUrl: c.APP_DATABASE_URL ?? c.DATABASE_URL,
     dataDir,
     mediaDir: join(dataDir, 'media'),
-    appOrigin: new URL(c.APP_URL).origin,
+    appOrigin,
     ffmpegPath: c.FFMPEG_PATH ?? 'ffmpeg',
     ffprobePath: c.FFPROBE_PATH ?? 'ffprobe',
   });

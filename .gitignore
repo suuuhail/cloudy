@@ -14,3 +14,5 @@ Thumbs.db
 # Probe results: they include server paths and the hosting username
 /spike/results/
 *.tsbuildinfo
+# Local tools that are downloaded, not written: the portable MariaDB used for tests
+/.tools/

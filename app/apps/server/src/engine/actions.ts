@@ -57,17 +57,17 @@ async function replaceNativeParts(trx: Trx, d: DeliveryRow): Promise<void> {
   if (parts.length !== 1) {
     throw new ServiceError(409, 'invalid_transition', 'Not allowed in this state', 'Only a single-part post scheduled on the platform can be published again this way.');
   }
-  const max = await trx.selectFrom('part').select((eb) => eb.fn.max<number>('seq').as('n')).where('delivery_id', '=', d.id).executeTakeFirst();
+  const max = await trx.selectFrom('part').select((eb) => eb.fn.max<number>('seq').as('n')).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).executeTakeFirst();
   let seq = Number(max?.n ?? 0);
   for (const old of parts) {
-    await trx.updateTable('part').set({ state: 'replaced', prepared_ref: null, prepared_expires_at: null }).where('id', '=', old.id).execute();
+    await trx.updateTable('part').set({ state: 'replaced', prepared_ref: null, prepared_expires_at: null }).where('workspace_id', '=', d.workspace_id).where('id', '=', old.id).execute();
     seq += 1;
     const fresh = await trx
       .insertInto('part')
       .values({ workspace_id: d.workspace_id, delivery_id: d.id, seq, kind: old.kind, delay_after_prev_seconds: old.delay_after_prev_seconds })
       .returning('id')
       .executeTakeFirstOrThrow();
-    const media = await trx.selectFrom('part_asset').select(['asset_id', 'rendition_id', 'position']).where('part_id', '=', old.id).orderBy('position').execute();
+    const media = await trx.selectFrom('part_asset').select(['asset_id', 'rendition_id', 'position']).where('workspace_id', '=', d.workspace_id).where('part_id', '=', old.id).orderBy('position').execute();
     if (media.length) {
       await trx
         .insertInto('part_asset')
@@ -84,13 +84,13 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
   if (!d) throw new ServiceError(404, 'not_found', 'Not found', 'Delivery not found.');
   const f = await facts(trx, d);
   const inFlight = isInFlight(d.state, f.open);
-  const reload = async () => (await trx.selectFrom('delivery').selectAll().where('id', '=', d.id).executeTakeFirstOrThrow()) as DeliveryRow;
+  const reload = async () => (await trx.selectFrom('delivery').selectAll().where('workspace_id', '=', d.workspace_id).where('id', '=', d.id).executeTakeFirstOrThrow()) as DeliveryRow;
 
   switch (body.action) {
     case 'publish_now': {
       if (d.state === 'missed') {
         assertTransition('missed', 'publishing', { anyPartLive: f.live, actor: 'user', trigger: 'publish_now' });
-        await trx.updateTable('part').set({ state: 'pending' }).where('delivery_id', '=', d.id).where('state', '=', 'failed').execute();
+        await trx.updateTable('part').set({ state: 'pending' }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', '=', 'failed').execute();
         await transition(etrx, {
           delivery: d,
           to: 'publishing',
@@ -107,13 +107,13 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
       if (f.live || !['draft', 'scheduled', 'ready', 'blocked', 'retry_wait'].includes(d.state)) {
         throw new ServiceError(409, 'invalid_transition', 'Not allowed in this state', `A ${d.state} delivery cannot be published now.`);
       }
-      await trx.updateTable('delivery').set({ due_at: now, prepare_at: minDate(d.prepare_at, now), state_reason: 'Publishing now (requested by you).', ...(d.state === 'retry_wait' ? { retry_at: now } : {}) }).where('id', '=', d.id).execute();
+      await trx.updateTable('delivery').set({ due_at: now, prepare_at: minDate(d.prepare_at, now), state_reason: 'Publishing now (requested by you).', ...(d.state === 'retry_wait' ? { retry_at: now } : {}) }).where('workspace_id', '=', d.workspace_id).where('id', '=', d.id).execute();
       const moved = { ...d, due_at: now, prepare_at: minDate(d.prepare_at, now) };
       if (d.state === 'draft') {
         await transition(etrx, { delivery: moved, to: 'scheduled', trigger: 'schedule', actor: 'user', reason: 'Publishing now.', anyPartLive: false, at: now });
       }
-      if (d.state === 'blocked') await etrx.updateTable('engine_timer').set({ run_at: now }).where('delivery_id', '=', d.id).where('kind', '=', 'precheck').execute();
-      else await clearTimer(etrx, d.id, 'precheck');
+      if (d.state === 'blocked') await etrx.updateTable('engine_timer').set({ run_at: now }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('kind', '=', 'precheck').execute();
+      else await clearTimer(etrx, d.workspace_id, d.id, 'precheck');
       break;
     }
 
@@ -122,7 +122,7 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
       if (at.getTime() < now.getTime() - 60_000) throw new ServiceError(400, 'schedule_in_past', 'Invalid schedule', 'Pick a time in the future.', { fieldErrors: [{ path: 'at', message: 'Pick a time in the future.' }] });
       if (inFlight) throw publishingInProgress();
       if (f.live || !EDITABLE_STATES.includes(d.state)) throw new ServiceError(409, 'invalid_transition', 'Not allowed in this state', `A ${d.state} delivery cannot be rescheduled.`);
-      const b = await loadBundle(core, d.id, etrx);
+      const b = await loadBundle(core, d.workspace_id, d.id, etrx);
       if (!b) throw new ServiceError(404, 'not_found', 'Not found', 'Delivery not found.');
       const lead = Math.max(0, d.due_at.getTime() - d.prepare_at.getTime());
       const due = at.getTime() < now.getTime() ? now : at;
@@ -130,11 +130,12 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
       await trx
         .updateTable('delivery')
         .set({ due_at: due, prepare_at: prepareAt, ...(d.state === 'retry_wait' ? { retry_at: due } : {}), state_reason: `Rescheduled for ${due.toISOString()}.` })
+        .where('workspace_id', '=', d.workspace_id)
         .where('id', '=', d.id)
         .execute();
       const moved = { ...d, due_at: due, prepare_at: prepareAt };
       if (d.state === 'ready') {
-        await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('delivery_id', '=', d.id).where('state', '<>', 'live').execute();
+        await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', '<>', 'live').execute();
         await transition(etrx, { delivery: moved, to: 'scheduled', trigger: 'content_edited', actor: 'user', reason: `Rescheduled for ${due.toISOString()}; preparing again.`, anyPartLive: false, at: now });
       }
       if (d.state !== 'draft' && d.state !== 'blocked') await schedulePrecheck(etrx, moved, now);
@@ -150,16 +151,19 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
           .selectFrom('attempt')
           .innerJoin('part', 'part.id', 'attempt.part_id')
           .select(['part.seq'])
+          .where('attempt.workspace_id', '=', d.workspace_id)
+          .where('part.workspace_id', '=', d.workspace_id)
           .where('part.delivery_id', '=', d.id)
           .where('part.state', '<>', 'replaced')
           .where('attempt.outcome', 'in', ['dispatching', 'unknown'])
           .executeTakeFirst();
-        let q = trx.updateTable('part').set({ state: 'skipped' }).where('delivery_id', '=', d.id).where('state', 'in', ['pending', 'failed']);
+        let q = trx.updateTable('part').set({ state: 'skipped' }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', 'in', ['pending', 'failed']);
         if (open) q = q.where('seq', '>', open.seq);
         await q.execute();
         await trx
           .updateTable('delivery')
           .set({ stop_requested_at: now, state_reason: 'Stopping after the current part (cancelled by you).', ...(open ? {} : { retry_at: now }) })
+          .where('workspace_id', '=', d.workspace_id)
           .where('id', '=', d.id)
           .execute();
         break;
@@ -167,7 +171,7 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
       if (inFlight) throw publishingInProgress();
       assertTransition(d.state, 'cancelled', { anyPartLive: f.live, actor: 'user', trigger: 'cancel' });
       await transition(etrx, { delivery: d, to: 'cancelled', trigger: 'cancel', actor: 'user', reason: 'Cancelled by you.', anyPartLive: f.live, at: now, set: { retry_at: null } });
-      await clearTimer(etrx, d.id, 'precheck');
+      await clearTimer(etrx, d.workspace_id, d.id, 'precheck');
       break;
     }
 
@@ -186,9 +190,9 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
         );
       }
       assertTransition(d.state, 'draft', { anyPartLive: f.live, actor: 'user', trigger: 'unschedule' });
-      await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('delivery_id', '=', d.id).where('state', '<>', 'live').execute();
+      await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', '<>', 'live').execute();
       await transition(etrx, { delivery: d, to: 'draft', trigger: 'unschedule', actor: 'user', reason: 'Moved back to drafts.', anyPartLive: f.live, at: now, set: { retry_at: null } });
-      await clearTimer(etrx, d.id, 'precheck');
+      await clearTimer(etrx, d.workspace_id, d.id, 'precheck');
       break;
     }
 
@@ -197,9 +201,9 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
       if (f.unknownAttempt) {
         await markFound(core, etrx, f.unknownAttempt, d.workspace_id, { platformId: null, permalink: body.permalink ?? null, message: 'Marked live by you.' });
       }
-      const remaining = await trx.updateTable('part').set({ state: 'skipped' }).where('delivery_id', '=', d.id).where('state', 'in', ['pending', 'failed']).executeTakeFirst();
+      const remaining = await trx.updateTable('part').set({ state: 'skipped' }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', 'in', ['pending', 'failed']).executeTakeFirst();
       const skipped = Number(remaining.numUpdatedRows);
-      const root = await rootPart(etrx, d.id);
+      const root = await rootPart(etrx, d.workspace_id, d.id);
       await transition(etrx, {
         delivery: d,
         to: 'published',
@@ -211,9 +215,9 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
         set: { published_at: now, retry_at: null, verification: root?.platform_id ? 'pending' : 'unverifiable' },
         eventPayload: { platformId: root?.platform_id ?? null, permalink: root?.permalink ?? body.permalink ?? null },
       });
-      await clearTimer(etrx, d.id, 'reconcile');
+      await clearTimer(etrx, d.workspace_id, d.id, 'reconcile');
       if (root?.platform_id) {
-        const b = await loadBundle(core, d.id, etrx);
+        const b = await loadBundle(core, d.workspace_id, d.id, etrx);
         if (b?.connector.verify && b.connector.manifest.capabilities.readBack) await scheduleVerify(core, etrx, b, now, 'published');
       }
       break;
@@ -227,6 +231,7 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
         await trx
           .updateTable('attempt')
           .set({ outcome: 'reconciled_absent', resolved_at: now, message: cleanMessage('Marked as not posted by you.') })
+          .where('workspace_id', '=', d.workspace_id)
           .where('id', '=', f.unknownAttempt.id)
           .where('outcome', '=', 'unknown')
           .execute();
@@ -239,8 +244,8 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
         live = false;
         reason = 'The platform did not publish the scheduled post; publishing it now as a new post (your choice).';
       }
-      await clearTimer(etrx, d.id, 'reconcile');
-      await clearTimer(etrx, d.id, 'verify');
+      await clearTimer(etrx, d.workspace_id, d.id, 'reconcile');
+      await clearTimer(etrx, d.workspace_id, d.id, 'verify');
       await transition(etrx, {
         delivery: d,
         to: 'publishing',
@@ -256,7 +261,7 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
 
     case 'resume': {
       assertTransition(d.state, 'publishing', { anyPartLive: f.live, actor: 'user', trigger: 'resume' });
-      await trx.updateTable('part').set({ state: 'pending' }).where('delivery_id', '=', d.id).where('state', 'in', ['failed', 'skipped']).execute();
+      await trx.updateTable('part').set({ state: 'pending' }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', 'in', ['failed', 'skipped']).execute();
       await transition(etrx, {
         delivery: d,
         to: 'publishing',
@@ -272,8 +277,8 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
 
     case 'skip_remaining': {
       assertTransition(d.state, 'published', { anyPartLive: f.live, actor: 'user', trigger: 'skip_remaining' });
-      await trx.updateTable('part').set({ state: 'skipped' }).where('delivery_id', '=', d.id).where('state', 'in', ['pending', 'failed']).execute();
-      const b = await loadBundle(core, d.id, etrx);
+      await trx.updateTable('part').set({ state: 'skipped' }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', 'in', ['pending', 'failed']).execute();
+      const b = await loadBundle(core, d.workspace_id, d.id, etrx);
       const readBack = !!b && !!b.connector.verify && b.connector.manifest.capabilities.readBack;
       await transition(etrx, {
         delivery: d,

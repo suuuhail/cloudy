@@ -43,18 +43,13 @@ export function pieceRoutes(deps: AppDeps): Hono<AppEnv> {
     const body = await parseJson(c, createPieceBodySchema);
     const workspaceId = c.var.workspaceId;
     try {
-      const res = await withWorkspaceOn(
-        deps.dbs.app,
-        workspaceId,
-        async (trx) => {
-          const created = await createPiece(core, trx, { workspaceId, userId: c.var.user.id, source: 'web' }, body);
-          if (!created.created || !body.campaignId) return created;
-          const labelled = await assignCampaign(trx, workspaceId, created.piece.id, body.campaignId);
-          if (!labelled.ok) throw campaignProblem(labelled.reason);
-          return { ...created, piece: { ...created.piece, campaign: labelled.campaign } };
-        },
-        { userId: c.var.user.id },
-      );
+      const res = await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+        const created = await createPiece(core, trx, { workspaceId, userId: c.var.user.id, source: 'web' }, body);
+        if (!created.created || !body.campaignId) return created;
+        const labelled = await assignCampaign(trx, workspaceId, created.piece.id, body.campaignId);
+        if (!labelled.ok) throw campaignProblem(labelled.reason);
+        return { ...created, piece: { ...created.piece, campaign: labelled.campaign } };
+      });
       if (!res.created) {
         throw new ProblemError(422, 'Pre-flight failed', {
           detail: 'Fix the blocking problems before scheduling (or save as a draft).',

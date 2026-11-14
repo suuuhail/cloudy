@@ -81,7 +81,12 @@ export type DoctorResponse = z.infer<typeof doctorResponseSchema>;
 export const installStatusResponseSchema = z.object({
   hasOwner: z.boolean(),
   sandboxEnabled: z.boolean(),
+  /** True while there is no owner and this install asks for its setup key on the sign-up screen. */
+  setupKeyRequired: z.boolean(),
 });
+
+/** Carries the setup key with the sign-up request (never stored by the browser). */
+export const SETUP_KEY_HEADER = 'x-cloudy-setup-key';
 export type InstallStatusResponse = z.infer<typeof installStatusResponseSchema>;
 
 // ---------------------------------------------------------------- sandbox feed (dev only)

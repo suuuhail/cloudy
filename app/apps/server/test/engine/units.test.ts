@@ -138,7 +138,7 @@ describe('pre-due checks and transitions', () => {
     await expect(transition(db, { delivery: fake, to: 'published', trigger: 'all_parts_live', actor: 'engine', reason: 'x', anyPartLive: true, at: T0 })).rejects.toBeInstanceOf(TransitionError);
     // Listed, but the row does not exist / is not in that state: nothing is written.
     expect(await transition(db, { delivery: { ...fake }, to: 'scheduled', trigger: 'schedule', actor: 'user', reason: 'x', anyPartLive: false, at: T0 })).toBe(false);
-    const n = await sql<{ n: number }>`select count(*)::int as n from delivery_state_change`.execute(t.dbs.owner);
-    expect(n.rows[0]?.n).toBe(0);
+    const n = await sql<{ n: number }>`select count(*) as n from delivery_state_change`.execute(t.dbs.owner);
+    expect(Number(n.rows[0]?.n)).toBe(0);
   });
 });

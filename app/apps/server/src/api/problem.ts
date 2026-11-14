@@ -9,6 +9,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import { PROBLEM_CONTENT_TYPE, TransitionError, type ProblemDetails, type ProblemFieldError } from '@cloudclipp/shared';
 import { ConnectorError, NotImplementedError } from '../connectors/sdk';
+import { JsonNotStorableError } from '../db/index';
 import type { Logger } from '../log';
 
 export class ProblemError extends Error {
@@ -87,6 +88,9 @@ export function toProblem(err: unknown, log?: Logger): ProblemError {
     const status = err.kind === 'validation' || err.kind === 'permission_missing' || err.kind === 'auth_revoked' || err.kind === 'auth_expired' ? 422 : 502;
     return new ProblemError(status, 'Platform refused', { detail: err.userMessage, code: err.kind, ...(err.platformCode ? { extra: { platformCode: err.platformCode } } : {}) });
   }
+  // Backstop for JSON that passed validation and still cannot be stored (nested too deep): the
+  // message of this error never holds the value.
+  if (err instanceof JsonNotStorableError) return problems.unprocessable('Part of this request is nested too deep to be saved.', { code: 'json_too_deep' });
   if (err instanceof HTTPException) {
     return new ProblemError(err.status, err.status >= 500 ? 'Server error' : 'Request error', { detail: err.message || undefined });
   }

@@ -95,8 +95,8 @@ it(`chaos: ${N} deliveries survive crashes, restarts and platform faults (seed $
     const harness = h;
     const restart = (): Engine =>
       createEngine(
-        { config: harness.config, dbs: t.dbs, boss: harness.boss, log: harness.log, vault: harness.vault, media: harness.media, http: harness.http, connectors: harness.connectors, now: clock.now },
-        engineOpts,
+        { config: harness.config, dbs: t.dbs, log: harness.log, vault: harness.vault, media: harness.media, http: harness.http, connectors: harness.connectors, now: clock.now },
+        { ...engineOpts, jobs: harness.jobs },
       );
     let engine = harness.engine;
 
@@ -140,23 +140,23 @@ it(`chaos: ${N} deliveries survive crashes, restarts and platform faults (seed $
     const settledCount = async () =>
       Number(
         (
-          await sql<{ n: number }>`select count(*)::int as n from delivery where state not in ('published','failed','missed','cancelled','needs_review','partially_published')`.execute(t.dbs.owner)
+          await sql<{ n: number }>`select count(*) as n from delivery where state not in ('published','failed','missed','cancelled','needs_review','partially_published')`.execute(t.dbs.owner)
         ).rows[0]?.n ?? 0,
       );
 
     // The next time anything is due (idle steps jump ahead to it; deterministic: read from the database).
     const nextWakeAt = async (): Promise<number | null> => {
+      // One row per source: LEAST() is NULL on MariaDB as soon as one argument is NULL.
       const r = await sql<{ t: Date | null }>`
-        select least(
-          (select min(greatest(prepare_at, coalesce(retry_at, prepare_at))) from delivery where state = 'scheduled'),
-          (select min(due_at) from delivery where state = 'ready' and not platform_scheduled),
-          (select min(retry_at) from delivery where state in ('retry_wait', 'publishing')),
-          (select min(run_at) from engine_timer),
-          (select min(due_at + make_interval(mins => max_lateness_minutes)) from delivery where state in ('scheduled', 'ready', 'blocked', 'retry_wait', 'paused')),
-          (select min(stale_at) from engine_job),
-          (select min(deadline_at + (deadline_at - dispatched_at)) from attempt where outcome = 'dispatching')
-        ) as t`.execute(t.dbs.owner);
-      return r.rows[0]?.t ? r.rows[0].t.getTime() : null;
+        select min(greatest(prepare_at, coalesce(retry_at, prepare_at))) as t from delivery where state = 'scheduled'
+        union all select min(due_at) from delivery where state = 'ready' and platform_scheduled = 0
+        union all select min(retry_at) from delivery where state in ('retry_wait', 'publishing')
+        union all select min(run_at) from engine_timer
+        union all select min(timestampadd(minute, max_lateness_minutes, due_at)) from delivery where state in ('scheduled', 'ready', 'blocked', 'retry_wait', 'paused')
+        union all select min(stale_at) from engine_job
+        union all select min(timestampadd(microsecond, timestampdiff(microsecond, dispatched_at, deadline_at), deadline_at)) from attempt where outcome = 'dispatching'`.execute(t.dbs.owner);
+      const times = r.rows.flatMap((row) => (row.t ? [new Date(row.t).getTime()] : []));
+      return times.length > 0 ? Math.min(...times) : null;
     };
 
     let idle = false;
@@ -253,11 +253,15 @@ it(`chaos: ${N} deliveries survive crashes, restarts and platform faults (seed $
     expect(attempts.filter((a) => (a.outcome === 'accepted' || a.outcome === 'reconciled_found') && !a.platform_id && a.outcome === 'accepted')).toEqual([]);
 
     // No secrets anywhere (I9).
-    const jobs = await sql<{ data: unknown }>`select data from pgboss.job`.execute(t.dbs.owner);
+    // The queue is rows: what went through the sink, what still waits, and the prepare/commit rows.
+    const queued = await t.dbs.owner.selectFrom('queue_job').selectAll().execute();
+    const engineJobs = await t.dbs.owner.selectFrom('engine_job').selectAll().execute();
     const events = await t.dbs.owner.selectFrom('event').select(['payload']).execute();
     const haystacks = [
       cap.lines.join('\n'),
-      JSON.stringify(jobs.rows),
+      JSON.stringify(harness.sent),
+      JSON.stringify(queued),
+      JSON.stringify(engineJobs),
       JSON.stringify(events),
       JSON.stringify(attempts.map((a) => [a.message, a.response_excerpt, a.idem_key])),
       JSON.stringify(deliveries.map((d) => d.state_reason)),

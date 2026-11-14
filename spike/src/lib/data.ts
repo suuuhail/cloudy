@@ -72,9 +72,15 @@ export interface DataDir {
 export function candidateDataDirs(): DataDir[] {
   const fromEnv = process.env.DATA_DIR?.trim();
   if (fromEnv) return [{ source: 'DATA_DIR', path: path.resolve(fromEnv) }];
-  const dirs: DataDir[] = [{ source: 'home', path: path.join(os.homedir(), 'cloudy-data') }];
+  // The domain folder comes first. Measured on Hostinger (2026-11-12): the web app's home folder
+  // is the domain folder, but a cron job's home is the account folder above it, so "home" means
+  // two different places. The domain folder is worked out from where the code runs, which is the
+  // same for both, so the web app and cron share one data folder.
+  const dirs: DataDir[] = [];
   const hostinger = hostingerPaths();
   if (hostinger) dirs.push({ source: 'domain', path: path.join(hostinger.domainDir, 'cloudy-data') });
+  const home = path.join(os.homedir(), 'cloudy-data');
+  if (!dirs.some((d) => d.path === home)) dirs.push({ source: 'home', path: home });
   return dirs;
 }
 

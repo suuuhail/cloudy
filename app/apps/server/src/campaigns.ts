@@ -4,10 +4,13 @@
  * This module is deliberately outside `engine/`: a campaign is a label only. Nothing here touches
  * a delivery, a part, an attempt or `content_version`, and the engine never reads `campaign_id`.
  *
- * Every function runs inside the request's withWorkspace() transaction, so row-level security
- * already limits it to the caller's workspace; the explicit workspace_id filters are a second belt.
+ * Every function runs inside the request's withWorkspace() transaction. Nothing in the database
+ * limits a query to the caller's workspace: the workspace_id condition in every statement here is
+ * what does.
  */
+import { randomUUID } from 'node:crypto';
 import { CAMPAIGN_LIMIT, campaignNameKey, cleanCampaignName, type Campaign, type CampaignRef } from '@cloudclipp/shared';
+import { isDuplicateKey } from './db/errors';
 import type { Queryable, Trx } from './db/index';
 import type { CampaignRow } from './db/types';
 
@@ -52,23 +55,24 @@ export async function addCampaign(trx: Trx, workspaceId: string, rawName: string
   if (Number(active?.n ?? 0) >= CAMPAIGN_LIMIT) return { ok: false, reason: 'limit' };
 
   if (existing) {
+    // No UPDATE … RETURNING on MariaDB: update, then read the row back in the same transaction.
+    await trx.updateTable('campaign').set({ archived_at: null, name }).where('workspace_id', '=', workspaceId).where('id', '=', existing.id).execute();
+    const row = await trx.selectFrom('campaign').select(['id', 'name', 'created_at']).where('workspace_id', '=', workspaceId).where('id', '=', existing.id).executeTakeFirstOrThrow();
+    return { ok: true, campaign: campaignDto(row) };
+  }
+  // Two requests adding the same name at once: the unique key (workspace_id, name_key) lets one
+  // through and refuses the other with a duplicate-key error, which undoes only this insert.
+  try {
     const row = await trx
-      .updateTable('campaign')
-      .set({ archived_at: null, name })
-      .where('workspace_id', '=', workspaceId)
-      .where('id', '=', existing.id)
+      .insertInto('campaign')
+      .values({ id: randomUUID(), workspace_id: workspaceId, name, name_key: key })
       .returning(['id', 'name', 'created_at'])
       .executeTakeFirstOrThrow();
     return { ok: true, campaign: campaignDto(row) };
+  } catch (err) {
+    if (isDuplicateKey(err)) return { ok: false, reason: 'exists' };
+    throw err;
   }
-  // Two requests adding the same name at once: the unique key lets one through, the other gets no row.
-  const row = await trx
-    .insertInto('campaign')
-    .values({ workspace_id: workspaceId, name, name_key: key })
-    .onConflict((oc) => oc.columns(['workspace_id', 'name_key']).doNothing())
-    .returning(['id', 'name', 'created_at'])
-    .executeTakeFirst();
-  return row ? { ok: true, campaign: campaignDto(row) } : { ok: false, reason: 'exists' };
 }
 
 /**

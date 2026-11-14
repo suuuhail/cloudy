@@ -8,8 +8,12 @@
  *   calendar  at most `capacity` uses per calendar window, reset at midnight in `resetTz`.
  *
  * `takeTokens` is all-or-nothing in the caller's transaction (rows locked in scope-key order, so
- * concurrent takers never deadlock). A refusal returns the earliest time all buckets could serve.
- * `blocked_until` (from Retry-After or reset headers) refuses until it passes.
+ * concurrent takers wait for one another instead of deadlocking). A refusal returns the earliest
+ * time all buckets could serve. `blocked_until` (from Retry-After or reset headers) refuses until
+ * it passes.
+ *
+ * `rate_bucket` and `rate_usage` hold no workspace: a scope key names a channel, an app credential
+ * or the egress address, and an app or egress bucket is shared by every channel that uses it.
  */
 import { fromZonedTime, toZonedTime } from 'date-fns-tz';
 import type { RateBucketDef } from '@cloudclipp/shared';
@@ -60,6 +64,24 @@ interface BucketState {
   apply: () => Promise<void>;
 }
 
+/**
+ * Tokens per second of a token bucket. `refill_per_second` is DECIMAL(20,9), so the rate comes back
+ * rounded (2 per 60 s reads 0.033333333, and the next token would be due a millisecond late). When
+ * the stored rate is the manifest's rate, as far as nine decimals can say, the exact quotient is
+ * used; a stored rate that really differs is used as it is.
+ */
+function refillRate(stored: number, def: RateBucketDef, capacity: number, window: number): number {
+  if (!(stored > 0)) return capacity / window;
+  const exact = def.capacity / window;
+  return Math.abs(stored - exact) <= 1e-9 ? exact : stored;
+}
+
+/**
+ * Creates the missing bucket rows. An existing row is left as it is: the no-op
+ * `ON DUPLICATE KEY UPDATE` takes the row's exclusive lock at once, where a refused plain insert
+ * would leave a shared lock that two takers then both try to upgrade (a deadlock). Never
+ * INSERT IGNORE: it would also swallow a failed CHECK and leave the bucket unenforced.
+ */
 async function ensureRows(db: EQueryable, refs: readonly BucketRef[], now: Date): Promise<void> {
   if (!refs.length) return;
   await db
@@ -79,24 +101,33 @@ async function ensureRows(db: EQueryable, refs: readonly BucketRef[], now: Date)
         };
       }),
     )
-    .onConflict((oc) => oc.column('scope_key').doNothing())
+    .onDuplicateKeyUpdate((eb) => ({ scope_key: eb.ref('scope_key') }))
     .execute();
 }
 
 async function evaluate(db: EQueryable, refs: readonly BucketRef[], now: Date): Promise<BucketState[]> {
   if (!refs.length) return [];
-  await ensureRows(db, refs, now);
-  const rows = await db
-    .selectFrom('rate_bucket')
-    .select(['scope_key', 'capacity', 'tokens', 'refill_per_second', 'window_start', 'used', 'blocked_until'])
-    .where(
-      'scope_key',
-      'in',
-      refs.map((r) => r.scopeKey),
-    )
-    .orderBy('scope_key')
-    .forUpdate()
-    .execute();
+  const keys = refs.map((r) => r.scopeKey);
+  // Lock first (through rate_bucket_scope_uq, in key order); insert only on the first use of a
+  // bucket, then lock again. The usual take is one locking read plus the token updates.
+  const lockRows = () =>
+    db
+      .selectFrom('rate_bucket')
+      .select(['scope_key', 'capacity', 'tokens', 'refill_per_second', 'window_start', 'used', 'blocked_until'])
+      .where('scope_key', 'in', keys)
+      .orderBy('scope_key')
+      .forUpdate()
+      .execute();
+  let rows = await lockRows();
+  if (rows.length < new Set(keys).size) {
+    const have = new Set(rows.map((r) => r.scope_key));
+    await ensureRows(
+      db,
+      refs.filter((r) => !have.has(r.scopeKey)),
+      now,
+    );
+    rows = await lockRows();
+  }
   const out: BucketState[] = [];
   for (const ref of refs) {
     const row = rows.find((r) => r.scope_key === ref.scopeKey);
@@ -106,7 +137,7 @@ async function evaluate(db: EQueryable, refs: readonly BucketRef[], now: Date): 
     let availableAt = now;
     let apply: () => Promise<void>;
     if (ref.def.kind === 'bucket') {
-      const rate = Number(row.refill_per_second) > 0 ? Number(row.refill_per_second) : capacity / window;
+      const rate = refillRate(Number(row.refill_per_second), ref.def, capacity, window);
       const last = row.window_start ?? now;
       const elapsed = Math.max(0, (now.getTime() - last.getTime()) / 1000);
       const tokens = Math.min(capacity, Number(row.tokens) + elapsed * rate);
@@ -193,7 +224,7 @@ export async function forecastAvailable(db: EQueryable, ref: BucketRef, now: Dat
   const window = ref.def.windowSeconds ?? 86_400;
   if (!row) return capacity;
   if (ref.def.kind === 'bucket') {
-    const rate = Number(row.refill_per_second) > 0 ? Number(row.refill_per_second) : capacity / window;
+    const rate = refillRate(Number(row.refill_per_second), ref.def, capacity, window);
     const last = row.window_start ?? now;
     return Math.min(capacity, Number(row.tokens) + Math.max(0, (at.getTime() - last.getTime()) / 1000) * rate);
   }

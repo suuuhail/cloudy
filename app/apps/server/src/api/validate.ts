@@ -9,7 +9,7 @@
 import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { z } from 'zod';
-import { isUuid } from '../db/index';
+import { isUuid, JSON_MAX_NESTING, jsonNesting } from '../db/index';
 import { ProblemError, problems, zodToFieldErrors } from './problem';
 
 const MAX_JSON_BYTES = 1024 * 1024;
@@ -26,6 +26,12 @@ export async function parseJson<S extends z.ZodType>(c: Context, schema: S): Pro
   } catch (err) {
     if (err instanceof ProblemError) throw err;
     throw problems.badRequest('The body is not valid JSON.', { code: 'malformed_json' });
+  }
+  // A JSON column on MariaDB takes at most JSON_MAX_NESTING levels of objects and arrays (the
+  // server refuses more with an unexplained CHECK failure). Nothing a person writes comes near
+  // it, so a deeper body is refused here, whichever field would have been stored.
+  if (jsonNesting(raw) > JSON_MAX_NESTING) {
+    throw problems.unprocessable(`This request nests lists and objects more than ${JSON_MAX_NESTING} levels deep, which cannot be saved.`, { code: 'json_too_deep' });
   }
   const r = schema.safeParse(raw);
   if (!r.success) throw new ProblemError(400, 'Invalid request', { detail: 'Some fields are invalid.', code: 'invalid_request', errors: zodToFieldErrors(r.error) });
@@ -44,6 +50,10 @@ export function parseQuery<S extends z.ZodType>(c: Context, schema: S): z.output
   return r.data;
 }
 
+/**
+ * An id from the path. Ids are stored and compared byte for byte in lower case (db/index.ts
+ * isUuid), so an id in upper case is not found, the same as any other id that matches no row.
+ */
 export function uuidParam(c: Context, name: string): string {
   const v = c.req.param(name);
   if (!isUuid(v)) throw problems.notFound();

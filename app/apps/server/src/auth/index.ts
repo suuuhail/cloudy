@@ -1,7 +1,12 @@
 /**
- * Better Auth setup (first-run.md §11): email + password, server-side sessions in Postgres,
+ * Better Auth setup (first-run.md §11): email + password, server-side sessions in MariaDB,
  * httpOnly SameSite=Lax cookies. Signup is allowed only while no user exists; the first user gets a
  * new workspace (timezone from the request) and an owner membership.
+ *
+ * Better Auth speaks to the database through its MySQL path (`type: 'mysql'`: no RETURNING,
+ * booleans as 1/0) and writes a sign-up (user, account, session) in one real transaction
+ * (`transaction: true`), so a failure half-way cannot leave an owner without a password and
+ * sign-up closed. Its `create.after` hook runs after that transaction has committed.
  *
  * Mounted at /api/auth/* by api/app.ts. Routes read the session through `requireSession` in
  * api/middleware.ts, never directly.
@@ -38,7 +43,7 @@ export function createAuth(deps: AuthDeps) {
     baseURL: config.APP_URL,
     basePath: '/api/auth',
     secret: config.AUTH_SECRET,
-    database: { db: dbs.app, type: 'postgres' },
+    database: { db: dbs.app, type: 'mysql', transaction: true },
     trustedOrigins: [config.appOrigin],
     telemetry: { enabled: false },
     emailAndPassword: {
@@ -76,7 +81,8 @@ export function createAuth(deps: AuthDeps) {
         create: {
           before: async () => {
             // The route guard in api/app.ts answers 403 problem+json first; this is the in-process
-            // backstop, and the database trigger cc_first_user_only() is the race-proof one.
+            // backstop, and the database trigger user_first_only (0001_auth.sql, with the
+            // install_owner slot) is the race-proof one.
             if (await hasAnyUser(dbs.app)) {
               throw new APIError('FORBIDDEN', { message: OWNER_EXISTS_MESSAGE, code: 'OWNER_EXISTS' });
             }

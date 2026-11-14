@@ -186,7 +186,7 @@ Scale check: the 3 GB per-database cap holds years of one owner's deliveries and
 ### 3.4 Media
 
 - **Storage:** `DATA_DIR` points outside `hbuilds/`, for example `~/cloudy-data/{media,logs,backups}`, once Phase 0 confirms the path survives redeploys. The dashboard shows how much disk the media uses.
-- **Uploads:** chunked and resumable, about 8 MB per chunk (Phase 0 sets the real number). Each chunk is its own short request, well under the 120 s limit. The existing `UploadInspector` (hash, magic-byte type detection, size caps) runs over the assembled file.
+- **Uploads:** one request per file, as today. **Decided by the owner 2026-11-13:** Cloudy is for Shorts and Reels, typically under 70 MB, so chunked, resumable uploads are not built. Phase 0 measured a 64 MB upload at 36 s and 256 MB accepted in one request, and an upload that keeps flowing is not cut. A file is limited to 256 MB (the largest size proven). The existing `UploadInspector` (hash, magic-byte type detection, size caps) runs over the file as it arrives; because files are stored by their hash, an upload that the proxy or the browser sends twice ends up as one file. Revisit only if long videos are ever wanted.
 - **Serving to Instagram:** `GET /m/:token` on the main domain, with short-lived signed tokens and `Cache-Control: no-store`. Because the app is public on HTTPS, the separate media port and the tunnel from CloudClipp are no longer needed. The T−30 min reachability check also warms a cold app before Instagram fetches. If Phase 0 shows large files time out, switch Instagram video to **resumable upload** (we push the bytes) instead of URL pull.
 - **Probe and fix:**
   - **If FFmpeg runs**, keep probe plus fixes, with one job at a time, two threads and a timeout.

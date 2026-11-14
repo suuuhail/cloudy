@@ -1,12 +1,25 @@
 /**
  * CloudClipp server entry point (first-run.md §3, §7):
- *   config -> db -> migrations check -> queues -> engine loops -> media workers ->
+ *   config -> db -> migrations check -> engine loops -> media workers ->
  *   HTTP on PORT (app + API, private) and the media listener on MEDIA_PORT (signed media only).
+ *
+ * The database login: the app runs on APP_DATABASE_URL when it is set (an optional, restricted
+ * second login), else on DATABASE_URL. One login is the default and always enough; the app
+ * never refuses to start because there is only one. Migrations always use DATABASE_URL
+ * (`npm run migrate`), never this process.
+ *
+ * The job queue is two tables (migration 0004): there is nothing to install or start, and the
+ * engine and the media service each stop their own worker.
  *
  *   npm run dev      tsx watch (API on PORT; the web app runs on Vite at 5173 with /api proxied)
  *   npm start        also serves apps/web/dist at / (`--serve-web`)
  *
- * Both listeners bind to the loopback interfaces only (127.0.0.1 and, when available, ::1).
+ * On Hostinger (HOSTING=hostinger, docs/PLAN.md §3.1): this process only answers requests. It
+ * starts no engine and no media worker (the cron publisher dist/engine-tick.js does that), always
+ * serves the web app, serves signed media on the same address, and listens the way Hostinger's
+ * loader expects (docs/hosting-facts.md, surprise 5).
+ *
+ * Locally both listeners bind to the loopback interfaces only (127.0.0.1 and, when available, ::1).
  * Graceful shutdown on SIGINT/SIGTERM (and SIGBREAK on Windows).
  */
 import { createAdaptorServer } from '@hono/node-server';
@@ -22,7 +35,6 @@ import { createSandboxPlatform } from './connectors/sandbox/platform';
 import { createDatabases, setDatabases } from './db/index';
 import { assertMigrationsCurrent, PendingMigrationsError } from './db/migrate';
 import { startEngine, stopEngine } from './engine/index';
-import { startQueues } from './engine/queues';
 import { createLogger, setLogger } from './log';
 import { createMediaService } from './media/index';
 import { createMediaListenerApp } from './media/listener';
@@ -55,6 +67,25 @@ async function listenLoopback(fetchHandler: FetchHandler, port: number): Promise
   return servers;
 }
 
+/**
+ * Hostinger: one listener, no host. Its loader connects the app through a socket of its own and
+ * no port is reachable from outside (hosting facts S2, S3); the test app listened exactly so.
+ */
+async function listenHosted(fetchHandler: FetchHandler, port: number): Promise<Server[]> {
+  const server = createAdaptorServer({ fetch: fetchHandler }) as Server;
+  // The proxy keeps connections open for reuse; outlive its idle time so it never meets a closed one.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  return [server];
+}
+
 function closeServer(s: Server): Promise<void> {
   return new Promise((resolve) => {
     s.close(() => resolve());
@@ -66,19 +97,19 @@ async function main(): Promise<void> {
   // Media, temporary files and logs are created readable by this account only. On shared hosting
   // other customers' processes run on the same machine.
   process.umask(0o077);
-  const serveWeb = process.argv.includes('--serve-web');
   const config = loadConfigOrExit();
+  const serveWeb = config.hosted || process.argv.includes('--serve-web');
   const log = createLogger({ level: config.LOG_LEVEL });
   setLogger(log);
 
-  const dbs = createDatabases(
-    { ownerUrl: config.DATABASE_URL, appUrl: config.APP_DATABASE_URL, workerUrl: config.WORKER_DATABASE_URL },
-    { onError: (err) => log.warn({ err }, 'idle database connection error') },
-  );
+  // One pool for the web app, the engine and the media worker, on the login the running app uses.
+  const dbs = createDatabases(config.runtimeDatabaseUrl, { onError: (err) => log.warn({ err }, 'idle database connection error') });
   setDatabases(dbs);
 
   try {
-    await assertMigrationsCurrent(config.APP_DATABASE_URL);
+    // Read through the app's own pool: it proves this login reaches the schema, and reading the
+    // migration ledger needs no more than SELECT.
+    await assertMigrationsCurrent(dbs.app);
   } catch (err) {
     if (err instanceof PendingMigrationsError) {
       log.fatal(err.message);
@@ -93,28 +124,34 @@ async function main(): Promise<void> {
   setVault(vault);
   const http = new HttpClient({ log: log.child({ component: 'http' }) });
 
-  const boss = await startQueues({ workerUrl: config.WORKER_DATABASE_URL, onError: (err) => log.error({ err }, 'job queue error') });
-  const media = createMediaService({ config, dbs, log, vault, boss });
+  const media = createMediaService({ config, dbs, log, vault });
   const sandbox = config.ENABLE_SANDBOX ? createSandboxPlatform({ persistPath: join(config.dataDir, 'sandbox.json') }) : undefined;
   // The Sandbox connector proves itself to the mounted fake platform with this per-boot key.
   setSandboxAccessKey(sandbox?.accessKey);
   const auth = createAuth({ config, dbs, log });
 
-  await startEngine({ config, dbs, boss, log, vault, media, http, connectors: CONNECTORS });
-  await media.startWorkers(boss);
+  // The web process does no background work on Hostinger (ADR 0002): cron runs the publisher.
+  if (!config.hosted) {
+    await startEngine({ config, dbs, log, vault, media, http, connectors: CONNECTORS });
+    await media.startWorkers();
+  }
 
-  const app = createApp({ config, dbs, log, auth, vault, media, http, boss, connectors: CONNECTORS, sandbox, now: () => new Date(), serveWeb });
+  const app = createApp({ config, dbs, log, auth, vault, media, http, connectors: CONNECTORS, sandbox, now: () => new Date(), serveWeb });
   const mediaApp = createMediaListenerApp({ media, log: log.child({ component: 'media-listener' }) });
 
-  const servers = [...(await listenLoopback(app.fetch, config.PORT)), ...(await listenLoopback(mediaApp.fetch, config.MEDIA_PORT))];
+  const servers = config.hosted
+    ? await listenHosted(app.fetch, config.PORT)
+    : [...(await listenLoopback(app.fetch, config.PORT)), ...(config.mediaOnMainAddress ? [] : await listenLoopback(mediaApp.fetch, config.MEDIA_PORT))];
   log.info(
     {
+      hosting: config.HOSTING,
       port: config.PORT,
-      mediaPort: config.MEDIA_PORT,
+      mediaPort: config.mediaOnMainAddress ? 'main address' : config.MEDIA_PORT,
       serveWeb,
+      databaseLogin: config.APP_DATABASE_URL ? 'APP_DATABASE_URL (second login)' : 'DATABASE_URL (one login)',
       sandbox: config.ENABLE_SANDBOX ? sandboxBaseUrl(config.PORT) : false,
     },
-    `CloudClipp API on http://localhost:${config.PORT}, media listener on http://localhost:${config.MEDIA_PORT}`,
+    config.hosted ? `Cloudy is serving ${config.appOrigin}` : `CloudClipp API on http://localhost:${config.PORT}, media listener on http://localhost:${config.MEDIA_PORT}`,
   );
 
   let stopping = false;
@@ -126,9 +163,11 @@ async function main(): Promise<void> {
     force.unref();
     try {
       await Promise.all(servers.map(closeServer));
-      await stopEngine();
-      await media.stopWorkers();
-      await boss.stop({ graceful: true, timeout: 10_000 });
+      // Each stops claiming and waits for its running jobs (the 20 s limit above still applies).
+      if (!config.hosted) {
+        await stopEngine();
+        await media.stopWorkers();
+      }
       sandbox?.close(); // flushes DATA_DIR/sandbox.json
       await http.close();
       await dbs.destroy();

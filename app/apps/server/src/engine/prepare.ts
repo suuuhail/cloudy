@@ -12,10 +12,10 @@
  * platform_scheduled = true and waits in `ready` for the verify read at due + delay.
  */
 import type { Logger } from 'pino';
-import type { Trx } from '../db/index';
 import { addSeconds, backoffSeconds } from './config';
 import { usesNativeSchedule } from './connector-extras';
 import type { EngineCore } from './core';
+import { engineTx } from './db';
 import { markNeedsReconnect, refreshCredential } from './credentials';
 import { runChecks, summarize } from './checks';
 import { rethrowCrash } from './hooks';
@@ -27,6 +27,8 @@ import { blockDelivery } from './precheck';
 import { lockDelivery, transition } from './transition';
 
 export interface PrepareJob {
+  /** The job's workspace (engine_job.workspace_id): every query of the job filters by it. */
+  workspaceId: string;
   deliveryId: string;
   token?: string;
 }
@@ -34,13 +36,13 @@ export interface PrepareJob {
 export async function runPrepare(core: EngineCore, job: PrepareJob): Promise<void> {
   const log = core.log.child({ delivery_id: job.deliveryId, phase: 'prepare' });
   try {
-    const b = await loadBundle(core, job.deliveryId);
+    const b = await loadBundle(core, job.workspaceId, job.deliveryId);
     if (b && b.delivery.state === 'preparing') await prepareDelivery(core, b, log);
   } catch (err) {
     rethrowCrash(err);
     log.error({ err }, 'prepare job failed; retrying later');
-    await core.db.transaction().execute(async (trx) => {
-      const d = await lockDelivery(trx, job.deliveryId);
+    await engineTx(core.db, async (trx) => {
+      const d = await lockDelivery(trx, job.deliveryId, job.workspaceId);
       if (d?.state === 'preparing') {
         await transition(trx, {
           delivery: d,
@@ -55,13 +57,14 @@ export async function runPrepare(core: EngineCore, job: PrepareJob): Promise<voi
       }
     });
   }
-  await core.db.transaction().execute((trx) => finishDeliveryJob(trx, job.deliveryId, job.token));
+  await engineTx(core.db, (trx) => finishDeliveryJob(trx, job.workspaceId, job.deliveryId, job.token));
 }
 
-async function prepareFailures(core: EngineCore, deliveryId: string): Promise<number> {
+async function prepareFailures(core: EngineCore, workspaceId: string, deliveryId: string): Promise<number> {
   const r = await core.db
     .selectFrom('delivery_state_change')
     .select((eb) => eb.fn.countAll<number>().as('n'))
+    .where('workspace_id', '=', workspaceId)
     .where('delivery_id', '=', deliveryId)
     .where('from_state', '=', 'preparing')
     .where('to_state', '=', 'scheduled')
@@ -71,7 +74,7 @@ async function prepareFailures(core: EngineCore, deliveryId: string): Promise<nu
 }
 
 async function toBlocked(core: EngineCore, b: DeliveryBundle, reason: string, opts: { platformRejected?: boolean } = {}): Promise<void> {
-  await core.db.transaction().execute(async (trx) => {
+  await engineTx(core.db, async (trx) => {
     const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
     if (d?.state !== 'preparing') return;
     await blockDelivery(core, trx, d, reason, opts);
@@ -79,7 +82,7 @@ async function toBlocked(core: EngineCore, b: DeliveryBundle, reason: string, op
 }
 
 async function toScheduledRetry(core: EngineCore, b: DeliveryBundle, reason: string, retryAt: Date): Promise<void> {
-  await core.db.transaction().execute(async (trx) => {
+  await engineTx(core.db, async (trx) => {
     const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
     if (d?.state !== 'preparing') return;
     await transition(trx, { delivery: d, to: 'scheduled', trigger: 'prepare_transient_failure', actor: 'engine', reason, anyPartLive: false, at: core.now(), set: { retry_at: retryAt } });
@@ -105,11 +108,11 @@ async function handleFailure(core: EngineCore, b: DeliveryBundle, f: PrepareFail
       }
     case 'auth_revoked':
     case 'permission_missing':
-      await core.db.transaction().execute((trx) => markNeedsReconnect(core, trx, b.channel, f.message));
+      await engineTx(core.db, (trx) => markNeedsReconnect(core, trx, b.channel, f.message));
       await toBlocked(core, b, f.message);
       return 'stop';
     default: {
-      const n = await prepareFailures(core, b.delivery.id);
+      const n = await prepareFailures(core, b.delivery.workspace_id, b.delivery.id);
       const retryAt = f.retryAt && f.retryAt.getTime() > core.now().getTime() ? f.retryAt : addSeconds(core.now(), backoffSeconds(core.opts, core.opts.transientBackoffSeconds, n));
       await toScheduledRetry(core, b, `Preparing failed, retrying: ${f.message}`, retryAt);
       return 'stop';
@@ -133,6 +136,8 @@ async function prepareDelivery(core: EngineCore, b: DeliveryBundle, log: Logger)
       // Only invalid refs get here (missing or past their recorded expiry): never hand them back.
       const r = await prepareOnePart(core, b, part, log.child({ part_id: part.row.id }), { reuse: false });
       if (r.status === 'prepared') break;
+      // Someone else moved the delivery on while this job prepared: nothing left for it to do.
+      if (r.status === 'superseded') return;
       const next = await handleFailure(core, b, r, log);
       if (next === 'stop') return;
       if (tries === 1) {
@@ -153,31 +158,34 @@ async function prepareDelivery(core: EngineCore, b: DeliveryBundle, log: Logger)
     if (usesNativeSchedule(b.connector, input, b.settings, { dueAt: b.delivery.due_at, now })) {
       const open = openAttemptOf(root);
       if (open) {
-        await core.db.transaction().execute(async (trx) => {
-          if (open.outcome === 'unknown') await ensureReconcileTimer(core, trx, b, open);
+        await engineTx(core.db, async (trx) => {
+          // The delivery lock comes first: the timer insert takes a shared lock on the delivery row
+          // (foreign key), and asking for the exclusive lock afterwards is a deadlock on MariaDB
+          // when two sessions do it. The timer is written whatever the state, as before.
           const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
+          if (open.outcome === 'unknown') await ensureReconcileTimer(core, trx, b, open);
           if (d?.state === 'preparing') {
             await transition(trx, { delivery: d, to: 'ready', trigger: 'prepare_succeeded', actor: 'engine', reason: 'Prepared; confirming the scheduled post with the platform.', anyPartLive: false, at: now });
           }
         });
         return;
       }
-      const since = await budgetSince(core.db, b.delivery.id);
+      const since = await budgetSince(core.db, b.delivery.workspace_id, b.delivery.id);
       if (budgetUsed(root.attempts, since) >= core.opts.maxTransientAttempts) {
         await toBlocked(core, b, 'Scheduling on the platform failed too many times.');
         return;
       }
-      await core.db.transaction().execute(async (trx) => {
+      await engineTx(core.db, async (trx) => {
         const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
         if (d?.state !== 'preparing') return;
-        await trx.updateTable('delivery').set({ retry_at: now, state_reason: 'Prepared; scheduling it on the platform.' }).where('id', '=', d.id).where('state', '=', 'preparing').execute();
+        await trx.updateTable('delivery').set({ retry_at: now, state_reason: 'Prepared; scheduling it on the platform.' }).where('workspace_id', '=', d.workspace_id).where('id', '=', d.id).where('state', '=', 'preparing').execute();
         await wake(trx);
       });
       return;
     }
   }
 
-  await core.db.transaction().execute(async (trx) => {
+  await engineTx(core.db, async (trx) => {
     const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
     if (d?.state !== 'preparing') return;
     await transition(trx, { delivery: d, to: 'ready', trigger: 'prepare_succeeded', actor: 'engine', reason: 'Prepared and waiting for the due time.', anyPartLive: false, at: core.now(), set: { retry_at: null } });

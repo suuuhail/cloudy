@@ -2,15 +2,29 @@
  * Credential rows on top of the vault: store and read secrets for channels and owner apps.
  *
  * Secrets are JSON (e.g. `{ accessToken, refreshToken }`) sealed with AAD `credential:<id>`.
- * Works with any Kysely transaction: an app-role `withWorkspace()` transaction (API connect flows)
- * or a worker transaction (engine refresh). The worker role bypasses RLS, so always pass the
- * workspace id you own.
+ * Works with any Kysely handle or transaction: an API `withWorkspace()` transaction (connect
+ * flows) or an engine transaction (refresh). Every statement here carries `workspace_id` next to
+ * the id; nothing in the database limits a query to one workspace, so always pass the workspace
+ * id you own.
  */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { CredentialKind, CredentialOwnerKind } from '@cloudclipp/shared';
-import type { Queryable } from '../db/index';
+import { isUuid, type Queryable } from '../db/index';
 import { credentialAad, fromCredentialColumns, toCredentialColumns, type Vault } from './index';
+
+/**
+ * The purpose of the named lock that makes a credential refresh single-flight (engine.md §11.4):
+ * `withNamedLock(db, credentialLockPurpose(id), …)`. A request (api/routes/channels.ts) and the
+ * engine (engine/credentials.ts) must take the lock by this one name, or the two could refresh
+ * the same token at once. The lock is held on its own connection around the platform call; the
+ * compare-and-set on `version` in replaceCredentialSecret() is the backstop if it is ever lost.
+ */
+export function credentialLockPurpose(credentialId: string): string {
+  if (!isUuid(credentialId)) throw new Error('credentialLockPurpose: the credential id must be a uuid');
+  // The same text as engine/credentials.ts credentialLockPurpose(); test/integration/credentials.test.ts holds the two together.
+  return `credential.${credentialId}`;
+}
 
 /** Shape of a stored token secret. Connectors may store extra fields. */
 export const tokenSecretSchema = z.looseObject({

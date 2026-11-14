@@ -4,7 +4,8 @@
  * touches publishing (content version, delivery state and delivery version stay as they were).
  */
 import { randomUUID } from 'node:crypto';
-import { sql } from 'kysely';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   CAMPAIGN_LIMIT,
@@ -16,10 +17,12 @@ import {
   problemDetailsSchema,
   setPieceCampaignResponseSchema,
 } from '@cloudclipp/shared';
-import { withWorkspaceOn } from '../../src/db/index';
+import { constraintOf, isForeignKeyViolation } from '../../src/db/errors';
+import { retryOnDeadlock, withWorkspaceOn } from '../../src/db/index';
 import { createHarness, runFor, sandboxChannel, type Harness } from '../engine/harness';
 import { useTestDatabase } from '../helpers/db';
 import { createTestApp, createWorkspace, jsonInit, signUp, type TestApp } from '../helpers/fixtures';
+import { WorkspaceFilterError } from '../helpers/workspace-filter';
 
 const tdb = useTestDatabase({ queues: true, workerMax: 8, appMax: 6 });
 let h: Harness;
@@ -30,7 +33,7 @@ let channelId: string;
 
 beforeAll(async () => {
   h = await createHarness(tdb());
-  ta = createTestApp(h.t, { config: h.config, vault: h.vault, media: h.media, http: h.http, boss: h.boss, sandbox: h.platform, now: h.clock.now, log: h.log });
+  ta = createTestApp(h.t, { config: h.config, vault: h.vault, media: h.media, http: h.http, sandbox: h.platform, now: h.clock.now, log: h.log });
   cookie = await signUp(ta, { timezone: 'Europe/London' });
   const me = (await (await ta.app.request('/api/me', { headers: { cookie } })).json()) as { workspace: { id: string } };
   workspaceId = me.workspace.id;
@@ -156,13 +159,38 @@ describe('a campaign on a post', () => {
     expect(await listNames()).not.toContain('Theirs');
     expect((await req('DELETE', `/api/campaigns/${foreign.id}`)).status).toBe(404);
 
-    // Row-level security: the runtime role sees a campaign only inside its own workspace.
-    expect(await h.t.dbs.app.selectFrom('campaign').select('id').execute()).toEqual([]);
-    const seenFromMine = await withWorkspaceOn(h.t.dbs.app, workspaceId, (trx) => trx.selectFrom('campaign').select('id').where('id', '=', foreign.id).execute());
-    expect(seenFromMine).toEqual([]);
-    // The composite foreign key stops a piece pointing across workspaces even for a privileged role.
+    // There is no row-level security on MariaDB. What keeps the other workspace's campaign out
+    // of reach is the workspace_id condition in every statement of src/campaigns.ts: asked with
+    // my workspace id, none of its functions finds, labels with, or removes the foreign row.
     const mine = createPieceResponseSchema.parse(await (await newPiece()).json());
-    await expect(h.t.dbs.owner.updateTable('piece').set({ campaign_id: foreign.id }).where('id', '=', mine.piece.id).execute()).rejects.toThrow(/piece_campaign_fk/);
+    const campaigns = await import('../../src/campaigns');
+    expect((await campaigns.campaignRefs(h.t.dbs.app, workspaceId, [foreign.id])).size).toBe(0);
+    expect((await campaigns.listCampaigns(h.t.dbs.app, workspaceId)).map((c) => c.id)).not.toContain(foreign.id);
+    expect(await withWorkspaceOn(h.t.dbs.app, workspaceId, (trx) => campaigns.assignCampaign(trx, workspaceId, mine.piece.id, foreign.id))).toEqual({ ok: false, reason: 'campaign_not_found' });
+    expect(await withWorkspaceOn(h.t.dbs.app, workspaceId, (trx) => campaigns.removeCampaign(trx, workspaceId, foreign.id, new Date()))).toBe(false);
+    // The same name in my workspace is a campaign of its own; theirs is untouched by all of it.
+    const sameName = await addCampaign('Theirs');
+    expect(sameName.id).not.toBe(foreign.id);
+    expect(await h.t.dbs.owner.selectFrom('campaign').select(['workspace_id', 'name', 'archived_at']).where('id', '=', foreign.id).executeTakeFirstOrThrow()).toEqual({
+      workspace_id: other,
+      name: 'Theirs',
+      archived_at: null,
+    });
+    // And a statement that names no workspace does not get as far as the server under test.
+    await expect(h.t.dbs.app.selectFrom('campaign').select('id').execute()).rejects.toBeInstanceOf(WorkspaceFilterError);
+    h.t.workspaceFilter.reset();
+    // The composite foreign key stops a piece pointing across workspaces, whoever writes it.
+    const crossed = await h.t.dbs.owner
+      .updateTable('piece')
+      .set({ campaign_id: foreign.id })
+      .where('id', '=', mine.piece.id)
+      .execute()
+      .then(
+        () => null,
+        (err: unknown) => err,
+      );
+    expect(isForeignKeyViolation(crossed)).toBe(true);
+    expect(constraintOf(crossed)).toBe('piece_campaign_fk');
   });
 });
 
@@ -248,14 +276,47 @@ describe('removing a campaign', () => {
 describe('limits and privileges', () => {
   it(`stops at ${CAMPAIGN_LIMIT} campaigns in the list`, async () => {
     const other = await createWorkspace(h.t.dbs.owner, { name: 'Full' });
-    await sql`insert into campaign (workspace_id, name, name_key) select ${other}::uuid, 'c' || n, 'c' || n from generate_series(1, ${CAMPAIGN_LIMIT}) as n`.execute(h.t.dbs.owner);
+    await h.t.dbs.owner
+      .insertInto('campaign')
+      .values(Array.from({ length: CAMPAIGN_LIMIT }, (_, n) => ({ workspace_id: other, name: `c${n + 1}`, name_key: `c${n + 1}` })))
+      .execute();
     const { addCampaign: add } = await import('../../src/campaigns');
     const res = await withWorkspaceOn(h.t.dbs.app, other, (trx) => add(trx, other, 'One too many'));
     expect(res).toEqual({ ok: false, reason: 'limit' });
   });
 
-  it('does not let the engine role change the list', async () => {
-    await expect(h.t.dbs.worker.insertInto('campaign').values({ workspace_id: workspaceId, name: 'Nope', name_key: 'nope' }).execute()).rejects.toThrow(/permission denied/);
-    await expect(h.t.dbs.worker.deleteFrom('campaign').where('workspace_id', '=', workspaceId).execute()).rejects.toThrow(/permission denied/);
+  it('answers "exists" to the loser when the same name is added twice at once, and keeps one row', async () => {
+    const other = await createWorkspace(h.t.dbs.owner, { name: 'Racing' });
+    const { addCampaign: add } = await import('../../src/campaigns');
+    const results = await Promise.all(Array.from({ length: 4 }, () => retryOnDeadlock(h.t.dbs.app, (trx) => add(trx, other, 'Same Name'))));
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok).map((r) => (r.ok ? '' : r.reason))).toEqual(['exists', 'exists', 'exists']);
+    expect(await h.t.dbs.owner.selectFrom('campaign').select('name').where('workspace_id', '=', other).execute()).toEqual([{ name: 'Same Name' }]);
+  });
+
+  /**
+   * On Postgres the engine's database role had no right to write the campaign table. MariaDB has
+   * one account and no roles, so the rule is kept where it can be: in the source. No file under
+   * src/engine names the campaign table in a statement or writes a piece's campaign_id; the only
+   * campaign code the engine reaches is the read-only label lookup (campaignRefs) for its views.
+   */
+  it('keeps the engine out of the list: nothing under src/engine writes a campaign or a campaign_id', () => {
+    const dir = join(import.meta.dirname, '../../src/engine');
+    const offenders: string[] = [];
+    for (const file of readdirSync(dir).filter((f) => f.endsWith('.ts'))) {
+      const text = readFileSync(join(dir, file), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/(^|[\s;{}(),])\/\/[^\n]*/g, '$1')
+        .replace(/\s+/g, ' ');
+      // The table as a query-builder argument or in raw SQL, and campaign_id as a written column.
+      if (/['"`]campaign(?: as \w+)?['"`]/.test(text)) offenders.push(`${file}: names the campaign table`);
+      if (/\b(?:from|join|into|update)\s+`?campaign\b/i.test(text)) offenders.push(`${file}: names the campaign table in SQL`);
+      if (/\bcampaign_id\s*:/.test(text) || /\bcampaign_id\s*=(?!=)/.test(text)) offenders.push(`${file}: writes campaign_id`);
+      for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*\/campaigns['"]/g)) {
+        const names = (m[1] as string).split(',').map((n) => n.trim()).filter((n) => n !== '');
+        if (names.some((n) => n !== 'campaignRefs' && n !== 'type CampaignRef')) offenders.push(`${file}: imports ${names.join(', ')} from campaigns.ts`);
+      }
+    }
+    expect(offenders).toEqual([]);
   });
 });

@@ -6,6 +6,7 @@
 import { addSeconds } from './config';
 import { connectorFor, type EngineCore } from './core';
 import { refreshCredential } from './credentials';
+import { engineTx } from './db';
 import { rethrowCrash } from './hooks';
 import { emitEvent } from '../events/index';
 import type { Trx } from '../db/index';
@@ -55,7 +56,8 @@ export async function runRefresh(core: EngineCore, job: RefreshJob): Promise<voi
   // Warn ahead of expiry (e.g. 14 and 3 days for long-lived tokens).
   const warnAt = Math.max(0, ...(policy.warnBeforeExpirySeconds ?? []));
   if (expiresAt && warnAt > 0 && expiresAt.getTime() - now.getTime() < warnAt * 1000) {
-    await core.db.transaction().execute(async (etrx) => {
+    // Database work only (the refresh above has finished): safe to run again after a lost lock race.
+    await engineTx(core.db, async (etrx) => {
       const trx = etrx as unknown as Trx;
       const res = await trx
         .updateTable('channel')

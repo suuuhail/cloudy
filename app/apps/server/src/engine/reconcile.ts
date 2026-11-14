@@ -16,6 +16,10 @@
  * a connector's lookup fallback: attempt.absent_by_lookup) raises delivery.possible_duplicate and
  * counts found_after_absent (should stay 0).
  * An undeterminable native-scheduling commit is reported before the due time (needs_review).
+ *
+ * The platform read (for native_key: the resend) runs with no transaction open. The verdict is then
+ * written in one database-only transaction that re-checks `outcome = 'unknown'` under the delivery
+ * lock; it is run again after a lost deadlock or lock wait, which sends nothing.
  */
 import type { Logger } from 'pino';
 import { sql } from 'kysely';
@@ -30,9 +34,9 @@ import { isSecretKey } from '../log';
 import { addSeconds, backoffSeconds, commitDeadlineMs } from './config';
 import type { EngineCore } from './core';
 import { engineCtx } from './ctx';
-import type { EngineTimerRow, EQueryable } from './db';
+import { engineTx, type EngineTimerRow, type EQueryable } from './db';
 import { rethrowCrash } from './hooks';
-import { markFound } from './commit';
+import { cleanPlatformCode, markFound } from './commit';
 import { loadBundle, mediaBytes, partInput, type DeliveryBundle, type PartBundle } from './load';
 import { acceptedAtOf, cleanMessage, finalizeIfDone, partDeadline, permanentFailure, scheduleVerify, stopAfterCurrentPart, wake } from './progress';
 import { clearTimer, payloadNumber, payloadString, setTimer, claimMatches } from './timers';
@@ -44,6 +48,8 @@ const MAX_RECONCILE_DEFERRALS = 8;
 
 export interface ReconcileJob {
   deliveryId: string;
+  /** The delivery's workspace (the timer row carries it): every statement names it. */
+  workspaceId: string;
   timerId?: string;
   /** Claim token of the timer firing (from the dispatcher). */
   claim?: string;
@@ -73,18 +79,18 @@ const CLAIMED_WINDOW_MS = 6 * 3600_000;
  * fingerprint (text, media count, parent) cannot tell two deliveries with identical text apart: a
  * post another delivery already owns is never this part's post.
  */
-export async function claimedPlatformIds(db: EQueryable, channelId: string, partId: string, since: Date): Promise<string[]> {
+export async function claimedPlatformIds(db: EQueryable, workspaceId: string, channelId: string, partId: string, since: Date): Promise<string[]> {
   const res = await sql<{ platform_id: string }>`
     select distinct x.platform_id from (
       select p.platform_id from part p
       join delivery d on d.id = p.delivery_id and d.workspace_id = p.workspace_id
-      where d.channel_id = ${channelId} and p.id <> ${partId} and p.platform_id is not null
+      where d.workspace_id = ${workspaceId} and d.channel_id = ${channelId} and p.id <> ${partId} and p.platform_id is not null
         and (p.accepted_at is null or p.accepted_at >= ${since})
       union all
       select a.platform_id from attempt a
       join part p on p.id = a.part_id and p.workspace_id = a.workspace_id
       join delivery d on d.id = p.delivery_id and d.workspace_id = p.workspace_id
-      where d.channel_id = ${channelId} and a.part_id <> ${partId} and a.platform_id is not null
+      where d.workspace_id = ${workspaceId} and d.channel_id = ${channelId} and a.part_id <> ${partId} and a.platform_id is not null
         and a.outcome in ('accepted', 'reconciled_found') and a.dispatched_at >= ${since}
     ) x
     limit 1000`.execute(db);
@@ -104,15 +110,16 @@ export async function runReconcile(core: EngineCore, job: ReconcileJob): Promise
   const timer = await core.db
     .selectFrom('engine_timer')
     .selectAll()
+    .where('workspace_id', '=', job.workspaceId)
     .where('delivery_id', '=', job.deliveryId)
     .where('kind', '=', 'reconcile')
     .$if(job.timerId !== undefined, (q) => q.where('id', '=', job.timerId as string))
     .executeTakeFirst();
   if (!timer || !claimMatches(timer, job.claim)) return;
-  const b = await loadBundle(core, job.deliveryId);
+  const b = await loadBundle(core, job.workspaceId, job.deliveryId);
   const hit = b ? findAttempt(b, payloadString(timer.payload, 'attemptId')) : null;
   if (!b || !hit || hit.attempt.outcome !== 'unknown' || b.delivery.state === 'needs_review') {
-    await clearTimer(core.db, job.deliveryId, 'reconcile', timer.id);
+    await clearTimer(core.db, job.workspaceId, job.deliveryId, 'reconcile', timer.id);
     return;
   }
   await reconcileAttempt(core, b, hit.part, hit.attempt, timer, log.child({ part_id: hit.part.row.id, attempt_id: hit.attempt.id }));
@@ -150,7 +157,7 @@ async function reconcileAttempt(core: EngineCore, b: DeliveryBundle, part: PartB
     const deadlineMs = strategy === 'native_key' ? Math.min(commitDeadlineMs(core.opts, mediaBytes(part)), Math.max(core.opts.deadlines.statusReadMs, leaseMs - 60_000)) : core.opts.deadlines.statusReadMs;
     try {
       const { ctx } = await engineCtx(core, b, deadlineMs, log);
-      const claimed = await claimedPlatformIds(core.db, b.channel.id, part.row.id, new Date(attempt.dispatched_at.getTime() - CLAIMED_WINDOW_MS));
+      const claimed = await claimedPlatformIds(core.db, b.channel.workspace_id, b.channel.id, part.row.id, new Date(attempt.dispatched_at.getTime() - CLAIMED_WINDOW_MS));
       result = await b.connector.reconcile(ctx, attemptInput(attempt, claimed), partInput(b, part), (part.row.prepared_ref ?? null) as PreparedRef | null);
     } catch (err) {
       rethrowCrash(err);
@@ -219,20 +226,28 @@ async function applyResult(
     return;
   }
 
-  await core.db.transaction().execute(async (trx) => {
+  // Counted after the transaction has committed: a transaction that is run again must not count twice.
+  let foundAfterAbsent = false;
+  const verdict = result;
+  await engineTx(
+    core.db,
+    async (trx) => {
+    foundAfterAbsent = false;
+    let result = verdict;
     const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
     if (!d) return;
-    const current = await trx.selectFrom('attempt').select(['outcome']).where('id', '=', attempt.id).forUpdate().executeTakeFirst();
+    const ws = d.workspace_id;
+    const current = await trx.selectFrom('attempt').select(['outcome']).where('id', '=', attempt.id).where('workspace_id', '=', ws).forUpdate().executeTakeFirst();
     if (current?.outcome !== 'unknown') {
-      await clearTimer(trx, d.id, 'reconcile', timer.id);
+      await clearTimer(trx, ws, d.id, 'reconcile', timer.id);
       return;
     }
-    await clearTimer(trx, d.id, 'reconcile', timer.id);
+    await clearTimer(trx, ws, d.id, 'reconcile', timer.id);
 
     // One platform post never belongs to two deliveries: a match already recorded for another part
     // of this channel (identical text posted by another delivery) is not this part's post. A person
     // decides instead of the engine guessing (R-LOOKUP-1; engine.md §10 lookup).
-    if ('found' in result && (await platformIdClaimed(trx, d.channel_id, part.row.id, result.found.platformId))) {
+    if ('found' in result && (await platformIdClaimed(trx, ws, d.channel_id, part.row.id, result.found.platformId))) {
       log.warn({ platform_id: result.found.platformId }, 'reconcile matched a post already recorded for another delivery; asking a person');
       result = { unknowable: true, evidence: { strategy, matched: result.found.platformId, note: 'The only matching post is already recorded for another post on this channel.' } };
     }
@@ -243,8 +258,7 @@ async function applyResult(
       // channel's strategy, or a connector's lookup fallback) may have caused a duplicate.
       const hadAbsent = part.attempts.some((a) => a.outcome === 'reconciled_absent' && (strategy === 'lookup' || a.absent_by_lookup));
       if (hadAbsent) {
-        core.stats.foundAfterAbsent++;
-        core.stats.possibleDuplicates++;
+        foundAfterAbsent = true;
         await emitEvent(trx as unknown as Trx, {
           type: 'delivery.possible_duplicate',
           subjectKind: 'delivery',
@@ -257,12 +271,12 @@ async function applyResult(
       if (d.state === 'publishing') {
         const done = await finalizeIfDone(core, trx, b, d);
         if (!done) {
-          await trx.updateTable('delivery').set({ retry_at: now, state_reason: 'The post was confirmed; continuing.' }).where('id', '=', d.id).execute();
+          await trx.updateTable('delivery').set({ retry_at: now, state_reason: 'The post was confirmed; continuing.' }).where('id', '=', d.id).where('workspace_id', '=', ws).execute();
           await wake(trx);
         }
       } else if (d.state === 'ready' && b.parts.length === 1) {
         // Native scheduling: the platform holds the scheduled post.
-        await trx.updateTable('delivery').set({ platform_scheduled: true, state_reason: `Scheduled on the platform for ${d.due_at.toISOString()}.` }).where('id', '=', d.id).execute();
+        await trx.updateTable('delivery').set({ platform_scheduled: true, state_reason: `Scheduled on the platform for ${d.due_at.toISOString()}.` }).where('id', '=', d.id).where('workspace_id', '=', ws).execute();
         await scheduleVerify(core, trx, b, d.due_at, 'native');
       }
       return;
@@ -279,10 +293,11 @@ async function applyResult(
           message: cleanMessage(`Reconcile (${strategy}${byLookup && strategy !== 'lookup' ? ', by lookup' : ''}) found no post${reads ? ` after ${reads + 1} reads` : ''}.`),
         })
         .where('id', '=', attempt.id)
+        .where('workspace_id', '=', ws)
         .execute();
-      if (result.reprepare) await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('id', '=', part.row.id).execute();
+      if (result.reprepare) await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('id', '=', part.row.id).where('workspace_id', '=', ws).execute();
       if (d.state === 'publishing') {
-        await trx.updateTable('delivery').set({ retry_at: now, state_reason: 'The post was not created; trying again.' }).where('id', '=', d.id).execute();
+        await trx.updateTable('delivery').set({ retry_at: now, state_reason: 'The post was not created; trying again.' }).where('id', '=', d.id).where('workspace_id', '=', ws).execute();
         await wake(trx);
       }
       return;
@@ -291,18 +306,19 @@ async function applyResult(
     if ('rejected' in result) {
       await trx
         .updateTable('attempt')
-        .set({ outcome: 'reconciled_absent', resolved_at: now, error_kind: result.rejected.kind, platform_code: result.rejected.platformCode ?? null, message: cleanMessage(result.rejected.message) })
+        .set({ outcome: 'reconciled_absent', resolved_at: now, error_kind: result.rejected.kind, platform_code: cleanPlatformCode(result.rejected.platformCode), message: cleanMessage(result.rejected.message) })
         .where('id', '=', attempt.id)
+        .where('workspace_id', '=', ws)
         .execute();
       if (d.state === 'publishing') {
         if (d.stop_requested_at) {
           // "Cancel" during publishing (§13.2): the current part did not go live; stop here.
           await stopAfterCurrentPart(core, trx, b, d);
         } else if (result.rejected.kind === 'transient' || result.rejected.kind === 'platform_down' || result.rejected.kind === 'rate_limited') {
-          await trx.updateTable('delivery').set({ retry_at: now }).where('id', '=', d.id).execute();
+          await trx.updateTable('delivery').set({ retry_at: now }).where('id', '=', d.id).where('workspace_id', '=', ws).execute();
           await wake(trx);
         } else {
-          await permanentFailure(core, trx, d, part.row, result.rejected.message, { kind: result.rejected.kind, platformCode: result.rejected.platformCode ?? null });
+          await permanentFailure(core, trx, d, part.row, result.rejected.message, { kind: result.rejected.kind, platformCode: cleanPlatformCode(result.rejected.platformCode) });
         }
       }
       return;
@@ -317,8 +333,8 @@ async function applyResult(
       platform: (result.evidence ?? {}) as JsonValue,
     }) as JsonObject;
     const summary = cleanMessage(`Could not confirm whether the post went out (${strategy}). Request sent ${attempt.dispatched_at.toISOString()}.${attempt.message ? ` ${attempt.message}` : ''}`) ?? 'Could not confirm whether the post went out.';
-    await trx.updateTable('attempt').set({ message: summary }).where('id', '=', attempt.id).execute();
-    const live = (await trx.selectFrom('part').select('id').where('delivery_id', '=', d.id).where('state', '=', 'live').execute()).length > 0;
+    await trx.updateTable('attempt').set({ message: summary }).where('id', '=', attempt.id).where('workspace_id', '=', ws).execute();
+    const live = (await trx.selectFrom('part').select('id').where('workspace_id', '=', ws).where('delivery_id', '=', d.id).where('state', '=', 'live').execute()).length > 0;
     if (d.state === 'ready') {
       // A native-scheduling commit (engine.md §5) whose outcome cannot be determined, decided before
       // the due time: tell the person NOW, while there is still time to act, instead of at the due
@@ -352,21 +368,33 @@ async function applyResult(
         eventPayload: { partSeq: part.row.seq, attemptId: attempt.id, evidence },
       });
     }
-  });
+    },
+    { tries: 6 },
+  );
+  if (foundAfterAbsent) {
+    core.stats.foundAfterAbsent++;
+    core.stats.possibleDuplicates++;
+  }
 }
 
-/** True when `platformId` is already recorded for another part of the channel (part or ledger). */
-async function platformIdClaimed(db: EQueryable, channelId: string, partId: string, platformId: string): Promise<boolean> {
-  const r = await sql<{ claimed: boolean }>`
-    select exists (
-      select 1 from part p join delivery d on d.id = p.delivery_id and d.workspace_id = p.workspace_id
-      where d.channel_id = ${channelId} and p.id <> ${partId} and p.platform_id = ${platformId}
-    ) or exists (
-      select 1 from attempt a
-      join part p on p.id = a.part_id and p.workspace_id = a.workspace_id
-      join delivery d on d.id = p.delivery_id and d.workspace_id = p.workspace_id
-      where d.channel_id = ${channelId} and a.part_id <> ${partId} and a.platform_id = ${platformId}
-        and a.outcome in ('accepted', 'reconciled_found')
-    ) as claimed`.execute(db);
-  return r.rows[0]?.claimed === true;
+/**
+ * True when `platformId` is already recorded for another part of the channel (part or ledger).
+ * A row or no row: on MariaDB `select exists (...)` gives 1 or 0, never true, so a `=== true` test
+ * would switch this guard off without any error.
+ */
+async function platformIdClaimed(db: EQueryable, workspaceId: string, channelId: string, partId: string, platformId: string): Promise<boolean> {
+  const onPart = await sql<{ claimed: number }>`
+    select 1 as claimed from part p
+    join delivery d on d.id = p.delivery_id and d.workspace_id = p.workspace_id
+    where d.workspace_id = ${workspaceId} and d.channel_id = ${channelId} and p.id <> ${partId} and p.platform_id = ${platformId}
+    limit 1`.execute(db);
+  if (onPart.rows.length > 0) return true;
+  const inLedger = await sql<{ claimed: number }>`
+    select 1 as claimed from attempt a
+    join part p on p.id = a.part_id and p.workspace_id = a.workspace_id
+    join delivery d on d.id = p.delivery_id and d.workspace_id = p.workspace_id
+    where d.workspace_id = ${workspaceId} and d.channel_id = ${channelId} and a.part_id <> ${partId} and a.platform_id = ${platformId}
+      and a.outcome in ('accepted', 'reconciled_found')
+    limit 1`.execute(db);
+  return inLedger.rows.length > 0;
 }

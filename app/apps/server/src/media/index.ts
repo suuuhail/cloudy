@@ -14,17 +14,21 @@
  * Route handlers in api/routes/media.ts call this service; connectors reach media through
  * `Ctx.media` (connectors/sdk.ts MediaHelpers), which the engine builds from `helpersFor()`.
  *
- * Database roles: tenant reads and writes go through the app role inside withWorkspaceOn() (RLS);
- * the `cc.media` job and the cross-workspace file reference check use the worker role and always
- * filter by the ids they own.
+ * Database (MariaDB): there is no row-level security, so every statement on a tenant table carries
+ * its own `workspace_id` condition. Four statements look across workspaces on purpose and are
+ * wrapped in acrossWorkspaces(): the two recovery statements of `startWorkers()` and the two
+ * lookups that ask whether a stored file is still referenced by any row.
+ *
+ * Work on one content hash (finishing an upload, deleting a file) is serialised by a named lock
+ * (`#withContentLock`). Nothing slow runs inside a transaction: the upload needs none, and the
+ * transactions of delete and requestFix only talk to the database.
  */
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { Readable } from 'node:stream';
-import { sql, type Kysely } from 'kysely';
-import type { Job, PgBoss } from 'pg-boss';
+import type { Kysely } from 'kysely';
 import { z } from 'zod';
 import {
   isConnectorId,
@@ -51,9 +55,11 @@ import type { ImageRules, VideoRules } from '@cloudclipp/shared';
 import type { Config } from '../config/index';
 import type { MediaHelpers, MediaRef } from '../connectors/sdk';
 import { listConnectors } from '../connectors/registry';
-import { toJson, withWorkspaceOn, type Databases, type Trx } from '../db/index';
+import { isDeadlock, isDuplicateKey, isForeignKeyViolation } from '../db/errors';
+import { acrossWorkspaces, retryOnDeadlock, toJson, withNamedLock, type Databases, type NamedLock, type Queryable } from '../db/index';
 import type { AssetRow, ChannelRow, DB, RenditionRow } from '../db/types';
-import { QUEUE_NAMES } from '../engine/queues';
+import { holdLock, lockIsHeld, renditionLockPurpose, type HeldLock } from '../engine/liveness';
+import { enqueueTask, QUEUE_DEFINITIONS, QUEUE_NAMES, QueueWorker } from '../engine/queues';
 import type { Logger } from '../log';
 import type { Vault } from '../vault/index';
 import { MediaError, ToolError } from './errors';
@@ -148,9 +154,10 @@ export interface MediaService {
   requestFix(workspaceId: string, assetId: string, channelIds: readonly string[]): Promise<RenditionRow[]>;
   /** Media helpers bound to one workspace, for connector `Ctx.media`. */
   helpersFor(workspaceId: string): MediaHelpers;
-  /** Registers the `cc.media` worker (concurrency 1). */
-  startWorkers(boss: PgBoss): Promise<void>;
-  stopWorkers(): Promise<void>;
+  /** Starts the `cc.media` worker (concurrency 1). */
+  startWorkers(): Promise<void>;
+  /** `finishRunning`: stop claiming, but let the conversion that is running finish (the cron publisher). */
+  stopWorkers(opts?: { finishRunning?: boolean }): Promise<void>;
   status(): MediaHealth;
 }
 
@@ -159,8 +166,6 @@ export interface MediaServiceDeps {
   dbs: Databases;
   log: Logger;
   vault: Vault;
-  /** Queue for fix jobs before `startWorkers()` (which also sets it). */
-  boss?: PgBoss;
   /** Clock (tests). */
   now?: () => Date;
   /** fetch for reachability checks (tests). */
@@ -187,9 +192,23 @@ function cleanOriginalName(name: string | null): string | null {
   return base ? base.slice(0, ORIGINAL_NAME_MAX) : null;
 }
 
-/** Serialises work on one content hash (upload finalisation vs file deletion), across workspaces. */
-async function lockContent(trx: Trx, sha256: string): Promise<void> {
-  await sql`select pg_advisory_xact_lock(hashtextextended(${`cc-media:${sha256}`}, 0))`.execute(trx);
+/** How long finishing an upload or a delete waits for the lock on its content hash. */
+const CONTENT_LOCK_WAIT_MS = 30_000;
+
+/**
+ * Is a stored file still referenced by an asset or rendition row of ANY workspace? Identical
+ * uploads in two workspaces share one file on disk, so this question has no workspace filter.
+ * Real rows are selected (no EXISTS), so no 0/1 has to be decoded.
+ */
+async function storageKeyReferenced(db: Queryable, key: string): Promise<boolean> {
+  const a = await acrossWorkspaces({ reason: 'media: is a stored file still referenced by an asset of any workspace', tables: ['asset'] }, () =>
+    db.selectFrom('asset').select('id').where('storage_key', '=', key).limit(1).execute(),
+  );
+  if (a.length > 0) return true;
+  const r = await acrossWorkspaces({ reason: 'media: is a stored file still referenced by a rendition of any workspace', tables: ['rendition'] }, () =>
+    db.selectFrom('rendition').select('id').where('storage_key', '=', key).limit(1).execute(),
+  );
+  return r.length > 0;
 }
 
 function info(rule: string, message: string, assetId: string, severity: 'info' | 'warning' = 'info'): ValidationResult {
@@ -224,7 +243,7 @@ export class LocalMediaService implements MediaService {
   readonly #tools: MediaToolPaths;
   readonly #urlKey: Buffer;
   readonly #now: () => Date;
-  #boss: PgBoss | undefined;
+  #queue: QueueWorker<MediaJobData> | undefined;
   #caps: MediaToolCapabilities | undefined;
   #capsPromise: Promise<MediaToolCapabilities> | undefined;
   #workerRunning = false;
@@ -239,19 +258,31 @@ export class LocalMediaService implements MediaService {
     this.#tools = { ffmpegPath: deps.config.ffmpegPath, ffprobePath: deps.config.ffprobePath };
     this.#urlKey = deps.vault.deriveKey('media-url');
     this.#now = deps.now ?? (() => new Date());
-    this.#boss = deps.boss;
   }
 
   // ------------------------------------------------------------------------------------------------
   // Helpers
   // ------------------------------------------------------------------------------------------------
 
-  #inWorkspace<T>(workspaceId: string, fn: (trx: Trx) => Promise<T>): Promise<T> {
-    return withWorkspaceOn(this.#deps.dbs.app, workspaceId, fn);
+  /** Request-side handle. Every statement on it names its workspace. */
+  get #app(): Kysely<DB> {
+    return this.#deps.dbs.app;
   }
 
   get #worker(): Kysely<DB> {
     return this.#deps.dbs.worker;
+  }
+
+  /**
+   * Serialises work on one content hash (finishing an upload against deleting the file), across
+   * workspaces and processes. The lock sits on a connection of its own and is released after
+   * `fn` returns, so after everything `fn` committed is visible to the next holder.
+   */
+  async #withContentLock<T>(sha256: string, fn: (lock: NamedLock) => Promise<T>): Promise<T> {
+    // 32 hex characters keep the lock name short; two files sharing them would only wait for each other.
+    const held = await withNamedLock(this.#app, `media.${sha256.slice(0, 32)}`, fn, { waitMs: CONTENT_LOCK_WAIT_MS });
+    if (!held.acquired) throw new MediaError('workers_unavailable', 'This file is busy. Try again in a moment.');
+    return held.value;
   }
 
   /** Tool capabilities (detected once, lazily). */
@@ -292,31 +323,46 @@ export class LocalMediaService implements MediaService {
       const originalName = cleanOriginalName(input.originalName);
 
       // Fast path: the workspace already has this file.
-      const existing = await this.#inWorkspace(input.workspaceId, (trx) => trx.selectFrom('asset').selectAll().where('sha256', '=', sha256).executeTakeFirst());
+      const db = this.#app;
+      const findBySha = (): Promise<AssetRow | undefined> =>
+        db.selectFrom('asset').selectAll().where('workspace_id', '=', input.workspaceId).where('sha256', '=', sha256).executeTakeFirst();
+      const existing = await findBySha();
       if (existing) return { asset: existing, deduplicated: true };
 
       const probe = await probeFile(this.#tools, tmp, detected, input.signal);
 
-      return await this.#inWorkspace(input.workspaceId, async (trx) => {
-        await lockContent(trx, sha256);
-        const again = await trx.selectFrom('asset').selectAll().where('sha256', '=', sha256).executeTakeFirst();
+      // Under the content lock, and with no transaction: the file is moved into place between
+      // two single statements, so no database connection waits on the disk.
+      return await this.#withContentLock(sha256, async (lock) => {
+        const again = await findBySha();
         if (again) return { asset: again, deduplicated: true };
+        lock.throwIfLost();
         await this.storage.place(tmp, storageKey);
-        const asset = await trx
-          .insertInto('asset')
-          .values({
-            workspace_id: input.workspaceId,
-            storage_key: storageKey,
-            original_name: originalName,
-            mime: detected.mime,
-            bytes: inspector.bytes,
-            sha256,
-            kind,
-            probe: toJson(probe),
-            status: 'ready',
-          })
-          .returningAll()
-          .executeTakeFirstOrThrow();
+        let asset: AssetRow;
+        try {
+          asset = await db
+            .insertInto('asset')
+            .values({
+              workspace_id: input.workspaceId,
+              storage_key: storageKey,
+              original_name: originalName,
+              mime: detected.mime,
+              bytes: inspector.bytes,
+              sha256,
+              kind,
+              probe: toJson(probe),
+              status: 'ready',
+            })
+            .returningAll()
+            .executeTakeFirstOrThrow();
+        } catch (err) {
+          // Backstop asset_ws_sha_uq: a lost race shows as duplicate key or as deadlock. Nothing of
+          // ours was written; the winner's row is the asset.
+          if (!isDuplicateKey(err) && !isDeadlock(err)) throw err;
+          const winner = await findBySha();
+          if (!winner) throw err;
+          return { asset: winner, deduplicated: true };
+        }
         this.#log.info({ asset_id: asset.id, kind, bytes: asset.bytes }, 'media uploaded');
         return { asset, deduplicated: false };
       });
@@ -330,30 +376,43 @@ export class LocalMediaService implements MediaService {
   // ------------------------------------------------------------------------------------------------
 
   async getAsset(workspaceId: string, assetId: string): Promise<AssetRow | null> {
-    return (await this.#inWorkspace(workspaceId, (trx) => trx.selectFrom('asset').selectAll().where('id', '=', assetId).executeTakeFirst())) ?? null;
+    return (await this.#app.selectFrom('asset').selectAll().where('workspace_id', '=', workspaceId).where('id', '=', assetId).executeTakeFirst()) ?? null;
   }
 
   async listRenditions(workspaceId: string, assetId: string): Promise<RenditionRow[]> {
-    return this.#inWorkspace(workspaceId, (trx) =>
-      trx.selectFrom('rendition').selectAll().where('asset_id', '=', assetId).orderBy('created_at').orderBy('profile').execute(),
-    );
+    return this.#app
+      .selectFrom('rendition')
+      .selectAll()
+      .where('workspace_id', '=', workspaceId)
+      .where('asset_id', '=', assetId)
+      .orderBy('created_at')
+      .orderBy('profile')
+      .execute();
   }
 
   /** Storage key, MIME type and size of a ready asset or rendition; MediaError('not_found') otherwise. */
   async #target(workspaceId: string, ref: MediaRef): Promise<{ path: string; mime: string; size: number; etag: string }> {
-    const row = await this.#inWorkspace(workspaceId, async (trx) => {
-      const asset = await trx.selectFrom('asset').select(['id', 'storage_key', 'mime', 'sha256', 'status']).where('id', '=', ref.assetId).executeTakeFirst();
+    const db = this.#app;
+    // Two indexed point reads, no transaction (this runs for every /m/:token request and upload chunk).
+    const row = await (async () => {
+      const asset = await db
+        .selectFrom('asset')
+        .select(['id', 'storage_key', 'mime', 'sha256', 'status'])
+        .where('workspace_id', '=', workspaceId)
+        .where('id', '=', ref.assetId)
+        .executeTakeFirst();
       if (!asset || asset.status !== 'ready') return null;
       if (!ref.renditionId) return { key: asset.storage_key, mime: asset.mime, etag: `"${asset.sha256 ?? asset.id}"` };
-      const r = await trx
+      const r = await db
         .selectFrom('rendition')
         .select(['id', 'storage_key', 'mime', 'status', 'updated_at'])
+        .where('workspace_id', '=', workspaceId)
         .where('id', '=', ref.renditionId)
         .where('asset_id', '=', asset.id)
         .executeTakeFirst();
       if (!r || r.status !== 'ready' || !r.storage_key) return null;
       return { key: r.storage_key, mime: r.mime ?? 'application/octet-stream', etag: `"r-${r.id}-${r.updated_at.getTime()}"` };
-    });
+    })();
     if (!row) throw new MediaError('not_found', 'Media not found.');
     let path: string;
     let size: number;
@@ -459,18 +518,18 @@ export class LocalMediaService implements MediaService {
   }
 
   async validationMatrix(workspaceId: string, assetId: string): Promise<ChannelMediaValidation[]> {
-    const { asset, channels, renditions } = await this.#inWorkspace(workspaceId, async (trx) => ({
-      asset: await trx.selectFrom('asset').selectAll().where('id', '=', assetId).executeTakeFirst(),
-      channels: await trx
-        .selectFrom('channel')
-        .select(['id', 'connector_id'])
-        .where('deleted_at', 'is', null)
-        .orderBy('created_at')
-        .orderBy('id')
-        .execute(),
-      renditions: await trx.selectFrom('rendition').selectAll().where('asset_id', '=', assetId).execute(),
-    }));
+    const db = this.#app;
+    const asset = await db.selectFrom('asset').selectAll().where('workspace_id', '=', workspaceId).where('id', '=', assetId).executeTakeFirst();
     if (!asset) throw new MediaError('not_found', 'Media not found.');
+    const channels = await db
+      .selectFrom('channel')
+      .select(['id', 'connector_id'])
+      .where('workspace_id', '=', workspaceId)
+      .where('deleted_at', 'is', null)
+      .orderBy('created_at')
+      .orderBy('id')
+      .execute();
+    const renditions = await db.selectFrom('rendition').selectAll().where('workspace_id', '=', workspaceId).where('asset_id', '=', assetId).execute();
     const allowed = this.#allowedConnectors();
     const out: ChannelMediaValidation[] = [];
     for (const ch of channels) {
@@ -502,11 +561,12 @@ export class LocalMediaService implements MediaService {
       }));
     }
     const ids = [...new Set(assetIds)];
+    const db = this.#app;
     const { assets, renditions } = ids.length
-      ? await this.#inWorkspace(workspaceId, async (trx) => ({
-          assets: await trx.selectFrom('asset').selectAll().where('id', 'in', ids).execute(),
-          renditions: await trx.selectFrom('rendition').selectAll().where('asset_id', 'in', ids).execute(),
-        }))
+      ? {
+          assets: await db.selectFrom('asset').selectAll().where('workspace_id', '=', workspaceId).where('id', 'in', ids).execute(),
+          renditions: await db.selectFrom('rendition').selectAll().where('workspace_id', '=', workspaceId).where('asset_id', 'in', ids).execute(),
+        }
       : { assets: [] as AssetRow[], renditions: [] as RenditionRow[] };
     const byId = new Map(assets.map((a) => [a.id, a]));
     return assetIds.map((assetId) => {
@@ -530,13 +590,18 @@ export class LocalMediaService implements MediaService {
 
   async requestFix(workspaceId: string, assetId: string, channelIds: readonly string[]): Promise<RenditionRow[]> {
     const wanted = [...new Set(channelIds)];
-    const { asset, channels } = await this.#inWorkspace(workspaceId, async (trx) => ({
-      asset: await trx.selectFrom('asset').selectAll().where('id', '=', assetId).executeTakeFirst(),
-      channels: wanted.length
-        ? await trx.selectFrom('channel').select(['id', 'connector_id']).where('id', 'in', wanted).where('deleted_at', 'is', null).execute()
-        : [],
-    }));
+    const db = this.#app;
+    const asset = await db.selectFrom('asset').selectAll().where('workspace_id', '=', workspaceId).where('id', '=', assetId).executeTakeFirst();
     if (!asset) throw new MediaError('not_found', 'Media not found.');
+    const channels = wanted.length
+      ? await db
+          .selectFrom('channel')
+          .select(['id', 'connector_id'])
+          .where('workspace_id', '=', workspaceId)
+          .where('id', 'in', wanted)
+          .where('deleted_at', 'is', null)
+          .execute()
+      : [];
     if (channels.length !== wanted.length) throw new MediaError('channel_not_found', 'One or more channels were not found.');
 
     const profiles = new Set<string>();
@@ -556,14 +621,24 @@ export class LocalMediaService implements MediaService {
       throw new MediaError('nothing_to_fix', 'Nothing to fix for these channels: the file either passes or has a problem no fix can solve.');
     }
     const list = [...profiles];
-    const rows = await this.#inWorkspace(workspaceId, async (trx) => {
-      await trx
-        .insertInto('rendition')
-        .values(list.map((profile) => ({ workspace_id: workspaceId, asset_id: asset.id, profile, status: 'pending' as const })))
-        .onConflict((oc) => oc.columns(['asset_id', 'profile']).doNothing())
-        .execute();
+    // Database work only, and nothing has happened yet that a second run could repeat: safe to run
+    // again when InnoDB picks it as a deadlock victim (two requests for the same fix).
+    const rows = await retryOnDeadlock(db, async (trx) => {
+      const mine = () =>
+        trx.selectFrom('rendition').selectAll().where('workspace_id', '=', workspaceId).where('asset_id', '=', asset.id).where('profile', 'in', list);
+      const have = new Set((await mine().execute()).map((r) => r.profile));
+      for (const profile of list) {
+        if (have.has(profile)) continue;
+        try {
+          await trx.insertInto('rendition').values({ workspace_id: workspaceId, asset_id: asset.id, profile, status: 'pending' }).execute();
+        } catch (err) {
+          // Cached per (asset, profile): another request made the row a moment ago. Anything else
+          // (a failed check, a deleted asset) is a real error; INSERT IGNORE would hide it.
+          if (!isDuplicateKey(err)) throw err;
+        }
+      }
       // Redo failed renditions, and ready ones that no longer pass the current rules (platform data changed).
-      const existing = await trx.selectFrom('rendition').selectAll().where('asset_id', '=', asset.id).where('profile', 'in', list).execute();
+      const existing = await mine().execute();
       const redo = existing
         .filter((r) => {
           if (r.status === 'failed') return true;
@@ -573,54 +648,90 @@ export class LocalMediaService implements MediaService {
         })
         .map((r) => r.id);
       if (redo.length) {
-        await trx.updateTable('rendition').set({ status: 'pending', error: null }).where('id', 'in', redo).where('status', 'in', ['failed', 'ready']).execute();
+        await trx
+          .updateTable('rendition')
+          .set({ status: 'pending', error: null })
+          .where('workspace_id', '=', workspaceId)
+          .where('id', 'in', redo)
+          .where('status', 'in', ['failed', 'ready'])
+          .execute();
       }
-      return trx.selectFrom('rendition').selectAll().where('asset_id', '=', asset.id).where('profile', 'in', list).orderBy('profile').execute();
+      const after = await mine().orderBy('profile').execute();
+      // The job commits together with the rows it is for.
+      for (const r of after) if (r.status === 'pending') await this.#enqueue(trx, r);
+      return after;
     });
-    for (const r of rows) if (r.status === 'pending') await this.#enqueue(r);
+    this.#queue?.poke();
     return rows;
   }
 
-  async #enqueue(r: Pick<RenditionRow, 'id' | 'workspace_id'>): Promise<boolean> {
-    const boss = this.#boss;
-    if (!boss) {
-      this.#log.warn({ rendition_id: r.id }, 'cc.media queue not available: the rendition stays pending until the media workers start');
-      return false;
-    }
+  /**
+   * Queues the `cc.media` job of a pending rendition on `db` (the transaction that made the
+   * rendition pending, when there is one). One waiting job per rendition: a second request is a
+   * no-op (false). The job holds ids only.
+   */
+  async #enqueue(db: Queryable, r: Pick<RenditionRow, 'id' | 'workspace_id'>): Promise<boolean> {
     const data: MediaJobData = { workspaceId: r.workspace_id, renditionId: r.id };
-    await boss.send(QUEUE_NAMES.media, data);
-    return true;
+    const id = await enqueueTask(db, QUEUE_NAMES.media, { workspaceId: r.workspace_id, dedupeKey: `rendition:${r.id}`, data, runAt: new Date() });
+    return id !== null;
   }
 
   /**
    * The body of a `cc.media` job: claims a pending rendition, renders it, probes and re-validates
    * the output, then stores it (`ready`) or records why it failed (`failed`). Returns the updated
    * row, or null when the rendition was not pending (already done, or claimed elsewhere).
+   *
+   * While it works it holds the lock `rendition.<id>` on a connection of its own (liveness.ts):
+   * a second process cannot convert the same rendition at the same time, and a media worker that
+   * starts can tell a conversion that is under way from one whose worker died.
    */
   async processRendition(workspaceId: string, renditionId: string, signal?: AbortSignal): Promise<RenditionRow | null> {
+    let lock: HeldLock | null = null;
+    try {
+      lock = await holdLock(this.#worker, renditionLockPurpose(renditionId));
+      // Another worker is converting it right now.
+      if (!lock) return null;
+    } catch (err) {
+      // No lock connection to be had: convert anyway. The compare-and-set steps below still keep
+      // the row right; only the "is it under way?" answer for other processes is missing.
+      this.#log.warn({ err, rendition_id: renditionId }, 'could not take the rendition lock; converting without it');
+    }
+    try {
+      return await this.#convertRendition(workspaceId, renditionId, signal);
+    } finally {
+      await lock?.release().catch(() => undefined);
+    }
+  }
+
+  async #convertRendition(workspaceId: string, renditionId: string, signal?: AbortSignal): Promise<RenditionRow | null> {
     const db = this.#worker;
-    const claimed = await db
+    // MariaDB has no UPDATE … RETURNING: compare-and-set, then read the row by workspace and id.
+    const readRendition = (): Promise<RenditionRow | undefined> =>
+      db.selectFrom('rendition').selectAll().where('workspace_id', '=', workspaceId).where('id', '=', renditionId).executeTakeFirst();
+    const claim = await db
       .updateTable('rendition')
       .set({ status: 'processing', error: null })
       .where('workspace_id', '=', workspaceId)
       .where('id', '=', renditionId)
       .where('status', '=', 'pending')
-      .returningAll()
       .executeTakeFirst();
+    if (claim.numUpdatedRows !== 1n) return null;
+    const claimed = await readRendition();
+    // The asset (and with it the rendition) was deleted in between.
     if (!claimed) return null;
     const log = this.#log.child({ rendition_id: claimed.id, asset_id: claimed.asset_id, profile: claimed.profile });
     let tmpOut: string | null = null;
 
     const finishFailed = async (message: string): Promise<RenditionRow | null> => {
-      const row = await db
+      const res = await db
         .updateTable('rendition')
         .set({ status: 'failed', error: message.slice(0, 500) })
         .where('workspace_id', '=', workspaceId)
         .where('id', '=', claimed.id)
         .where('status', '=', 'processing')
-        .returningAll()
         .executeTakeFirst();
-      return row ?? null;
+      if (res.numUpdatedRows !== 1n) return null;
+      return (await readRendition()) ?? null;
     };
 
     try {
@@ -664,20 +775,34 @@ export class LocalMediaService implements MediaService {
       const key = this.storage.renditionKey(asset.id, profile.profile, profile.ext);
       await this.storage.place(tmpOut, key, { replace: true });
       tmpOut = null;
-      const done = await db
+      const stored = await db
         .updateTable('rendition')
         .set({ status: 'ready', storage_key: key, mime: profile.mime, bytes: outBytes, probe: toJson(outProbe), error: null })
         .where('workspace_id', '=', workspaceId)
         .where('id', '=', claimed.id)
         .where('status', '=', 'processing')
-        .returningAll()
         .executeTakeFirst();
-      if (!done) {
-        // The asset (and with it the rendition) was deleted meanwhile.
+      if (stored.numUpdatedRows !== 1n) {
+        // The asset (and with it the rendition) was deleted meanwhile: remove the file. But never
+        // the file of a rendition that is `ready` under this key (another worker finished the same
+        // conversion first): the row must keep its file, and is made to describe the one in place.
+        const current = await readRendition();
+        if (current?.status === 'ready' && current.storage_key === key) {
+          await db
+            .updateTable('rendition')
+            .set({ mime: profile.mime, bytes: outBytes, probe: toJson(outProbe) })
+            .where('workspace_id', '=', workspaceId)
+            .where('id', '=', claimed.id)
+            .where('status', '=', 'ready')
+            .where('storage_key', '=', key)
+            .execute();
+          return null;
+        }
         await this.storage.remove(key);
         return null;
       }
-      return done;
+      // (Deleted between the update and this read: deleteAsset removes the file itself.)
+      return (await readRendition()) ?? null;
     } catch (err) {
       const aborted = signal?.aborted === true || (err instanceof ToolError && err.reason === 'aborted');
       if (aborted) {
@@ -705,15 +830,32 @@ export class LocalMediaService implements MediaService {
   // ------------------------------------------------------------------------------------------------
 
   async deleteAsset(workspaceId: string, assetId: string): Promise<void> {
-    const deleted = await this.#inWorkspace(workspaceId, async (trx) => {
-      const asset = await trx.selectFrom('asset').select(['id', 'sha256', 'storage_key']).where('id', '=', assetId).executeTakeFirst();
+    const db = this.#app;
+    const head = await db.selectFrom('asset').select(['id', 'sha256']).where('workspace_id', '=', workspaceId).where('id', '=', assetId).executeTakeFirst();
+    if (!head) throw new MediaError('not_found', 'Media not found.');
+    // One content lock from the row delete to the file delete (a hash never changes once set), so
+    // an upload of the same file cannot slip in between and lose its file.
+    if (head.sha256) await this.#withContentLock(head.sha256, (lock) => this.#deleteAsset(workspaceId, assetId, lock));
+    else await this.#deleteAsset(workspaceId, assetId, null);
+    this.#log.info({ asset_id: head.id }, 'media deleted');
+  }
+
+  async #deleteAsset(workspaceId: string, assetId: string, lock: NamedLock | null): Promise<void> {
+    // Database work only; a MediaError ends it at once (only deadlock and lock wait are retried).
+    const deleted = await retryOnDeadlock(this.#app, async (trx) => {
+      const asset = await trx
+        .selectFrom('asset')
+        .select(['id', 'sha256', 'storage_key'])
+        .where('workspace_id', '=', workspaceId)
+        .where('id', '=', assetId)
+        .executeTakeFirst();
       if (!asset) throw new MediaError('not_found', 'Media not found.');
-      if (asset.sha256) await lockContent(trx, asset.sha256);
       const nonTerminal = [...TERMINAL_STATES];
       const viaPiece = await trx
         .selectFrom('piece_asset as pa')
         .innerJoin('delivery as d', (j) => j.onRef('d.workspace_id', '=', 'pa.workspace_id').onRef('d.piece_id', '=', 'pa.piece_id'))
         .select('d.id')
+        .where('pa.workspace_id', '=', workspaceId)
         .where('pa.asset_id', '=', asset.id)
         .where('d.state', 'not in', nonTerminal)
         .limit(1)
@@ -725,22 +867,24 @@ export class LocalMediaService implements MediaService {
             .innerJoin('part as p', (j) => j.onRef('p.workspace_id', '=', 'pt.workspace_id').onRef('p.id', '=', 'pt.part_id'))
             .innerJoin('delivery as d', (j) => j.onRef('d.workspace_id', '=', 'p.workspace_id').onRef('d.id', '=', 'p.delivery_id'))
             .select('d.id')
+            .where('pt.workspace_id', '=', workspaceId)
             .where('pt.asset_id', '=', asset.id)
             .where('d.state', 'not in', nonTerminal)
             .limit(1)
             .executeTakeFirst();
       if (viaPiece || viaPart) throw new MediaError('asset_in_use', 'This file is used by a post that is not finished yet. Cancel or finish that post first.');
       const anyRef =
-        (await trx.selectFrom('piece_asset').select('id').where('asset_id', '=', asset.id).limit(1).executeTakeFirst()) ??
-        (await trx.selectFrom('part_asset').select('id').where('asset_id', '=', asset.id).limit(1).executeTakeFirst());
+        (await trx.selectFrom('piece_asset').select('id').where('workspace_id', '=', workspaceId).where('asset_id', '=', asset.id).limit(1).executeTakeFirst()) ??
+        (await trx.selectFrom('part_asset').select('id').where('workspace_id', '=', workspaceId).where('asset_id', '=', asset.id).limit(1).executeTakeFirst());
       if (anyRef) throw new MediaError('asset_in_history', 'This file belongs to past posts and is kept for their history.');
-      const renditionKeys = (await trx.selectFrom('rendition').select('storage_key').where('asset_id', '=', asset.id).execute())
+      const renditionKeys = (await trx.selectFrom('rendition').select('storage_key').where('workspace_id', '=', workspaceId).where('asset_id', '=', asset.id).execute())
         .map((r) => r.storage_key)
         .filter((k): k is string => k !== null);
       try {
-        await trx.deleteFrom('asset').where('id', '=', asset.id).execute();
+        await trx.deleteFrom('asset').where('workspace_id', '=', workspaceId).where('id', '=', asset.id).execute();
       } catch (err) {
-        if ((err as { code?: string }).code === '23503') {
+        // A row that still points at the asset or one of its renditions (errno 1451 / 1452).
+        if (isForeignKeyViolation(err)) {
           throw new MediaError('asset_in_use', 'This file is used by a post. Cancel or finish that post first.', { cause: err });
         }
         throw err;
@@ -749,23 +893,21 @@ export class LocalMediaService implements MediaService {
     });
 
     // Files: renditions belong to this asset only; the original may be shared by identical uploads
-    // in other workspaces, so it goes only when no asset row references it any more. That one
-    // cross-workspace question is answered by a narrow SECURITY DEFINER function (migration 0004), so
-    // this request handler stays on the app role (RLS) instead of the BYPASSRLS worker role.
+    // in other workspaces, so it goes only when no row of any workspace references it any more
+    // (storageKeyReferenced, the one deliberate cross-workspace question), asked under the content
+    // lock that an upload of the same file would also need.
     for (const key of deleted.renditionKeys) await this.storage.remove(key);
     await this.storage.removeDir(this.storage.renditionDir(deleted.id)).catch(() => undefined);
-    if (deleted.sha256) {
-      const sha = deleted.sha256;
-      await this.#deps.dbs.app.transaction().execute(async (trx) => {
-        await lockContent(trx, sha);
-        const ref = await sql<{ used: boolean }>`select cc_storage_key_referenced(${deleted.storage_key}) as used`.execute(trx);
-        const other = ref.rows[0]?.used === true;
-        if (!other && !(await this.storage.remove(deleted.storage_key))) {
-          this.#log.warn({ asset_id: deleted.id }, 'could not remove the media file (it may be open); it will stay on disk');
-        }
-      });
+    if (!deleted.sha256) return;
+    if (!lock || lock.lost) {
+      // Without the lock an upload of the same file may be storing its row right now: keep the file.
+      this.#log.warn({ asset_id: deleted.id }, 'the content lock was lost while deleting; the media file stays on disk');
+      return;
     }
-    this.#log.info({ asset_id: deleted.id }, 'media deleted');
+    if (await storageKeyReferenced(this.#app, deleted.storage_key)) return;
+    if (lock.lost || !(await this.storage.remove(deleted.storage_key))) {
+      this.#log.warn({ asset_id: deleted.id }, 'could not remove the media file (it may be open); it will stay on disk');
+    }
   }
 
   // ------------------------------------------------------------------------------------------------
@@ -784,8 +926,8 @@ export class LocalMediaService implements MediaService {
   // Workers
   // ------------------------------------------------------------------------------------------------
 
-  async startWorkers(boss: PgBoss): Promise<void> {
-    this.#boss = boss;
+  async startWorkers(): Promise<void> {
+    if (this.#workerRunning) return;
     this.#stop = new AbortController();
     await this.storage.ensureRoot();
     const swept = await this.storage.sweepTmp(TMP_MAX_AGE_MS);
@@ -793,43 +935,106 @@ export class LocalMediaService implements MediaService {
     const caps = await this.capabilities();
     if (!caps.ffmpeg || !caps.ffprobe || !caps.libx264 || !caps.toneMap) this.#log.warn({ detail: caps.detail }, 'media tools incomplete');
 
-    // Recovery: single process (M1), so anything `processing` was interrupted by a stop or crash.
-    await this.#worker.updateTable('rendition').set({ status: 'pending' }).where('status', '=', 'processing').execute();
-    const pending = await this.#worker.selectFrom('rendition').select(['id', 'workspace_id']).where('status', '=', 'pending').execute();
+    // Recovery: a rendition that says `processing` while nobody holds its lock was interrupted by
+    // a crash (a stop puts it back itself). This is the lease of a media job (the queue never
+    // hands a job out twice): a claimed job lives only in its worker's memory, so the rendition
+    // row says what is left to do. A rendition whose lock is held is being converted right now,
+    // by this or another process, and is left alone. Both scans serve the whole install.
+    const db = this.#worker;
+    const processing = await acrossWorkspaces({ reason: 'media worker start: lists the renditions of every workspace that say processing', tables: ['rendition'] }, () =>
+      db.selectFrom('rendition').select(['id', 'workspace_id']).where('status', '=', 'processing').execute(),
+    );
+    for (const r of processing) {
+      // If the server cannot say, the rendition counts as interrupted, as before.
+      if (await lockIsHeld(db, renditionLockPurpose(r.id)).catch(() => false)) continue;
+      await db.updateTable('rendition').set({ status: 'pending' }).where('workspace_id', '=', r.workspace_id).where('id', '=', r.id).where('status', '=', 'processing').execute();
+    }
+    const pending = await acrossWorkspaces({ reason: 'media worker start: lists the pending renditions of every workspace to queue their jobs', tables: ['rendition'] }, () =>
+      db.selectFrom('rendition').select(['id', 'workspace_id']).where('status', '=', 'pending').execute(),
+    );
 
-    await boss.work<MediaJobData>(QUEUE_NAMES.media, { batchSize: 1, localConcurrency: 1, pollingIntervalSeconds: 2 }, async (jobs: Job<MediaJobData>[]) => {
-      for (const job of jobs) {
-        const run = this.#runJob(job);
+    const queue = new QueueWorker<MediaJobData>({
+      db,
+      queues: [QUEUE_NAMES.media],
+      concurrency: { [QUEUE_NAMES.media]: 1 },
+      pollMs: 2000,
+      handler: async (_queue, data, job) => {
+        const run = this.#runJob(data, job.id);
         this.#activeJobs.add(run);
         try {
           await run;
         } finally {
           this.#activeJobs.delete(run);
         }
-      }
+      },
+      onError: (err, job) => this.#log.error({ err, job_id: job.id }, 'cc.media job failed'),
+      onClaimError: (err) => this.#log.warn({ err }, 'cc.media job claim failed'),
     });
+    this.#queue = queue;
+    // One waiting job per rendition: a rendition whose job is still queued is not queued twice.
+    // Queued before the worker starts: once it runs, it may already have claimed a rendition's
+    // job (a claim deletes the row), and queueing that rendition again would leave a second,
+    // empty job behind.
+    for (const r of pending) await this.#enqueue(db, r);
+    queue.start();
     this.#workerRunning = true;
-    for (const r of pending) await this.#enqueue(r);
+    queue.poke();
     this.#log.info({ requeued: pending.length }, 'media workers started');
   }
 
-  async #runJob(job: Job<MediaJobData>): Promise<void> {
-    const parsed = mediaJobDataSchema.safeParse(job.data);
+  async #runJob(data: unknown, jobId: string): Promise<void> {
+    const parsed = mediaJobDataSchema.safeParse(data);
     if (!parsed.success) {
-      this.#log.error({ job_id: job.id }, 'cc.media job with invalid data ignored');
+      this.#log.error({ job_id: jobId }, 'cc.media job with invalid data ignored');
       return;
     }
-    const signal = AbortSignal.any([job.signal, this.#stop.signal]);
-    await this.processRendition(parsed.data.workspaceId, parsed.data.renditionId, signal);
+    const { workspaceId, renditionId } = parsed.data;
+    // Stopping: the job was claimed (its row is gone) and will not run here. Put it back, so
+    // another process's worker, or the next start, finds it.
+    if (this.#stop.signal.aborted) {
+      await this.#requeueIfPending(workspaceId, renditionId);
+      return;
+    }
+    // The queue gives a handler no signal; the job's time limit is ours to keep.
+    const limit = AbortSignal.timeout(QUEUE_DEFINITIONS[QUEUE_NAMES.media].expireInSeconds * 1000);
+    const signal = AbortSignal.any([limit, this.#stop.signal]);
+    await this.processRendition(workspaceId, renditionId, signal);
+    // Interrupted by the stop: the rendition is pending again and needs a job.
+    if (this.#stop.signal.aborted) await this.#requeueIfPending(workspaceId, renditionId);
   }
 
-  async stopWorkers(): Promise<void> {
+  async #requeueIfPending(workspaceId: string, renditionId: string): Promise<void> {
+    try {
+      const db = this.#worker;
+      const r = await db.selectFrom('rendition').select(['id', 'workspace_id', 'status']).where('workspace_id', '=', workspaceId).where('id', '=', renditionId).executeTakeFirst();
+      if (r?.status === 'pending') await this.#enqueue(db, r);
+    } catch (err) {
+      // The next worker start queues every pending rendition again.
+      this.#log.warn({ err, rendition_id: renditionId }, 'could not put the cc.media job back while stopping');
+    }
+  }
+
+  async stopWorkers(opts: { finishRunning?: boolean } = {}): Promise<void> {
     if (!this.#workerRunning) return;
     this.#workerRunning = false;
+    const queue = this.#queue;
+    this.#queue = undefined;
+    if (opts.finishRunning) {
+      // The queue stops claiming and waits for its handler; a job it had already claimed runs to
+      // its end (each has its own time limit). Only then is the stop signal raised.
+      try {
+        await queue?.stop();
+      } catch (err) {
+        this.#log.warn({ err }, 'could not stop the cc.media worker cleanly');
+      }
+      await Promise.allSettled([...this.#activeJobs]);
+      this.#stop.abort();
+      return;
+    }
     this.#stop.abort();
     await Promise.allSettled([...this.#activeJobs]);
     try {
-      await this.#boss?.offWork(QUEUE_NAMES.media, { wait: false });
+      await queue?.stop();
     } catch (err) {
       this.#log.warn({ err }, 'could not stop the cc.media worker cleanly');
     }

@@ -2,7 +2,8 @@
  * Health, deep health, doctor and install status (first-run.md §8, §12; engine.md §13.6).
  *
  * GET /api/health   liveness (public)
- * GET /api/healthz  deep health (public): fails (503) if the dispatcher has not ticked for 30 s, any
+ * GET /api/healthz  deep health (public): fails (503) if the dispatcher has not ticked for 30 s (on
+ *                   Hostinger: if the cron publisher's heartbeat is older than 90 s), any
  *                   delivery has been due and unclaimed for more than 60 s, or the database is down
  * GET /api/doctor   the `npm run doctor` checks (signed in)
  * GET /api/install  { hasOwner } so the auth screen shows sign-up only on a fresh install (public)
@@ -13,12 +14,15 @@ import { doctorResponseSchema, healthResponseSchema, healthzResponseSchema, inst
 import { hasAnyUser } from '../../auth/workspace';
 import { withWorkspaceOn } from '../../db/index';
 import { runDoctor } from '../../cli/doctor';
-import { getEngineHealth } from '../../engine/index';
+import { getEngineHealth, unclaimedDueCount } from '../../engine/index';
+import { PUBLISHER_HEARTBEAT, readHeartbeat } from '../../runtime/heartbeat';
 import { respond } from '../validate';
 import type { AppDeps, AppEnv } from '../types';
 
 const DISPATCHER_STALE_MS = 30_000;
-const UNCLAIMED_GRACE = '60 seconds';
+/** Cron starts the publisher every minute; it beats every 10 s while it runs (PLAN §3.3). */
+const PUBLISHER_STALE_MS = 90_000;
+const UNCLAIMED_GRACE_SECONDS = 60;
 
 async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   let t: NodeJS.Timeout | undefined;
@@ -50,21 +54,23 @@ export function systemRoutes(deps: AppDeps): Hono<AppEnv> {
       checks.database = { ok: false, detail: 'unreachable' };
     }
 
+    // On Hostinger the engine runs in the cron publisher, not in this process: its heartbeat
+    // file stands in for the dispatcher's last tick.
+    const hosted = deps.config.hosted;
     const engine = getEngineHealth();
-    const lastTick = engine.dispatcherLastTickAt;
-    const fresh = lastTick !== null && deps.now().getTime() - lastTick.getTime() <= DISPATCHER_STALE_MS;
+    const lastTick = hosted ? ((await readHeartbeat(deps.config.dataDir, PUBLISHER_HEARTBEAT))?.at ?? null) : engine.dispatcherLastTickAt;
+    const fresh = lastTick !== null && deps.now().getTime() - lastTick.getTime() <= (hosted ? PUBLISHER_STALE_MS : DISPATCHER_STALE_MS);
     checks.dispatcher = fresh
       ? { ok: true }
-      : { ok: false, detail: lastTick ? `last tick ${lastTick.toISOString()}` : (engine.detail ?? 'dispatcher has not ticked') };
+      : { ok: false, detail: lastTick ? `last tick ${lastTick.toISOString()}` : hosted ? 'the publisher has not run yet (is the cron job set?)' : (engine.detail ?? 'dispatcher has not ticked') };
 
     if (checks.database.ok) {
       try {
-        // A narrow SECURITY DEFINER function (migration 0004) answers this one cross-workspace count
-        // for the app role, so this public endpoint never touches the BYPASSRLS worker role. Its
-        // predicates match the dispatcher's claims: natively scheduled `ready` deliveries wait for
-        // their verify read on purpose, and `scheduled` ones in a prepare backoff are not due yet.
-        const res = await withTimeout(sql<{ n: number }>`select cc_unclaimed_due_count(${UNCLAIMED_GRACE}::interval) as n`.execute(deps.dbs.app), 3000);
-        const n = res.rows[0]?.n ?? 0;
+        // One count over the whole install (this endpoint is public and has no workspace). It
+        // lives next to the dispatcher's claims, whose predicates it matches: natively scheduled
+        // `ready` deliveries wait for their verify read on purpose, and `scheduled` ones in a
+        // prepare backoff are not due yet.
+        const n = await withTimeout(unclaimedDueCount(deps.dbs.app, UNCLAIMED_GRACE_SECONDS), 3000);
         checks.unclaimed = n === 0 ? { ok: true } : { ok: false, detail: `${n} deliveries due and unclaimed for more than 60 s` };
       } catch (err) {
         c.var.log.warn({ err }, 'healthz: unclaimed count failed');
@@ -88,19 +94,19 @@ export function systemRoutes(deps: AppDeps): Hono<AppEnv> {
     );
   });
 
-  r.get('/api/install', async (c) =>
-    respond(c, installStatusResponseSchema, { hasOwner: await hasAnyUser(deps.dbs.app), sandboxEnabled: deps.config.ENABLE_SANDBOX }),
-  );
+  r.get('/api/install', async (c) => {
+      const hasOwner = await hasAnyUser(deps.dbs.app);
+      return respond(c, installStatusResponseSchema, { hasOwner, sandboxEnabled: deps.config.ENABLE_SANDBOX, setupKeyRequired: !hasOwner && deps.config.SETUP_KEY !== undefined });
+  });
 
   r.get('/api/doctor', async (c) => {
-    // Runs on the app role (RLS) like every request handler: catalog reads need no privilege, and
-    // the app-credential count is read inside the owner's workspace.
+    // Runs on the app's own pool like every request handler; the app-credential count is read
+    // inside the owner's workspace. When a second, restricted login is configured
+    // (APP_DATABASE_URL) the doctor opens the owning login itself for its schema checks.
     const workspaceId = c.var.workspaceId;
     const res = await runDoctor({
       config: deps.config,
       db: deps.dbs.app,
-      appDb: deps.dbs.app,
-      migrationsUrl: deps.config.APP_DATABASE_URL,
       countYoutubeApps: () =>
         withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
           const r = await trx.selectFrom('app_credential').select((eb) => eb.fn.countAll<number>().as('n')).where('workspace_id', '=', workspaceId).where('platform', '=', 'youtube').executeTakeFirst();

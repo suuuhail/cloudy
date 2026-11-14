@@ -5,7 +5,6 @@
  * Authenticated routes (everything under /api except /api/auth/*, /api/health, /api/healthz,
  * /api/install) run after `requireSession`, which sets `user`, `workspaceId` and `role`.
  */
-import type { PgBoss } from 'pg-boss';
 import type { ConnectorId, MemberRole } from '@cloudclipp/shared';
 import type { Auth } from '../auth/index';
 import type { Config } from '../config/index';
@@ -47,8 +46,6 @@ export interface AppDeps {
   /** Outbound HTTP for connectors (connect flows, checks). */
   http: HttpClient;
   connectors: Readonly<Record<ConnectorId, Connector>>;
-  /** pg-boss (absent in some tests). */
-  boss?: PgBoss;
   /** The in-process fake platform when ENABLE_SANDBOX (mounted at /sandbox-platform). */
   sandbox?: SandboxPlatform;
   now: () => Date;

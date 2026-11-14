@@ -3,58 +3,181 @@
  * same list for the Settings page.
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { sql, type Kysely } from 'kysely';
 import type { DoctorCheck, DoctorResponse, DoctorStatus } from '@cloudclipp/shared';
 import { loadConfigOrExit, type Config } from '../config/index';
-import { createDatabases } from '../db/index';
+import { acrossWorkspaces, createDatabases, type Databases } from '../db/index';
 import { migrationStatus } from '../db/migrate';
+import { parseDatabaseUrl, SESSION_LOCK_WAIT_SECONDS, SESSION_SQL_MODE } from '../db/pool';
 import { checkMediaListenerReachable } from '../media/reachability';
-import type { DB } from '../db/types';
+import { SCHEMA_FOREIGN_KEYS, TENANT_TABLES, TENANT_WORKSPACE_KEYS, type DB } from '../db/types';
 import { keyIdFor, decodeKek } from '../vault/index';
 import { isMainModule } from './is-main';
 
 const GB = 1024 ** 3;
 
-/** Tables that must have row-level security enabled. */
-export const RLS_TABLES = [
-  'workspace',
-  'member',
-  'credential',
-  'app_credential',
-  'channel',
-  'piece',
-  'variant',
-  'delivery',
-  'delivery_state_change',
-  'part',
-  'attempt',
-  'asset',
-  'rendition',
-  'piece_asset',
-  'part_asset',
-  'event',
-  'notification',
-  'engine_timer',
-  'engine_job',
-  'oauth_state',
-] as const;
+export interface GuardTrigger {
+  readonly name: string;
+  readonly table: string;
+  readonly timing: 'BEFORE' | 'AFTER';
+  readonly event: 'INSERT' | 'UPDATE' | 'DELETE';
+  /** sha256 of the trigger's body (BEGIN … END) as the migrations define it, see `triggerBodyHash`. */
+  readonly body: string;
+}
+
+/**
+ * The triggers that enforce what the engine relies on (engine.md §8, ADR 0004): the single owner,
+ * the part and attempt ledger guards, and the append-only logs. With one database user nothing
+ * stops a trigger from being dropped or replaced by hand, so the doctor checks each one: that it
+ * exists, on its table, at its moment, and that its body is the one the migrations define (a
+ * trigger of the right name that does nothing must not pass).
+ *
+ * A test compares the hashes with the migration files and with a freshly migrated database. A
+ * migration that changes a trigger changes its hash here.
+ */
+export const GUARD_TRIGGERS: readonly GuardTrigger[] = [
+  { name: 'user_first_only', table: 'user', timing: 'AFTER', event: 'INSERT', body: 'afd7100e96ee257dad1c8534511fab06dd46a445a1b29633e8a0fb93650488c6' },
+  { name: 'part_guard', table: 'part', timing: 'BEFORE', event: 'UPDATE', body: '0c87770f7bf3206bd3cb9e39d09381a1fb7d993e872713974d435b2e2883b9f9' },
+  { name: 'attempt_guard_insert', table: 'attempt', timing: 'BEFORE', event: 'INSERT', body: 'cc73d09f566523b689726f49eafbbfcef97f6b6cfbe71d1bd025bf2f890c3156' },
+  { name: 'attempt_guard_update', table: 'attempt', timing: 'BEFORE', event: 'UPDATE', body: 'd7925d40a0f101423c10907b39e28cbd961fdd4846ecd6e622f69b15827281c3' },
+  { name: 'attempt_no_delete', table: 'attempt', timing: 'BEFORE', event: 'DELETE', body: '8913aafcf7f7f81de66dcd452b07234fb07413b39ddd013362563c635738c0b6' },
+  { name: 'delivery_state_change_no_update', table: 'delivery_state_change', timing: 'BEFORE', event: 'UPDATE', body: 'a2144edd7cacdd0a4fbaca4a9d4260448f6a09f6a0adc180f76d1d9433e712e6' },
+  { name: 'delivery_state_change_no_delete', table: 'delivery_state_change', timing: 'BEFORE', event: 'DELETE', body: '740a392f49bb05b62bff7f4fa421b196a55ba35b4da73b7f28ee2582a655d007' },
+  { name: 'event_no_update', table: 'event', timing: 'BEFORE', event: 'UPDATE', body: '063364d8b596c40da70168c27dc3b832ca5de2a208d785c739c945739421aa82' },
+  { name: 'event_no_delete', table: 'event', timing: 'BEFORE', event: 'DELETE', body: '86c6ca0070437602284ab0a6f92269b1317dbf4fa32f2ae867d40c4b76f3c71f' },
+];
+
+/** The names of GUARD_TRIGGERS. */
+export const REQUIRED_TRIGGERS: readonly string[] = GUARD_TRIGGERS.map((t) => t.name);
+
+/**
+ * sha256 of a trigger body with every run of white space made one blank, so that line endings
+ * and indentation do not count. `body` is what information_schema.triggers.action_statement
+ * holds: the text from BEGIN to END.
+ */
+export function triggerBodyHash(body: string): string {
+  return createHash('sha256').update(body.replace(/\s+/g, ' ').trim()).digest('hex');
+}
+
+/** Oldest MariaDB the SQL in this app runs on (INSERT … RETURNING, SKIP LOCKED, JSON, CHECK). */
+const MIN_MARIADB: readonly [number, number] = [10, 6];
+
+/** `11.8.9-MariaDB-log` -> [11, 8]; null when the server is not MariaDB. */
+export function mariadbVersion(versionText: string): [number, number] | null {
+  if (!/mariadb/i.test(versionText)) return null;
+  const m = /(\d+)\.(\d+)\.\d+-MariaDB/i.exec(versionText) ?? /^(\d+)\.(\d+)/.exec(versionText);
+  return m?.[1] && m[2] ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** What a login may do to the schema of one database, read from its grants. */
+export interface LoginRights {
+  /** DROP on the database or on a table of it (or on everything). */
+  drop: boolean;
+  /** ALTER on the database or on a table of it. */
+  alter: boolean;
+  /** TRIGGER on the database or on a table of it: add and remove triggers. */
+  trigger: boolean;
+  /** Which of SELECT, INSERT, UPDATE and DELETE the login does not have on the whole database. */
+  missing: string[];
+  /** The login also holds roles; their rights are not in its own grants. */
+  roles: boolean;
+}
+
+/**
+ * A line of SHOW GRANTS cut before `IDENTIFIED` (the password hash follows it) and before the
+ * account (` TO user@host`): what is left names privileges and the object, nothing else.
+ */
+export function maskGrant(line: string): string {
+  const cut = line.search(/\sIDENTIFIED\b/i);
+  const kept = cut === -1 ? line : line.slice(0, cut);
+  const to = kept.search(/\sTO\s/i);
+  return (to === -1 ? kept : kept.slice(0, to)).trim();
+}
+
+/** `_` and `%` are wildcards in the database part of a grant; `\_` and `\%` are the characters. */
+function grantCoversDatabase(pattern: string, database: string): boolean {
+  if (pattern === '*') return true;
+  let re = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i] as string;
+    if (ch === '\\' && i + 1 < pattern.length) re += (pattern[++i] as string).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    else if (ch === '%') re += '.*';
+    else if (ch === '_') re += '.';
+    else re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  // Database names compare without case on some servers: when in doubt, the grant applies.
+  return new RegExp(`^${re}$`, 'i').test(database);
+}
+
+/**
+ * Reads what a login may do to `database` out of its SHOW GRANTS lines. Every line is masked
+ * first (`maskGrant`), so neither a password hash nor the account is ever looked at.
+ */
+export function loginRights(grants: readonly string[], database: string): LoginRights {
+  const rights: LoginRights = { drop: false, alter: false, trigger: false, missing: [], roles: false };
+  const whole = new Set<string>();
+  for (const line of grants) {
+    const grant = maskGrant(line);
+    const m = /^GRANT\s+(.+?)\s+ON\s+(?:(TABLE|FUNCTION|PROCEDURE|PACKAGE(?:\s+BODY)?)\s+)?(\S.*)$/i.exec(grant);
+    if (!m) {
+      // `GRANT role TO account` has no ON: a role, whose own grants are not shown here.
+      if (/^GRANT\s/i.test(grant)) rights.roles = true;
+      continue;
+    }
+    if (m[2] && !/^TABLE$/i.test(m[2])) continue; // rights on a routine
+    const object = /^(\*|`(?:[^`]|``)*`)\.(\*|`(?:[^`]|``)*`)$/.exec((m[3] as string).trim());
+    if (!object) continue;
+    const databasePart = (object[1] as string) === '*' ? '*' : (object[1] as string).slice(1, -1).replace(/``/g, '`');
+    if (!grantCoversDatabase(databasePart, database)) continue;
+    const onWholeDatabase = object[2] === '*';
+    // Privileges, without their column lists: `SELECT (a, b), INSERT` -> SELECT, INSERT.
+    const privileges = (m[1] as string)
+      .replace(/\([^)]*\)/g, '')
+      .split(',')
+      .map((x) => x.trim().replace(/\s+/g, ' ').toUpperCase())
+      .filter((x) => x !== '');
+    for (const privilege of privileges) {
+      const all = privilege === 'ALL PRIVILEGES' || privilege === 'ALL';
+      if (all || privilege === 'DROP') rights.drop = true;
+      if (all || privilege === 'ALTER') rights.alter = true;
+      if (all || privilege === 'TRIGGER') rights.trigger = true;
+      if (onWholeDatabase) {
+        if (all) for (const needed of RUNTIME_PRIVILEGES) whole.add(needed);
+        else whole.add(privilege);
+      }
+    }
+  }
+  rights.missing = RUNTIME_PRIVILEGES.filter((needed) => !whole.has(needed));
+  return rights;
+}
+
+/** What the restricted login of the running app needs on the database, and all it should have. */
+export const RUNTIME_PRIVILEGES: readonly string[] = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'];
 
 export interface DoctorDeps {
   config: Config;
   /**
-   * Database for the read-only checks (version, roles, RLS flags: catalog reads any role may do).
-   * The CLI passes the owner role; GET /api/doctor passes the app role (request handlers never use
-   * the owner or worker roles).
+   * The database handle of the running app: the login the app connects with (APP_DATABASE_URL
+   * when it is set, else DATABASE_URL). Version, session settings and the login's own grants are
+   * read through it.
    */
   db: Kysely<DB>;
-  /** Runtime-role database (to prove the app role can connect). */
-  appDb?: Kysely<DB>;
-  /** Connection string used to read the migration ledger (default DATABASE_URL). */
-  migrationsUrl?: string;
-  /** How many YouTube app credentials exist (default: a count through `db`). */
+  /**
+   * A handle on the login that owns the tables (DATABASE_URL), for the checks of the schema
+   * itself: the migration ledger, the guard triggers and the tenancy keys. A login without the
+   * TRIGGER right is not shown any trigger, so a restricted login cannot make that check.
+   * Default: `db` when there is one login; with a second login the doctor opens DATABASE_URL
+   * itself for these checks and closes it again.
+   */
+  schemaDb?: Kysely<DB>;
+  /**
+   * How many YouTube app credentials exist. GET /api/doctor passes a count for the signed-in
+   * workspace; the default (command line only) counts the whole install.
+   */
   countYoutubeApps?: () => Promise<number>;
   fetch?: typeof fetch;
   /** Skip network checks (tests). */
@@ -93,6 +216,57 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorResponse> {
   const { config } = deps;
   const f = deps.fetch ?? fetch;
   const checks: DoctorCheck[] = [];
+  // One login (the default): every check runs on `db`. Two logins: the schema checks run on the
+  // owning login, opened here for the length of this call unless the caller handed one in.
+  const twoLogins = config.APP_DATABASE_URL !== undefined && config.APP_DATABASE_URL !== config.DATABASE_URL;
+  let opened: Databases | undefined;
+  let schemaDb = deps.schemaDb ?? deps.db;
+  if (!deps.schemaDb && twoLogins) {
+    opened = createDatabases(config.DATABASE_URL, { max: 1 });
+    schemaDb = opened.app;
+  }
+  try {
+    return await runChecks(deps, checks, f, schemaDb, twoLogins);
+  } finally {
+    await opened?.destroy().catch(() => undefined);
+  }
+}
+
+/**
+ * The running app's login, as information: which of the two forms is configured, and whether
+ * that login could drop or alter tables or change triggers. Nothing of the grants themselves is
+ * printed (they hold the account and a password hash).
+ */
+async function loginNote(db: Kysely<DB>, twoLogins: boolean): Promise<{ text: string; concern: boolean }> {
+  const which = twoLogins ? 'The running app uses APP_DATABASE_URL, a second login' : 'The running app uses DATABASE_URL (one login, the default)';
+  let rights: LoginRights;
+  try {
+    const database = (await timed(sql<{ db: string | null }>`select database() as db`.execute(db), 5000)).rows[0]?.db ?? '';
+    const grants = await timed(sql<Record<string, unknown>>`show grants`.execute(db), 5000);
+    // One column per row, named after the account: only its value is read.
+    rights = loginRights(grants.rows.map((row) => String(Object.values(row)[0] ?? '')), database);
+  } catch {
+    // The driver's own words could name the account: not repeated here.
+    return { text: `${which}; its rights could not be read.`, concern: false };
+  }
+  const can = [rights.drop ? 'DROP' : '', rights.alter ? 'ALTER' : '', rights.trigger ? 'change triggers' : ''].filter((x) => x !== '');
+  const roles = rights.roles ? ' It also holds roles, whose rights are not counted here.' : '';
+  if (!twoLogins) {
+    return {
+      text: `${which}. It ${can.length ? `can ${can.join(', ')}` : 'cannot DROP, ALTER or change triggers'}, as the login that owns the tables. Optional: APP_DATABASE_URL takes a second login with only ${RUNTIME_PRIVILEGES.join(', ')}.${roles}`,
+      concern: false,
+    };
+  }
+  const lacks = rights.missing.length ? ` It does not have ${rights.missing.join(', ')} on the whole database; the app needs ${RUNTIME_PRIVILEGES.join(', ')}.` : '';
+  if (can.length === 0) return { text: `${which}. It cannot DROP, ALTER or change triggers.${lacks}${roles}`, concern: rights.missing.length > 0 };
+  return {
+    text: `${which}, but it can still ${can.join(', ')}. Give it only ${RUNTIME_PRIVILEGES.join(', ')} on the database, or leave APP_DATABASE_URL empty.${lacks}${roles}`,
+    concern: true,
+  };
+}
+
+async function runChecks(deps: DoctorDeps, checks: DoctorCheck[], f: typeof fetch, schemaDb: Kysely<DB>, twoLogins: boolean): Promise<DoctorResponse> {
+  const { config } = deps;
 
   // Node
   const nodeV = process.versions.node;
@@ -100,45 +274,214 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorResponse> {
 
   // Database
   let dbOk = false;
+  let version: [number, number] | null = null;
   try {
-    const r = await timed(sql<{ v: string }>`select current_setting('server_version') as v`.execute(deps.db), 5000);
+    const r = await timed(sql<{ v: string }>`select version() as v`.execute(deps.db), 5000);
     dbOk = true;
-    checks.push(check('db', 'Database reachable', 'pass', `PostgreSQL ${r.rows[0]?.v ?? '?'}`));
+    const text = r.rows[0]?.v ?? '?';
+    version = mariadbVersion(text);
+    // Host, user and database as the app understood its database URL (never the password): a
+    // password with an unencoded # or @ shows up here as a wrong host or user.
+    const t = parseDatabaseUrl(twoLogins && config.APP_DATABASE_URL ? config.APP_DATABASE_URL : config.DATABASE_URL);
+    const where = `${t.user}@${t.host}:${t.port}/${t.database}`;
+    const login = await loginNote(deps.db, twoLogins);
+    const oldEnough = version !== null && (version[0] > MIN_MARIADB[0] || (version[0] === MIN_MARIADB[0] && version[1] >= MIN_MARIADB[1]));
+    checks.push(
+      check(
+        'db',
+        'Database reachable',
+        // The login is information: it never fails the check, and only a second login that is
+        // not restricted (or lacks what the app needs) is worth a warning.
+        oldEnough ? (login.concern ? 'warn' : 'pass') : 'fail',
+        oldEnough ? `MariaDB ${text} (${where}). ${login.text}` : `${text} (${where}): Cloudy needs MariaDB ${MIN_MARIADB[0]}.${MIN_MARIADB[1]} or later.`,
+      ),
+    );
   } catch (err) {
     checks.push(check('db', 'Database reachable', 'fail', `${err instanceof Error ? err.message : String(err)}. Run npm run db:start.`));
   }
 
   if (dbOk) {
     try {
-      const s = await migrationStatus(deps.migrationsUrl ?? config.DATABASE_URL);
-      const bad = s.pending.length + s.changed.length + s.missing.length;
+      const s = await timed(migrationStatus(schemaDb), 5000);
+      const bad = s.pending.length + s.changed.length + s.missing.length + s.partial.length;
+      const half = s.partial.map((p) => `${p.file ?? p.version} stopped after ${p.statementsDone} of ${p.statementsTotal} statements`).join('; ');
       checks.push(
-        check('migrations', 'Migrations current', bad === 0 ? 'pass' : 'fail', bad === 0 ? `${s.applied.length} applied` : `${s.pending.length} pending, ${s.changed.length} changed. Run npm run migrate.`),
+        check(
+          'migrations',
+          'Migrations current',
+          bad === 0 ? 'pass' : 'fail',
+          bad === 0
+            ? `${s.applied.length} applied`
+            : `${s.pending.length} pending, ${s.changed.length} changed, ${s.missing.length} missing${half ? `, half applied: ${half}` : ''}. ${
+                s.changed.length || s.missing.length ? 'Put the migration files back as they were applied (never edit or delete an applied migration).' : 'Run npm run migrate.'
+              }`,
+        ),
       );
     } catch (err) {
       checks.push(check('migrations', 'Migrations current', 'fail', err instanceof Error ? err.message : String(err)));
     }
 
+    // Session settings: what db/pool.ts sets on every connection, read back from one of them.
     try {
-      const roles = await sql<{ rolname: string; rolsuper: boolean; rolbypassrls: boolean }>`
-        select rolname, rolsuper, rolbypassrls from pg_roles where rolname in ('cloudclipp_app', 'cloudclipp_worker')`.execute(deps.db);
-      const app = roles.rows.find((r) => r.rolname === 'cloudclipp_app');
-      const worker = roles.rows.find((r) => r.rolname === 'cloudclipp_worker');
-      const tables = await sql<{ relname: string; relrowsecurity: boolean }>`
-        select c.relname, c.relrowsecurity from pg_class c join pg_namespace n on n.oid = c.relnamespace
-        where n.nspname = 'public' and c.relkind = 'r'`.execute(deps.db);
-      const withoutRls = RLS_TABLES.filter((t) => !tables.rows.find((r) => r.relname === t)?.relrowsecurity);
+      // The isolation variable was renamed in MariaDB 11.1.
+      const isolation = version && (version[0] > 11 || (version[0] === 11 && version[1] >= 1)) ? sql.raw('@@session.transaction_isolation') : sql.raw('@@session.tx_isolation');
+      const r = await timed(
+        sql<{ tz: string; iso: string; mode: string; lock_wait: number; coll: string; idle: number; json: unknown }>`
+          select @@session.time_zone as tz, ${isolation} as iso, @@session.sql_mode as mode,
+                 @@session.innodb_lock_wait_timeout as lock_wait, @@collation_connection as coll, @@session.wait_timeout as idle,
+                 json_object('probe', 1) as json`.execute(deps.db),
+        5000,
+      );
+      const row = r.rows[0];
       const problems: string[] = [];
-      if (!app || app.rolsuper || app.rolbypassrls) problems.push('cloudclipp_app must exist without superuser/BYPASSRLS');
-      if (!worker || worker.rolsuper || !worker.rolbypassrls) problems.push('cloudclipp_worker must exist with BYPASSRLS and without superuser');
-      if (withoutRls.length) problems.push(`RLS off on: ${withoutRls.join(', ')}`);
-      if (deps.appDb) {
-        const who = await timed(sql<{ u: string }>`select current_user as u`.execute(deps.appDb), 5000);
-        if (who.rows[0]?.u !== 'cloudclipp_app') problems.push(`APP_DATABASE_URL connects as ${who.rows[0]?.u ?? '?'}, expected cloudclipp_app`);
+      if (!row) problems.push('the server returned no settings');
+      else {
+        if (row.tz !== '+00:00') problems.push(`time zone is ${row.tz}, expected +00:00`);
+        if (row.iso !== 'READ-COMMITTED') problems.push(`isolation is ${row.iso}, expected READ-COMMITTED`);
+        const modes = new Set(String(row.mode).split(','));
+        const missingModes = SESSION_SQL_MODE.split(',').filter((m) => !modes.has(m));
+        if (missingModes.length) problems.push(`sql_mode lacks ${missingModes.join(', ')}`);
+        if (Number(row.lock_wait) !== SESSION_LOCK_WAIT_SECONDS) problems.push(`lock wait is ${row.lock_wait} s, expected ${SESSION_LOCK_WAIT_SECONDS} s`);
+        if (row.coll !== 'utf8mb4_bin') problems.push(`connection collation is ${row.coll}, expected utf8mb4_bin`);
+        // The driver parses JSON only when the server marks the value as JSON (MariaDB's extended
+        // column metadata). Without that every JSON column would arrive as text.
+        if (typeof row.json !== 'object' || row.json === null) problems.push('JSON values arrive as text, not parsed (the server does not send JSON column metadata)');
+        // The pool keeps a free connection for 8 s; the server must not close it sooner.
+        if (Number(row.idle) < 10) problems.push(`the server closes idle connections after ${row.idle} s, sooner than the pool expects (10 s or more)`);
       }
-      checks.push(check('rls', 'Roles and row-level security', problems.length ? 'fail' : 'pass', problems.length ? problems.join('; ') : `${RLS_TABLES.length} tables protected`));
+      checks.push(
+        check(
+          'db_session',
+          'Database session settings',
+          problems.length ? 'fail' : 'pass',
+          problems.length ? problems.join('; ') : `UTC, READ COMMITTED, strict sql_mode, ${SESSION_LOCK_WAIT_SECONDS} s lock wait; the server closes idle connections after ${row?.idle ?? '?'} s`,
+        ),
+      );
     } catch (err) {
-      checks.push(check('rls', 'Roles and row-level security', 'fail', err instanceof Error ? err.message : String(err)));
+      checks.push(check('db_session', 'Database session settings', 'fail', err instanceof Error ? err.message : String(err)));
+    }
+
+    // Guard triggers: present, where they belong, and with the body the migrations define.
+    try {
+      const r = await timed(
+        sql<{ name: string; tbl: string; timing: string; event: string; body: string }>`
+          select trigger_name as name, event_object_table as tbl, action_timing as timing, event_manipulation as event, action_statement as body
+          from information_schema.triggers where trigger_schema = database()`.execute(schemaDb),
+        5000,
+      );
+      const present = new Map(r.rows.map((x) => [x.name, x]));
+      const missing: string[] = [];
+      const wrong: string[] = [];
+      for (const t of GUARD_TRIGGERS) {
+        const found = present.get(t.name);
+        if (!found) missing.push(t.name);
+        else if (found.tbl !== t.table || found.timing !== t.timing || found.event !== t.event) {
+          wrong.push(`${t.name} is ${found.timing} ${found.event} on ${found.tbl}, expected ${t.timing} ${t.event} on ${t.table}`);
+        } else if (triggerBodyHash(String(found.body)) !== t.body) wrong.push(`${t.name} does not do what the migrations define (its body was changed)`);
+      }
+      const problems: string[] = [];
+      if (missing.length) problems.push(`missing: ${missing.join(', ')}`);
+      if (wrong.length) problems.push(`changed: ${wrong.join('; ')}`);
+      checks.push(
+        check(
+          'db_guards',
+          'Ledger and single-owner triggers',
+          problems.length ? 'fail' : 'pass',
+          problems.length ? `${problems.join('. ')}. Run npm run migrate; if they were dropped or changed by hand, restore the database from a backup.` : `${GUARD_TRIGGERS.length} triggers present and unchanged`,
+        ),
+      );
+    } catch (err) {
+      checks.push(check('db_guards', 'Ledger and single-owner triggers', 'fail', err instanceof Error ? err.message : String(err)));
+    }
+
+    // Tenancy keys: there is no row-level security on MariaDB. What keeps a row from pointing into
+    // another workspace is a composite foreign key onto the parent's unique (workspace_id, id) key.
+    // Both are checked by name: every foreign key of the schema and each table's workspace key.
+    try {
+      const withColumn = await timed(
+        sql<{ name: string }>`select table_name as name from information_schema.columns where table_schema = database() and column_name = 'workspace_id'`.execute(schemaDb),
+        5000,
+      );
+      const unique = await timed(
+        sql<{ tbl: string; name: string; columns: string }>`
+          select table_name as tbl, index_name as name, group_concat(column_name order by seq_in_index) as columns
+          from information_schema.statistics
+          where table_schema = database() and non_unique = 0
+          group by table_name, index_name`.execute(schemaDb),
+        5000,
+      );
+      const foreign = await timed(
+        sql<{ name: string; tbl: string; parent: string; columns: string; parent_columns: string; on_delete: string }>`
+          select k.constraint_name as name, k.table_name as tbl, k.referenced_table_name as parent,
+                 group_concat(k.column_name order by k.ordinal_position) as columns,
+                 group_concat(k.referenced_column_name order by k.ordinal_position) as parent_columns,
+                 max(r.delete_rule) as on_delete
+          from information_schema.key_column_usage k
+          join information_schema.referential_constraints r
+            on r.constraint_schema = k.constraint_schema and r.constraint_name = k.constraint_name and r.table_name = k.table_name
+          where k.table_schema = database() and r.constraint_schema = database() and k.referenced_table_name is not null
+          group by k.constraint_name, k.table_name, k.referenced_table_name`.execute(schemaDb),
+        5000,
+      );
+      const format = await timed(
+        sql<{ name: string; engine: string | null; coll: string | null }>`
+          select table_name as name, engine as engine, table_collation as coll from information_schema.tables
+          where table_schema = database() and table_type = 'BASE TABLE'`.execute(schemaDb),
+        5000,
+      );
+      const hasColumn = new Set(withColumn.rows.map((x) => x.name));
+      const problems: string[] = [];
+      const absent = TENANT_TABLES.filter((t) => !hasColumn.has(t));
+      if (absent.length) problems.push(`no workspace_id column on: ${absent.join(', ')}`);
+
+      // The key the composite foreign keys point at: exactly this one, not any key that starts with workspace_id.
+      const uniqueKeys = new Set(unique.rows.map((u) => `${u.tbl}:${u.columns}`));
+      const tenant = new Set<string>(TENANT_TABLES);
+      const unkeyed = [...hasColumn]
+        .filter((t) => {
+          const key = tenant.has(t) ? TENANT_WORKSPACE_KEYS[t as keyof typeof TENANT_WORKSPACE_KEYS] : undefined;
+          return !uniqueKeys.has(`${t}:${key ? key.columns : 'workspace_id,id'}`);
+        })
+        .sort();
+      if (unkeyed.length) {
+        problems.push(`no unique key on exactly (workspace_id, id) on: ${unkeyed.map((t) => (tenant.has(t) ? `${t} (${TENANT_WORKSPACE_KEYS[t as keyof typeof TENANT_WORKSPACE_KEYS].name})` : t)).join(', ')}`);
+      }
+
+      const found = new Map(foreign.rows.map((f) => [`${f.tbl}.${f.name}`, f]));
+      const lost: string[] = [];
+      const altered: string[] = [];
+      for (const [name, tbl, columns, parent, parentColumns, onDelete] of SCHEMA_FOREIGN_KEYS) {
+        const fk = found.get(`${tbl}.${name}`);
+        if (!fk) lost.push(name);
+        else if (fk.columns !== columns || fk.parent !== parent || fk.parent_columns !== parentColumns || fk.on_delete !== onDelete) {
+          altered.push(`${name} is (${fk.columns}) -> ${fk.parent} (${fk.parent_columns}) on delete ${fk.on_delete.toLowerCase()}, expected (${columns}) -> ${parent} (${parentColumns}) on delete ${onDelete.toLowerCase()}`);
+        }
+      }
+      if (lost.length) problems.push(`missing foreign keys: ${lost.join(', ')}`);
+      if (altered.length) problems.push(`changed foreign keys: ${altered.join('; ')}`);
+      // A reference between two tenant tables that does not carry the workspace, whoever added it.
+      const loose = foreign.rows
+        .filter((f) => tenant.has(f.tbl) && tenant.has(f.parent) && !(f.columns.startsWith('workspace_id,') && f.parent_columns.startsWith('workspace_id,')))
+        .map((f) => f.name)
+        .sort();
+      if (loose.length) problems.push(`foreign keys between tenant tables that do not start with workspace_id on both sides: ${loose.join(', ')}`);
+
+      const unlisted = [...hasColumn].filter((t) => !tenant.has(t)).sort();
+      if (unlisted.length) problems.push(`tables with workspace_id that the app does not know: ${unlisted.join(', ')}`);
+      const wrongFormat = format.rows.filter((x) => x.engine !== 'InnoDB' || x.coll !== 'utf8mb4_bin').map((x) => x.name).sort();
+      if (wrongFormat.length) problems.push(`not InnoDB with utf8mb4_bin: ${wrongFormat.join(', ')}`);
+      checks.push(
+        check(
+          'db_tenancy',
+          'Workspace keys on tenant tables',
+          problems.length ? 'fail' : 'pass',
+          problems.length
+            ? `${problems.join('; ')}. Run npm run migrate; if keys were dropped by hand, restore the database from a backup.`
+            : `${TENANT_TABLES.length} tenant tables keyed by workspace, ${SCHEMA_FOREIGN_KEYS.length} foreign keys in place`,
+        ),
+      );
+    } catch (err) {
+      checks.push(check('db_tenancy', 'Workspace keys on tenant tables', 'fail', err instanceof Error ? err.message : String(err)));
     }
   }
 
@@ -200,7 +543,13 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorResponse> {
     try {
       const n = deps.countYoutubeApps
         ? await deps.countYoutubeApps()
-        : ((await sql<{ n: number }>`select count(*)::int as n from app_credential where platform = 'youtube'`.execute(deps.db)).rows[0]?.n ?? 0);
+        : Number(
+            (
+              await acrossWorkspaces({ reason: 'doctor on the command line: counts the YouTube app credentials of the whole install (one owner)', tables: ['app_credential'] }, () =>
+                sql<{ n: number }>`select count(*) as n from app_credential where platform = 'youtube'`.execute(deps.db),
+              )
+            ).rows[0]?.n ?? 0,
+          );
       checks.push(
         check('youtube_app', 'YouTube app credential', n > 0 ? 'pass' : 'warn', n > 0 ? 'saved' : 'not set: add your Google client in Settings → Platform apps to connect YouTube.'),
       );
@@ -255,9 +604,11 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorResponse> {
 
 async function main(): Promise<void> {
   const config = loadConfigOrExit();
-  const dbs = createDatabases({ ownerUrl: config.DATABASE_URL, appUrl: config.APP_DATABASE_URL, workerUrl: config.WORKER_DATABASE_URL });
+  // The login the running app would use; with a second login the doctor opens DATABASE_URL
+  // itself for the schema checks.
+  const dbs = createDatabases(config.runtimeDatabaseUrl, { max: 2 });
   try {
-    const res = await runDoctor({ config, db: dbs.owner, appDb: dbs.app });
+    const res = await runDoctor({ config, db: dbs.app });
     const icon = { pass: 'PASS', warn: 'WARN', fail: 'FAIL' } as const;
     for (const c of res.checks) console.log(`${icon[c.status]}  ${c.label}: ${c.detail}`);
     console.log(`\n${res.summary.pass} pass, ${res.summary.warn} warn, ${res.summary.fail} fail`);

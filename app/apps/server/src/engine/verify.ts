@@ -15,7 +15,7 @@ import { emitEvent } from '../events/index';
 import { addSeconds, backoffSeconds } from './config';
 import type { EngineCore } from './core';
 import { engineCtx } from './ctx';
-import type { EngineTimerRow } from './db';
+import { engineTx, type EngineTimerRow } from './db';
 import { rethrowCrash } from './hooks';
 import { loadBundle, partIsLive, type DeliveryBundle } from './load';
 import { cleanMessage, cleanPermalink } from './progress';
@@ -24,6 +24,8 @@ import { lockDelivery, transition } from './transition';
 
 export interface VerifyJob {
   deliveryId: string;
+  /** The delivery's workspace (the timer row carries it): every statement names it. */
+  workspaceId: string;
   timerId?: string;
   /** Claim token of the timer firing (from the dispatcher). */
   claim?: string;
@@ -34,12 +36,13 @@ export async function runVerify(core: EngineCore, job: VerifyJob): Promise<void>
   const timer = await core.db
     .selectFrom('engine_timer')
     .selectAll()
+    .where('workspace_id', '=', job.workspaceId)
     .where('delivery_id', '=', job.deliveryId)
     .where('kind', '=', 'verify')
     .$if(job.timerId !== undefined, (q) => q.where('id', '=', job.timerId as string))
     .executeTakeFirst();
   if (!timer || !claimMatches(timer, job.claim)) return;
-  const b = await loadBundle(core, job.deliveryId);
+  const b = await loadBundle(core, job.workspaceId, job.deliveryId);
   if (!b) return;
   if (payloadString(timer.payload, 'mode') === 'native') await verifyNative(core, b, timer, log);
   else await verifyPublished(core, b, timer, log);
@@ -60,7 +63,7 @@ async function verifyNative(core: EngineCore, b: DeliveryBundle, timer: EngineTi
   const now = core.now();
   const root = b.parts[0];
   if (b.delivery.state !== 'ready' || !b.delivery.platform_scheduled || !root || !partIsLive(root)) {
-    await clearTimer(core.db, b.delivery.id, 'verify', timer.id);
+    await clearTimer(core.db, b.delivery.workspace_id, b.delivery.id, 'verify', timer.id);
     return;
   }
   const platformId = root.row.platform_id ?? root.attempts.find((a) => a.platform_id)?.platform_id ?? null;
@@ -84,16 +87,17 @@ async function verifyNative(core: EngineCore, b: DeliveryBundle, timer: EngineTi
       return;
     }
   }
-  await core.db.transaction().execute(async (trx) => {
+  // Database work only (the platform read is done): run again after a lost deadlock or lock wait.
+  await engineTx(core.db, async (trx) => {
     const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
     if (!d || d.state !== 'ready') return;
-    await clearTimer(trx, d.id, 'verify', timer.id);
+    await clearTimer(trx, d.workspace_id, d.id, 'verify', timer.id);
     await transition(trx, { delivery: d, to: 'publishing', trigger: 'claim_commit', actor: 'engine', reason: 'Due: confirming the post the platform scheduled.', anyPartLive: true, at: now, event: null });
     if (r.status === 'live') {
       const link = cleanPermalink(r.permalink);
       if (link && !root.row.permalink) {
-        await trx.updateTable('part').set({ permalink: link }).where('id', '=', root.row.id).execute();
-        await trx.updateTable('attempt').set({ permalink: link }).where('part_id', '=', root.row.id).where('outcome', 'in', ['accepted', 'reconciled_found']).where('permalink', 'is', null).execute();
+        await trx.updateTable('part').set({ permalink: link }).where('workspace_id', '=', d.workspace_id).where('id', '=', root.row.id).execute();
+        await trx.updateTable('attempt').set({ permalink: link }).where('workspace_id', '=', d.workspace_id).where('part_id', '=', root.row.id).where('outcome', 'in', ['accepted', 'reconciled_found']).where('permalink', 'is', null).execute();
       }
       await transition(trx, {
         delivery: d,
@@ -133,9 +137,9 @@ async function verifyPublished(core: EngineCore, b: DeliveryBundle, timer: Engin
   const d0 = b.delivery;
   if ((d0.state !== 'published' && d0.state !== 'partially_published') || !b.connector.verify) {
     if (!b.connector.verify && d0.state === 'published' && d0.verification === 'pending') {
-      await core.db.updateTable('delivery').set({ verification: 'unverifiable' }).where('id', '=', d0.id).execute();
+      await core.db.updateTable('delivery').set({ verification: 'unverifiable' }).where('workspace_id', '=', d0.workspace_id).where('id', '=', d0.id).execute();
     }
-    await clearTimer(core.db, d0.id, 'verify', timer.id);
+    await clearTimer(core.db, d0.workspace_id, d0.id, 'verify', timer.id);
     return;
   }
   const index = payloadNumber(timer.payload, 'index');
@@ -164,18 +168,19 @@ async function verifyPublished(core: EngineCore, b: DeliveryBundle, timer: Engin
   const delays = b.connector.manifest.verifyDelays.length ? b.connector.manifest.verifyDelays : core.opts.defaultVerifyDelaysSeconds;
   const baseRaw = payloadString(timer.payload, 'base');
   const base = baseRaw ? new Date(baseRaw) : (d0.published_at ?? now);
-  await core.db.transaction().execute(async (trx) => {
+  // Database work only (the platform reads are done): run again after a lost deadlock or lock wait.
+  await engineTx(core.db, async (trx) => {
     const d = await lockDelivery(trx, d0.id, d0.workspace_id);
     if (!d) return;
     for (const x of results) {
       if (x.r.status === 'live' && cleanPermalink(x.r.permalink)) {
-        await trx.updateTable('part').set({ permalink: cleanPermalink(x.r.permalink) }).where('id', '=', x.partId).where('permalink', 'is', null).execute();
-        await trx.updateTable('attempt').set({ permalink: cleanPermalink(x.r.permalink) }).where('part_id', '=', x.partId).where('outcome', 'in', ['accepted', 'reconciled_found']).where('permalink', 'is', null).execute();
+        await trx.updateTable('part').set({ permalink: cleanPermalink(x.r.permalink) }).where('workspace_id', '=', d.workspace_id).where('id', '=', x.partId).where('permalink', 'is', null).execute();
+        await trx.updateTable('attempt').set({ permalink: cleanPermalink(x.r.permalink) }).where('workspace_id', '=', d.workspace_id).where('part_id', '=', x.partId).where('outcome', 'in', ['accepted', 'reconciled_found']).where('permalink', 'is', null).execute();
       }
     }
     if (missing.length) {
       if (d.verification !== 'vanished') {
-        await trx.updateTable('delivery').set({ verification: 'vanished' }).where('id', '=', d.id).execute();
+        await trx.updateTable('delivery').set({ verification: 'vanished' }).where('workspace_id', '=', d.workspace_id).where('id', '=', d.id).execute();
         const first = missing[0];
         await emitEvent(trx as unknown as Trx, {
           type: 'delivery.vanished',
@@ -193,7 +198,7 @@ async function verifyPublished(core: EngineCore, b: DeliveryBundle, timer: Engin
         });
       }
     } else if (!waiting.length && d.verification === 'pending') {
-      await trx.updateTable('delivery').set({ verification: 'verified' }).where('id', '=', d.id).execute();
+      await trx.updateTable('delivery').set({ verification: 'verified' }).where('workspace_id', '=', d.workspace_id).where('id', '=', d.id).execute();
       await emitEvent(trx as unknown as Trx, {
         type: 'delivery.verified',
         subjectKind: 'delivery',
@@ -206,7 +211,7 @@ async function verifyPublished(core: EngineCore, b: DeliveryBundle, timer: Engin
     if (next !== undefined && d.verification !== 'vanished' && !missing.length) {
       await setTimer(trx, { workspaceId: d.workspace_id, deliveryId: d.id, kind: 'verify', runAt: addSeconds(base, next), payload: { index: index + 1, mode: 'published', base: base.toISOString(), retries: 0 } });
     } else {
-      await clearTimer(trx, d.id, 'verify', timer.id);
+      await clearTimer(trx, d.workspace_id, d.id, 'verify', timer.id);
     }
   });
 }
