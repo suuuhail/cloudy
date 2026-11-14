@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { sandboxConnector } from '../../src/connectors/sandbox/index';
 import { ConnectorError, type Connector, type CredentialData } from '../../src/connectors/sdk';
 import { getAccessToken, refreshCredential } from '../../src/engine/credentials';
-import { QUEUE_NAMES } from '../../src/engine/queues';
+import { claimTasks, QUEUE_NAMES } from '../../src/engine/queues';
 import { readCredential, tokenSecretSchema } from '../../src/vault/credentials';
 import { useTestDatabase } from '../helpers/db';
 import { captureLogger, createHarness, ownerWorkspace, sandboxChannel, type Harness } from './harness';
@@ -90,11 +90,12 @@ describe('credential refresh', () => {
     const { channel } = await channelWithExpiringToken('proactive-old-token', 30 * 60_000);
     await h.t.dbs.owner.updateTable('credential').set({ refresh_after: new Date(h.clock.t - 1000) }).where('id', '=', channel.credential_id as string).execute();
     await h.engine.tick();
-    const jobs = await h.boss.fetch<Record<string, unknown>>(QUEUE_NAMES.refresh, { batchSize: 10 });
+    // The refresh job is a queue_job row; claiming it takes it out of the queue (there is no "complete").
+    const jobs = await claimTasks<Record<string, unknown>>(h.t.dbs.worker, QUEUE_NAMES.refresh, { limit: 10, now: h.clock.now() });
     expect(jobs).toHaveLength(1);
     expect(Object.keys(jobs[0]?.data ?? {}).sort()).toEqual(['credentialId', 'workspaceId']);
     await h.engine.runJob(QUEUE_NAMES.refresh, jobs[0]?.data as { credentialId: string; workspaceId: string });
-    await h.boss.complete(QUEUE_NAMES.refresh, jobs[0]?.id as string);
+    expect(await h.t.dbs.owner.selectFrom('queue_job').select('id').where('queue', '=', QUEUE_NAMES.refresh).execute()).toEqual([]);
     expect(refreshCalls).toBe(1);
     const cred = await h.t.dbs.owner.selectFrom('credential').select(['expires_at', 'refresh_after']).where('id', '=', channel.credential_id as string).executeTakeFirstOrThrow();
     expect(cred.expires_at?.getTime()).toBeGreaterThan(h.clock.t + 59 * 86_400_000);

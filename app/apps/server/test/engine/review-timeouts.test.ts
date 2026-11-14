@@ -42,7 +42,7 @@ describe('job timeout vs operation deadline', () => {
     expect(reconcileLeaseSeconds(opts, 'container', 1 * GiB)).toBe(opts.timerLeaseSeconds);
   });
 
-  it('every engine queue keeps pg-boss retries off (engine.md §6)', () => {
+  it('every engine queue keeps queue-level retries off (engine.md §6)', () => {
     for (const [name, def] of Object.entries(QUEUE_DEFINITIONS)) expect(def.retryLimit, name).toBe(0);
   });
 });

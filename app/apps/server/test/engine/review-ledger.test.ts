@@ -1,8 +1,9 @@
 /**
  * Regression test from the M1 review: ledger invariants and the job queue (engine.md §6, §8 I6/I9/I10, §11.3, §13.1).
  *
- *  R-QUEUE-0    (control, expected to PASS) every engine job is enqueued with pg-boss retries off and
- *               an ids-only payload.
+ *  R-QUEUE-0    (control, expected to PASS) every engine job is queued with queue retries off and
+ *               an ids-only payload (timer and refresh jobs: queue_job rows; prepare and commit
+ *               jobs: the engine_job rows themselves).
  *  R-I6-1       an `accepted` attempt is recorded without a permalink although the connector
  *               manifest declares `permalink: 'required'` (I6).
  *  R-PARTIAL-1  a multi-part delivery with part 1 live is paused (auth), reconnected -> ready, and the
@@ -19,6 +20,7 @@ import { sandboxConnector } from '../../src/connectors/sandbox/index';
 import { outcomes, type Connector } from '../../src/connectors/sdk';
 import { withWorkspaceOn } from '../../src/db/index';
 import { applyDeliveryAction } from '../../src/engine/actions';
+import { QUEUE_DEFINITIONS } from '../../src/engine/queues';
 import { patchPiece } from '../../src/engine/pieces';
 import { replaceCredentialSecret } from '../../src/vault/credentials';
 import { useTestDatabase } from '../helpers/db';
@@ -41,18 +43,44 @@ describe('review: queue and partial publish', () => {
   it('R-QUEUE-0 (control): engine jobs have retries off and ids-only payloads', async () => {
     const owner = await ownerWorkspace(h.t);
     const ch = await sandboxChannel(h, owner.workspaceId, { idempotency: 'record_key', token: 'queue-check-secret-token' });
-    await newPiece(h, owner, { text: 'queue check', targets: [target(ch)], schedule: { mode: 'now' } });
+    const { deliveryIds } = await newPiece(h, owner, { text: 'queue check', targets: [target(ch)], schedule: { mode: 'now' } });
+    const id = deliveryIds[0] as string;
+    // Prepare and commit jobs are the engine_job rows: read each one while it is outstanding.
+    const jobRows: Record<string, unknown>[] = [];
+    const queued: unknown[] = [];
+    const look = async () => {
+      jobRows.push(...(await h.t.dbs.owner.selectFrom('engine_job').selectAll().where('delivery_id', '=', id).execute()));
+      queued.push(...(await h.t.dbs.owner.selectFrom('queue_job').select(['queue', 'dedupe_key', 'payload']).where('workspace_id', '=', owner.workspaceId).execute()));
+    };
+    await h.engine.tick();
+    await look();
+    await h.engine.drain();
+    await h.engine.tick();
+    await look();
     await step(h);
-    const queues = await sql<{ name: string; retry_limit: number }>`select name, retry_limit from pgboss.queue where name like 'cc.%'`.execute(h.t.dbs.owner);
-    const jobs = await sql<{ name: string; retry_limit: number; data: unknown }>`select name, retry_limit, data from pgboss.job where name like 'cc.%'`.execute(h.t.dbs.owner);
-    expect(queues.rows.length).toBeGreaterThan(0);
-    expect(jobs.rows.length).toBeGreaterThan(0);
-    expect(queues.rows.filter((q) => Number(q.retry_limit) !== 0)).toEqual([]);
-    expect(jobs.rows.filter((j) => Number(j.retry_limit) !== 0)).toEqual([]);
+    expect((await deliveryRow(h, id)).state).toBe('published');
+    // The verify read at +2 min is a timer job: a queue_job row, sent through the job sink.
+    h.clock.advance(130_000);
+    await h.engine.tick();
+    await look();
+    await step(h);
+
+    expect(jobRows.map((j) => j.phase)).toEqual(['prepare', 'commit']);
+    expect(h.sent.length).toBeGreaterThan(0);
+    expect(queued.length).toBeGreaterThan(0);
+    // Retries are off for every queue, and no job row has anywhere to count one.
+    for (const [name, def] of Object.entries(QUEUE_DEFINITIONS)) expect(def.retryLimit, name).toBe(0);
+    const cols = await sql<{ c: string }>`
+      select column_name as c from information_schema.columns
+      where table_schema = database() and table_name in ('queue_job', 'engine_job')`.execute(h.t.dbs.owner);
+    expect(cols.rows.map((r) => r.c).filter((c) => /retry|attempt|fail|tries/i.test(c))).toEqual([]);
+    // Ids only.
     const allowed = new Set(['deliveryId', 'token', 'timerId', 'claim', 'credentialId', 'workspaceId']);
-    const extraKeys = jobs.rows.flatMap((j) => Object.keys((j.data ?? {}) as object).filter((k) => !allowed.has(k)));
+    const extraKeys = h.sent.flatMap((j) => Object.keys(j.data).filter((k) => !allowed.has(k)));
     expect(extraKeys).toEqual([]);
-    expect(JSON.stringify(jobs.rows).includes('queue-check-secret-token')).toBe(false);
+    const jobColumns = new Set(['delivery_id', 'workspace_id', 'channel_id', 'phase', 'token', 'enqueued_at', 'stale_at', 'run_at', 'claimed_at', 'claimed_by', 'created_at', 'updated_at']);
+    expect(jobRows.flatMap((j) => Object.keys(j).filter((k) => !jobColumns.has(k)))).toEqual([]);
+    expect(JSON.stringify([h.sent, jobRows, queued]).includes('queue-check-secret-token')).toBe(false);
   });
 
   it('R-PARTIAL-1: a delivery with a live part cannot be parked in draft; edits never rewrite a live part', async () => {

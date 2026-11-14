@@ -2,7 +2,7 @@
  * Row fixtures and an in-process app for tests.
  *
  *   const ws = await createWorkspace(t.dbs.owner, { name: 'A' });
- *   const user = await createUser(t.dbs.owner, { email: 'a@example.com' });   // bypasses the single-owner rule
+ *   const user = await createUser(t.dbs.owner, { email: 'a@example.com' });   // past the single-owner rule (see ./rows.ts)
  *   const { app, deps } = createTestApp(t);
  *   const res = await app.request('/api/health');
  *   const cookie = await signUp(app, deps);                                     // first user -> owner
@@ -10,26 +10,25 @@
  *
  * Mutating requests need `origin: deps.config.appOrigin` (use `jsonInit()`).
  */
-import { randomBytes, randomUUID } from 'node:crypto';
-import { sql, type Kysely } from 'kysely';
+import { randomBytes } from 'node:crypto';
 import { createApp } from '../../src/api/app';
 import type { AppDeps } from '../../src/api/types';
 import { createAuth } from '../../src/auth/index';
 import { parseConfig, type Config } from '../../src/config/index';
 import { HttpClient, type FetchLike } from '../../src/connectors/http';
 import { CONNECTORS } from '../../src/connectors/registry';
-import type { DB } from '../../src/db/types';
 import { createLogger, type Logger } from '../../src/log';
 import { createMediaService } from '../../src/media/index';
 import { Vault } from '../../src/vault/index';
 import type { TestDatabase } from './db';
 
+// Row fixtures live in ./rows.ts (no dependency on the app); re-exported so existing imports keep working.
+export { addMember, createUser, createWorkspace } from './rows';
+
 /** A valid Config pointing at the test database, with fresh secrets. */
-export function testConfig(t: Pick<TestDatabase, 'ownerUrl' | 'appUrl' | 'workerUrl'>, overrides: Record<string, string> = {}): Config {
+export function testConfig(t: Pick<TestDatabase, 'url'> | Pick<TestDatabase, 'ownerUrl'>, overrides: Record<string, string> = {}): Config {
   return parseConfig({
-    DATABASE_URL: t.ownerUrl,
-    APP_DATABASE_URL: t.appUrl,
-    WORKER_DATABASE_URL: t.workerUrl,
+    DATABASE_URL: 'url' in t ? t.url : t.ownerUrl,
     PORT: '18787',
     MEDIA_PORT: '18788',
     APP_URL: 'http://localhost:5173',
@@ -66,7 +65,6 @@ export function createTestApp(t: TestDatabase, overrides: Partial<AppDeps> & { c
     http: overrides.http ?? new HttpClient({ log, ...(overrides.fetch ? { fetch: overrides.fetch } : {}) }),
     connectors: overrides.connectors ?? CONNECTORS,
     now: overrides.now ?? (() => new Date()),
-    ...(overrides.boss ? { boss: overrides.boss } : {}),
     ...(overrides.sandbox ? { sandbox: overrides.sandbox } : {}),
   };
   return { app: createApp(deps), deps };
@@ -112,34 +110,4 @@ export async function signUp(
   const cookie = cookieFrom(res);
   if (!cookie) throw new Error('sign-up returned no session cookie');
   return cookie;
-}
-
-/** Inserts a workspace with the owner role (bypasses RLS). */
-export async function createWorkspace(owner: Kysely<DB>, opts: { name?: string; timezone?: string } = {}): Promise<string> {
-  const id = randomUUID();
-  await owner
-    .insertInto('workspace')
-    .values({ id, name: opts.name ?? `ws-${id.slice(0, 8)}`, timezone: opts.timezone ?? 'UTC' })
-    .execute();
-  return id;
-}
-
-/**
- * Inserts a Better Auth user row directly (no password), bypassing the M1 single-owner trigger for
- * this transaction only. Use for RLS/multi-tenant tests.
- */
-export async function createUser(owner: Kysely<DB>, opts: { email?: string; name?: string } = {}): Promise<string> {
-  const id = randomBytes(16).toString('hex');
-  await owner.transaction().execute(async (trx) => {
-    await sql`select set_config('cloudclipp.allow_additional_users', 'on', true)`.execute(trx);
-    await trx
-      .insertInto('user')
-      .values({ id, name: opts.name ?? 'Test user', email: opts.email ?? `${id}@example.com`, emailVerified: false, image: null })
-      .execute();
-  });
-  return id;
-}
-
-export async function addMember(owner: Kysely<DB>, workspaceId: string, userId: string): Promise<void> {
-  await owner.insertInto('member').values({ workspace_id: workspaceId, user_id: userId, role: 'owner' }).execute();
 }

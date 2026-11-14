@@ -7,13 +7,16 @@
  *    delivery on the channel is refused: a person decides (needs_review), nothing is adopted.
  *  - O-1: deep health counts only what the dispatcher would claim (not natively scheduled `ready`
  *    deliveries waiting for their verify read, not `scheduled` ones in a prepare backoff).
- *  - O-5: queues created earlier with other settings are brought back to retries off.
+ *  - O-5: queue-level retries are off and cannot be switched on: the queue is two tables with no
+ *    column a retry could be counted in (the full proof is test/mariadb/queue.test.ts).
  */
 import { sql } from 'kysely';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { sandboxConnector } from '../../src/connectors/sandbox/index';
 import { platformId, type Connector } from '../../src/connectors/sdk';
-import { ensureQueues } from '../../src/engine/queues';
+import { unclaimedDueCount } from '../../src/engine/index';
+import { QUEUE_DEFINITIONS } from '../../src/engine/queues';
+import { WorkspaceFilterError } from '../helpers/workspace-filter';
 import { useTestDatabase } from '../helpers/db';
 import { attemptsOf, createHarness, deliveryRow, newPiece, ownerWorkspace, partKey, partsOf, sandboxChannel, step, target, type Harness } from './harness';
 
@@ -68,7 +71,7 @@ describe('backstops added by the review fixes', () => {
   it('deep health counts only deliveries the dispatcher would claim (O-1)', async () => {
     const owner = await ownerWorkspace(h.t);
     const ch = await sandboxChannel(h, owner.workspaceId, { idempotency: 'record_key' });
-    const count = async () => (await sql<{ n: number }>`select cc_unclaimed_due_count('60 seconds'::interval) as n`.execute(h.t.dbs.app)).rows[0]?.n ?? -1;
+    const count = () => unclaimedDueCount(h.t.dbs.app, 60);
     const before = await count();
     const piece = await h.t.dbs.owner.insertInto('piece').values({ workspace_id: owner.workspaceId, base_text: 'health' }).returning('id').executeTakeFirstOrThrow();
     const past = new Date(Date.now() - 10 * 60_000);
@@ -91,16 +94,34 @@ describe('backstops added by the review fixes', () => {
     // Really due and unclaimed.
     await h.t.dbs.owner.insertInto('delivery').values(row('ready', {})).execute();
     expect(await count()).toBe(before + 1);
-    // The app role cannot read other workspaces' deliveries directly (RLS), only this count.
-    expect((await h.t.dbs.app.selectFrom('delivery').select('id').execute()).length).toBe(0);
+    // The count is the one listed statement that looks at the deliveries of every workspace. Any
+    // other read of deliveries has to name its workspace: without one it is refused before it runs,
+    // and with another workspace's id it finds none of these rows.
+    const unfiltered = await h.t.dbs.app
+      .selectFrom('delivery')
+      .select('id')
+      .execute()
+      .then(
+        () => null,
+        (err: unknown) => err,
+      );
+    expect(unfiltered).toBeInstanceOf(WorkspaceFilterError);
+    h.t.workspaceFilter.reset();
+    const other = await ownerWorkspace(h.t);
+    expect(await h.t.dbs.app.selectFrom('delivery').select('id').where('workspace_id', '=', other.workspaceId).execute()).toEqual([]);
+    expect((await h.t.dbs.app.selectFrom('delivery').select('id').where('workspace_id', '=', owner.workspaceId).where('piece_id', '=', piece.id).execute()).length).toBe(3);
   });
 
-  it('brings existing queues back to retries off and the defined expiry (O-5)', async () => {
-    const boss = h.engine.core.deps.boss;
-    await boss.updateQueue('cc.verify', { retryLimit: 3, expireInSeconds: 60 });
-    const r = await ensureQueues(boss);
-    expect(r.updated).toContain('cc.verify');
-    const q = await boss.getQueue('cc.verify');
-    expect({ retryLimit: q?.retryLimit, expireInSeconds: q?.expireInSeconds }).toEqual({ retryLimit: 0, expireInSeconds: 600 });
+  it('queue retries are off and there is no stored setting that could switch them on (O-5)', async () => {
+    // The old queue kept a retry limit per queue in the database, which an earlier install could have
+    // left at another value. The queue is now two tables: the definitions are constants, and neither
+    // table has a column a retry could be counted in.
+    for (const [name, def] of Object.entries(QUEUE_DEFINITIONS)) expect(def.retryLimit, name).toBe(0);
+    expect(QUEUE_DEFINITIONS['cc.verify'].expireInSeconds).toBe(600);
+    const cols = await sql<{ t: string; c: string }>`
+      select table_name as t, column_name as c from information_schema.columns
+      where table_schema = database() and table_name in ('queue_job', 'engine_job')`.execute(h.t.dbs.owner);
+    expect(cols.rows.length).toBeGreaterThan(0);
+    expect(cols.rows.map((r) => r.c).filter((c) => /retry|attempt|fail|tries/i.test(c))).toEqual([]);
   });
 });

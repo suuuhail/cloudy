@@ -1,17 +1,20 @@
 /**
  * Media API end to end on a temp database: streaming multipart upload (dedupe, caps, magic-byte
  * types), the validation matrix per connected channel, fixes through real `cc.media` jobs
- * (pg-boss), authenticated preview bytes with Range, delete rules and tenant isolation.
+ * (the `queue_job` table and a QueueWorker), authenticated preview bytes with Range, delete rules
+ * and tenant isolation.
+ *
+ * The service runs on `dbs.app` / `dbs.worker`, which refuse any statement on a tenant table that
+ * has no workspace condition: with row-level security gone, that check, the tenancy test at the
+ * end and test/media/service.test.ts are the proof that media never crosses workspaces.
  */
 import { existsSync } from 'node:fs';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import type { PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mediaAssetResponseSchema, mediaFixResponseSchema, meResponseSchema, problemDetailsSchema, type MediaAssetResponse } from '@cloudclipp/shared';
-import { startQueues } from '../../src/engine/queues';
 import { createMediaService, type LocalMediaService } from '../../src/media/index';
 import { Vault } from '../../src/vault/index';
 import { useTestDatabase } from '../helpers/db';
@@ -21,7 +24,7 @@ import { makeMediaFixtures, type FixtureName, type MediaFixtures } from './fixtu
 // ffmpeg work: generous limits even when run under a project with shorter defaults.
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 300_000 });
 
-const tdb = useTestDatabase({ queues: true });
+const tdb = useTestDatabase();
 
 let fx: MediaFixtures;
 let dataDir: string;
@@ -29,7 +32,6 @@ let media: LocalMediaService;
 let ta: TestApp;
 let cookie: string;
 let ws: string;
-let boss: PgBoss | undefined;
 const ch = { instagram: '', youtube: '', sandbox: '' };
 
 async function problem(res: Response) {
@@ -99,13 +101,11 @@ beforeAll(async () => {
       .executeTakeFirstOrThrow();
     ch[id] = row.id;
   }
-  boss = await startQueues({ workerUrl: t.workerUrl, max: 3 });
-  await media.startWorkers(boss);
+  await media.startWorkers();
 });
 
 afterAll(async () => {
   await media?.stopWorkers();
-  await boss?.stop({ graceful: false, close: true });
   await fx?.cleanup();
   if (dataDir) await rm(dataDir, { recursive: true, force: true });
 });
@@ -273,7 +273,7 @@ describe('fixes through cc.media jobs', () => {
     expect((await problem(unknown)).code).toBe('channel_not_found');
   });
 
-  it('runs one fix at a time and recovers pending renditions on start', async () => {
+  it('runs a fix requested through the service', async () => {
     const wide = await uploadOk('wideJpeg');
     const rows = await media.requestFix(ws, wide.asset.id, [ch.instagram]);
     expect(rows[0]?.profile).toBe('ig_image_jpeg');

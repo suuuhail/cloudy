@@ -18,7 +18,7 @@ import { attemptsOf, createHarness, deliveryRow, newPiece, ownerWorkspace, parts
 const TOKEN = 'AQX-engine-test-linkedin-token-0123456789';
 const DAY = 24 * 3600_000;
 
-const tdb = useTestDatabase({ queues: true, workerMax: 8, appMax: 4 });
+const tdb = useTestDatabase({ workerMax: 8, appMax: 4 });
 let h: Harness;
 let owner: { workspaceId: string; userId: string };
 const linkedin = new FakePlatform();
