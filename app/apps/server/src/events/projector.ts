@@ -1,15 +1,21 @@
 /**
  * Notification projector (first-run.md §7): turns events into in-app notifications for every member
- * of the event's workspace (the owner in M1). Runs on the worker role from the engine's dispatcher
- * tick (and the `cc.outbox` job).
+ * of the event's workspace (the owner in M1). Runs at the end of the engine's dispatcher tick.
  *
  * Reads events with `seq > outbox_cursor.last_seq` in seq order and advances the cursor in the same
- * transaction as the notification inserts; `unique (event_id, user_id)` makes re-projection
- * harmless. Outbox gaps: an identity value can commit after a larger one, so the projector stops at
- * a gap until it has been open for `gapWaitMs` (a rolled-back transaction leaves a permanent gap).
+ * transaction as the notification inserts. The cursor row is locked (`FOR UPDATE`) for the whole
+ * run, so one projector works at a time, in any process; a notification that is already there for
+ * an (event, user) pair is left alone, and `unique (event_id, user_id)` is the backstop. Outbox
+ * gaps: an AUTO_INCREMENT value can commit after a larger one, so the projector stops at a gap
+ * until it has been open for `gapWaitMs` (a rolled-back transaction leaves a permanent gap).
+ *
+ * The outbox is read across workspaces on purpose (one projector serves the whole install): that
+ * read is the listed `acrossWorkspaces()` exemption of this file. Everything it then reads or
+ * writes names the workspaces of those events.
  */
-import { sql, type Kysely } from 'kysely';
+import type { Kysely } from 'kysely';
 import type { NotificationLevel } from '@cloudclipp/shared';
+import { acrossWorkspaces, dbNow, retryOnDeadlock, type Trx } from '../db/index';
 import type { DB, EventRow, JsonObject, JsonValue } from '../db/types';
 import type { Logger } from '../log';
 
@@ -73,24 +79,40 @@ export function describeEvent(event: Pick<EventRow, 'type' | 'payload'>, ctx: { 
   }
 }
 
-/** Projects pending events; returns how many events were processed. */
+/** The cursor row, locked until the transaction ends. Created on first use. */
+async function lockCursor(trx: Trx): Promise<number> {
+  const read = () => trx.selectFrom('outbox_cursor').select('last_seq').where('name', '=', PROJECTOR_CURSOR).forUpdate().executeTakeFirst();
+  let cursor = await read();
+  if (!cursor) {
+    // Not a tenant table. If another projector creates the row at the same moment, this waits
+    // for it and changes nothing.
+    await trx.insertInto('outbox_cursor').values({ name: PROJECTOR_CURSOR, last_seq: 0 }).onDuplicateKeyUpdate({ name: PROJECTOR_CURSOR }).execute();
+    cursor = await read();
+  }
+  if (!cursor) throw new Error('the projector cursor row is missing');
+  return Number(cursor.last_seq);
+}
+
+/**
+ * Projects pending events; returns how many events were processed. Database work only, so the
+ * whole transaction runs again after a deadlock or a lock wait that timed out.
+ */
 export async function projectPendingEvents(db: Kysely<DB>, opts: { limit?: number; log?: Logger; gapWaitMs?: number } = {}): Promise<number> {
   const limit = opts.limit ?? 500;
   const gapWaitMs = opts.gapWaitMs ?? 30_000;
-  return db.transaction().execute(async (trx) => {
-    await trx.insertInto('outbox_cursor').values({ name: PROJECTOR_CURSOR, last_seq: 0 }).onConflict((oc) => oc.column('name').doNothing()).execute();
-    const cursor = await trx.selectFrom('outbox_cursor').select('last_seq').where('name', '=', PROJECTOR_CURSOR).forUpdate().executeTakeFirstOrThrow();
-    let last = Number(cursor.last_seq);
-    const events = await trx.selectFrom('event').selectAll().where('seq', '>', last).orderBy('seq').limit(limit).execute();
+  return retryOnDeadlock(db, async (trx) => {
+    let last = await lockCursor(trx);
+    const events = await acrossWorkspaces({ reason: 'projector: reads the new events of every workspace from the outbox, in seq order', tables: ['event'] }, () =>
+      trx.selectFrom('event').selectAll().where('seq', '>', last).orderBy('seq').limit(limit).execute(),
+    );
     if (!events.length) return 0;
 
     // Stop at a gap younger than gapWaitMs (its transaction may still commit).
-    const nowRow = await sql<{ now: Date }>`select clock_timestamp() as now`.execute(trx);
-    const dbNow = nowRow.rows[0]?.now ?? new Date();
+    const now = await dbNow(trx);
     const usable: EventRow[] = [];
     let expected = last + 1;
     for (const e of events) {
-      if (Number(e.seq) !== expected && dbNow.getTime() - e.created_at.getTime() < gapWaitMs) break;
+      if (Number(e.seq) !== expected && now.getTime() - e.created_at.getTime() < gapWaitMs) break;
       usable.push(e);
       expected = Number(e.seq) + 1;
     }
@@ -105,13 +127,17 @@ export async function projectPendingEvents(db: Kysely<DB>, opts: { limit?: numbe
           .filter((v): v is string => typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v)),
       ),
     ];
-    const channels = channelIds.length ? await trx.selectFrom('channel').select(['id', 'display_name']).where('id', 'in', channelIds).execute() : [];
-    const names = new Map(channels.map((c) => [c.id, c.display_name]));
+    const channels = channelIds.length
+      ? await trx.selectFrom('channel').select(['workspace_id', 'id', 'display_name']).where('workspace_id', 'in', workspaceIds).where('id', 'in', channelIds).execute()
+      : [];
+    // Keyed by workspace too: an event can only ever be given the name of a channel of its own workspace.
+    const nameKey = (workspaceId: string, channelId: string): string => `${workspaceId}:${channelId}`;
+    const names = new Map(channels.map((c) => [nameKey(c.workspace_id, c.id), c.display_name]));
 
     const rows: { workspace_id: string; event_id: string; user_id: string; title: string; body: string; level: NotificationLevel }[] = [];
     for (const e of usable) {
       const channelId = (e.payload as JsonObject).channelId;
-      const text = describeEvent(e, { channelName: typeof channelId === 'string' ? names.get(channelId) : undefined });
+      const text = describeEvent(e, { channelName: typeof channelId === 'string' ? names.get(nameKey(e.workspace_id, channelId)) : undefined });
       last = Number(e.seq);
       if (!text) continue;
       for (const m of members.filter((x) => x.workspace_id === e.workspace_id)) {
@@ -119,7 +145,14 @@ export async function projectPendingEvents(db: Kysely<DB>, opts: { limit?: numbe
       }
     }
     if (rows.length) {
-      await trx.insertInto('notification').values(rows).onConflict((oc) => oc.columns(['event_id', 'user_id']).doNothing()).execute();
+      // Projecting an event twice must not duplicate a notification. An upsert is not used on a
+      // tenant table (it changes whichever row holds the key): the pairs that are already there
+      // are read first and left out. No other projector can add one meanwhile (the cursor lock).
+      const eventIds = [...new Set(rows.map((r) => r.event_id))];
+      const present = await trx.selectFrom('notification').select(['event_id', 'user_id']).where('workspace_id', 'in', workspaceIds).where('event_id', 'in', eventIds).execute();
+      const have = new Set(present.map((n) => `${n.event_id}:${n.user_id}`));
+      const fresh = rows.filter((r) => !have.has(`${r.event_id}:${r.user_id}`));
+      if (fresh.length) await trx.insertInto('notification').values(fresh).execute();
     }
     await trx.updateTable('outbox_cursor').set({ last_seq: last }).where('name', '=', PROJECTOR_CURSOR).execute();
     opts.log?.debug({ events: usable.length, notifications: rows.length }, 'projected events');

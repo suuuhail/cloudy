@@ -9,6 +9,7 @@
  *   (`access_token=…`, `Bearer …`) are masked too.
  */
 import pino, { type Logger, type LoggerOptions } from 'pino';
+import { BUNDLED } from './config/paths';
 import { SECRET_FIELD_NAMES } from '@cloudclipp/shared';
 
 export type { Logger } from 'pino';
@@ -129,7 +130,8 @@ export function createLogger(opts: CreateLoggerOptions = {}): Logger {
     },
   };
   if (opts.destination) return redactChildBindings(pino(options, opts.destination));
-  const pretty = opts.pretty ?? Boolean(process.stdout.isTTY);
+  // The deploy build leaves pino-pretty out: there, logs are always JSON.
+  const pretty = !BUNDLED && (opts.pretty ?? Boolean(process.stdout.isTTY));
   if (pretty) {
     return redactChildBindings(
       pino({ ...options, transport: { target: 'pino-pretty', options: { colorize: true, translateTime: 'SYS:HH:MM:ss.l', ignore: 'pid,hostname,service' } } }),

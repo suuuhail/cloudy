@@ -5,19 +5,15 @@
  * Payloads carry ids, states, reasons, platform ids/URLs and timestamps, never secrets: a payload
  * with a secret-looking key is refused.
  *
- * - In an API `withWorkspace()` transaction, `workspaceId` may be omitted (the column defaults to the
- *   transaction's app.workspace_id).
- * - On the worker role (engine), pass `workspaceId` explicitly.
- *
- * A NOTIFY on channel `cc_events` (payload = event seq) is sent on commit so consumers wake up.
+ * Every caller names the workspace of the event: on MariaDB there is no session workspace the
+ * column could fall back on. Nothing is signalled when an event is written; the projector
+ * (./projector.ts) reads the outbox at the end of every engine tick.
  */
-import { sql } from 'kysely';
+import { randomUUID } from 'node:crypto';
 import { EVENT_SUBJECT_KINDS, EVENT_TYPES, type EventSubjectKind, type EventType } from '@cloudclipp/shared';
-import { toJson, type Queryable } from '../db/index';
+import { isUuid, toJson, type Queryable } from '../db/index';
 import type { JsonObject } from '../db/types';
 import { isSecretKey } from '../log';
-
-export const EVENTS_NOTIFY_CHANNEL = 'cc_events';
 
 export interface EmitEventInput {
   /** One of EVENT_TYPES (engine.md §15). Other `area.name` types are accepted for later milestones. */
@@ -25,7 +21,8 @@ export interface EmitEventInput {
   subjectKind: EventSubjectKind;
   subjectId: string | null;
   payload?: JsonObject;
-  workspaceId?: string;
+  /** The workspace the event belongs to. Required. */
+  workspaceId: string;
 }
 
 export interface EmittedEvent {
@@ -67,10 +64,13 @@ export async function emitEvent(trx: Queryable, input: EmitEventInput): Promise<
   if (!(EVENT_SUBJECT_KINDS as readonly string[]).includes(input.subjectKind)) throw new EventPayloadError(`bad subject kind ${input.subjectKind}`);
   const payload = input.payload ?? {};
   assertEventPayloadSafe(payload);
+  if (!isUuid(input.workspaceId)) throw new EventPayloadError('emitEvent needs the workspace id of the event');
+  // INSERT … RETURNING: `seq` is the table's AUTO_INCREMENT column, read back with the row.
   const row = await trx
     .insertInto('event')
     .values({
-      ...(input.workspaceId ? { workspace_id: input.workspaceId } : {}),
+      id: randomUUID(),
+      workspace_id: input.workspaceId,
       type: input.type,
       subject_kind: input.subjectKind,
       subject_id: input.subjectId,
@@ -78,8 +78,7 @@ export async function emitEvent(trx: Queryable, input: EmitEventInput): Promise<
     })
     .returning(['id', 'seq'])
     .executeTakeFirstOrThrow();
-  await sql`select pg_notify(${EVENTS_NOTIFY_CHANNEL}, ${String(row.seq)})`.execute(trx);
-  return { id: row.id, seq: row.seq };
+  return { id: row.id, seq: Number(row.seq) };
 }
 
 export function isKnownEventType(t: string): t is EventType {

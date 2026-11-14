@@ -1,16 +1,22 @@
 /**
- * Kysely database types, hand-written to match the migrations (0001-0003 foundation, 0100 engine,
- * 0200 OAuth state, 0400 campaigns). Keep in sync: a migration that adds or changes a column updates this file in
- * the same change (declaration merging is NOT used; add new tables here).
+ * Kysely database types, hand-written to match the MariaDB migrations (db/migrations-mariadb:
+ * 0001 sign-in tables and the single owner, 0002 core schema, 0003 engine bookkeeping and the
+ * connect state). Keep in sync: a migration that adds or changes a column updates this file in the
+ * same change (declaration merging is NOT used; add new tables here). Table and column names are
+ * written in the exact case of the schema: they are case-sensitive on Hostinger.
  *
- * Conventions:
- * - timestamptz -> Date (pg default parser);
- * - int8/bigint and numeric -> number (parsers set in db/pool.ts);
- * - bytea -> Buffer;
- * - jsonb -> parsed value on select; insert/update take a JSON string (use `toJson()` from db/index.ts),
- *   because node-postgres turns JS arrays into Postgres arrays, not JSON.
+ * Conventions (the driver settings behind them are in db/pool.ts):
+ * - DATETIME(3), always UTC -> Date. **Writes take a Date only.** MariaDB refuses an ISO string
+ *   with `T` and `Z`, so a string is not accepted by these types;
+ * - BIGINT, COUNT(*) and DECIMAL -> number (values stay far below 2^53);
+ * - TINYINT(1) -> boolean. A boolean computed in SQL (EXISTS, a comparison) is a number 0/1;
+ * - BLOB / VARBINARY -> Buffer;
+ * - JSON -> parsed value on select; insert/update take a JSON string (use `toJson()` from
+ *   db/index.ts), because the driver would write an array as a comma list and an object as
+ *   `[object Object]`. `COALESCE(json_col, '{}')` comes back as a string;
+ * - a stored generated column is select-only (`GeneratedAlways`).
  */
-import type { ColumnType, Generated, Insertable, Selectable, Updateable } from 'kysely';
+import type { ColumnType, Generated, GeneratedAlways, Insertable, Selectable, Updateable } from 'kysely';
 import type {
   AttemptOutcome,
   ChannelHealth,
@@ -34,19 +40,23 @@ export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
 
-/** jsonb column: parsed on select, JSON text on insert/update. */
+/** JSON column: parsed on select, JSON text on insert/update. */
 export type Jsonb<T = JsonValue> = ColumnType<T, string, string>;
-/** jsonb column with a database default. */
+/** JSON column with a database default. */
 export type JsonbDefault<T = JsonValue> = ColumnType<T, string | undefined, string>;
-/** timestamptz with a database default. */
-export type CreatedAt = ColumnType<Date, Date | string | undefined, never>;
-export type UpdatedAt = ColumnType<Date, Date | string | undefined, Date | string>;
-export type Timestamp = ColumnType<Date, Date | string, Date | string>;
-export type NullableTimestamp = ColumnType<Date | null, Date | string | null | undefined, Date | string | null>;
+/** DATETIME(3) with a database default, never changed afterwards. */
+export type CreatedAt = ColumnType<Date, Date | undefined, never>;
+/** DATETIME(3) with a database default (most tables also maintain it: ON UPDATE CURRENT_TIMESTAMP(3)). */
+export type UpdatedAt = ColumnType<Date, Date | undefined, Date>;
+/** DATETIME(3), required. */
+export type Timestamp = ColumnType<Date, Date, Date>;
+export type NullableTimestamp = ColumnType<Date | null, Date | null | undefined, Date | null>;
+/** DATETIME(3) with a database default that may be set later. */
+export type TimestampDefault = ColumnType<Date, Date | undefined, Date>;
 /** Value with a database default. */
 export type WithDefault<T> = ColumnType<T, T | undefined, T>;
 
-// ------------------------------------------------------------------ Better Auth (0002)
+// ------------------------------------------------------------------ sign-in tables (0001_auth.sql, Better Auth's layout)
 
 export interface UserTable {
   id: string;
@@ -94,7 +104,17 @@ export interface VerificationTable {
   updatedAt: UpdatedAt;
 }
 
-// ------------------------------------------------------------------ core (0003)
+/**
+ * One row at most (slot 1): the install's owner (ADR 0004). Written only by the trigger
+ * `user_first_only`; the app never inserts here.
+ */
+export interface InstallOwnerTable {
+  slot: number;
+  user_id: string;
+  created_at: CreatedAt;
+}
+
+// ------------------------------------------------------------------ core (0002_core.sql)
 
 export interface WorkspaceTable {
   id: Generated<string>;
@@ -163,6 +183,8 @@ export interface ChannelTable {
   deleted_at: NullableTimestamp;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
+  /** external_id while the channel is not removed (stored generated column). Never written. */
+  live_external_id: GeneratedAlways<string | null>;
 }
 
 export interface PieceTable {
@@ -174,13 +196,13 @@ export interface PieceTable {
   content_version: WithDefault<number>;
   author_id: string | null;
   source: WithDefault<PieceSource>;
-  /** A label only (0400_campaign.sql). The engine never reads it. */
+  /** A label only (docs/spec/campaigns.md). The engine never reads it. */
   campaign_id: ColumnType<string | null, string | null | undefined, string | null>;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
 }
 
-/** 0400_campaign.sql: owner-managed labels for pieces (docs/spec/campaigns.md). */
+/** Owner-managed labels for pieces (docs/spec/campaigns.md). */
 export interface CampaignTable {
   id: Generated<string>;
   workspace_id: string;
@@ -188,7 +210,7 @@ export interface CampaignTable {
   /** Lower-cased name: one campaign per name in a workspace. */
   name_key: string;
   /** Set when the owner removes it from the selector; pieces keep the label. */
-  archived_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  archived_at: NullableTimestamp;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
 }
@@ -224,7 +246,7 @@ export interface DeliveryTable {
   content_version: WithDefault<number>;
   version: WithDefault<number>;
   published_at: NullableTimestamp;
-  /** 0101: "cancel" during publishing (engine.md §13.2): stop after the current part. */
+  /** "cancel" during publishing (engine.md §13.2): stop after the current part. */
   stop_requested_at: NullableTimestamp;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
@@ -232,13 +254,15 @@ export interface DeliveryTable {
 
 export interface DeliveryStateChangeTable {
   id: Generated<string>;
+  /** The exact order of a delivery's history (AUTO_INCREMENT). Sort by it, not by `at`. */
+  seq: GeneratedAlways<number>;
   workspace_id: string;
   delivery_id: string;
   from_state: DeliveryState | null;
   to_state: DeliveryState;
   reason: string | null;
   actor: TransitionActor;
-  at: ColumnType<Date, Date | string | undefined, never>;
+  at: CreatedAt;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
 }
@@ -271,15 +295,19 @@ export interface AttemptTable {
   platform_code: string | null;
   message: string | null;
   response_excerpt: string | null;
-  dispatched_at: ColumnType<Date, Date | string | undefined, never>;
+  dispatched_at: CreatedAt;
   deadline_at: Timestamp;
   resolved_at: NullableTimestamp;
   platform_id: string | null;
   permalink: string | null;
-  /** 0101: reconciled_absent decided by a lookup (fingerprint search), not an authoritative read. */
+  /** reconciled_absent decided by a lookup (fingerprint search), not an authoritative read. */
   absent_by_lookup: WithDefault<boolean>;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
+  /** part_id while the attempt is open (dispatching or unknown): the unique key behind I2. Never written. */
+  open_part_id: GeneratedAlways<string | null>;
+  /** part_id once the attempt succeeded (accepted or reconciled_found): the unique key behind I3. Never written. */
+  won_part_id: GeneratedAlways<string | null>;
 }
 
 export interface RateBucketTable {
@@ -352,9 +380,9 @@ export interface PartAssetTable {
 
 export interface EventTable {
   id: Generated<string>;
-  seq: ColumnType<number, never, never>;
-  /** Defaults to the current workspace (app.workspace_id) when omitted. */
-  workspace_id: WithDefault<string>;
+  seq: GeneratedAlways<number>;
+  /** Required: there is no session workspace to fall back on (the Postgres column had a default). */
+  workspace_id: string;
   type: string;
   subject_kind: string;
   subject_id: string | null;
@@ -383,14 +411,21 @@ export interface OutboxCursorTable {
   updated_at: UpdatedAt;
 }
 
+/** The migration ledger (db/migrate.ts creates and writes it; nothing else does). */
 export interface SchemaMigrationsTable {
   version: string;
   name: string;
   checksum: string;
+  statements_total: number;
+  statements_done: WithDefault<number>;
+  statement_started: WithDefault<number>;
+  done_checksum: string;
   applied_at: CreatedAt;
+  /** NULL while the file is half applied. */
+  finished_at: NullableTimestamp;
 }
 
-// ------------------------------------------------------------------ 0100_engine.sql
+// ------------------------------------------------------------------ 0003_engine_and_connect.sql
 
 export type EngineTimerKind = 'reconcile' | 'verify' | 'precheck';
 export type EngineJobPhase = 'prepare' | 'commit';
@@ -400,10 +435,10 @@ export interface EngineTimerTable {
   workspace_id: string;
   delivery_id: string;
   kind: EngineTimerKind;
-  run_at: ColumnType<Date, Date | string, Date | string>;
-  payload: ColumnType<JsonObject, string | undefined, string>;
-  created_at: ColumnType<Date, Date | string | undefined, never>;
-  updated_at: ColumnType<Date, Date | string | undefined, Date | string>;
+  run_at: Timestamp;
+  payload: JsonbDefault<JsonObject>;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
 }
 
 export interface EngineJobTable {
@@ -412,20 +447,51 @@ export interface EngineJobTable {
   channel_id: string;
   phase: EngineJobPhase;
   token: string;
-  enqueued_at: ColumnType<Date, Date | string, Date | string>;
-  stale_at: ColumnType<Date, Date | string, Date | string>;
-  created_at: ColumnType<Date, Date | string | undefined, never>;
-  updated_at: ColumnType<Date, Date | string | undefined, Date | string>;
+  enqueued_at: Timestamp;
+  stale_at: Timestamp;
+  /** When the job may first be claimed. Claims sort by it through engine_job_phase_claim_idx (migration 0005). */
+  run_at: TimestampDefault;
+  /** Set while a worker holds the job; NULL when it is free to claim. */
+  claimed_at: NullableTimestamp;
+  claimed_by: ColumnType<string | null, string | null | undefined, string | null>;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
 }
 
 export interface RateUsageTable {
   id: Generated<number>;
   scope_key: string;
-  at: ColumnType<Date, Date | string, Date | string>;
-  created_at: ColumnType<Date, Date | string | undefined, never>;
+  at: Timestamp;
+  created_at: CreatedAt;
 }
 
-// ------------------------------------------------------------------ 0200_oauth_state.sql
+// ------------------------------------------------------------------ 0004_job_queue.sql
+
+/** The queues whose jobs are queue_job rows (prepare and commit jobs are engine_job rows). */
+export type QueueJobQueue = 'cc.reconcile' | 'cc.verify' | 'cc.precheck' | 'cc.refresh' | 'cc.media';
+
+/** A job waiting for a worker. Taking it deletes the row: it runs at most once (queue retries are off). */
+export interface QueueJobTable {
+  id: Generated<number>;
+  workspace_id: string;
+  queue: QueueJobQueue;
+  /** One waiting row per (workspace, queue, key). */
+  dedupe_key: string;
+  /** Ids only, never a secret. */
+  payload: Jsonb<JsonObject>;
+  /** When the job may first be taken. Claims sort by it through queue_job_claim_idx. */
+  run_at: Timestamp;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+/** One "look now" request for the dispatcher. Consumed (deleted) by the engine's poll. */
+export interface EngineWakeTable {
+  id: Generated<number>;
+  created_at: CreatedAt;
+}
+
+// ------------------------------------------------------------------ connect state (0003_engine_and_connect.sql)
 
 export interface OAuthStateTable {
   id: Generated<string>;
@@ -442,9 +508,9 @@ export interface OAuthStateTable {
   wrapped_dek: Buffer;
   dek_nonce: Buffer;
   key_id: string;
-  expires_at: ColumnType<Date, Date | string, Date | string>;
-  created_at: ColumnType<Date, Date | string | undefined, never>;
-  updated_at: ColumnType<Date, Date | string | undefined, Date | string>;
+  expires_at: Timestamp;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
 }
 
 export interface DB {
@@ -452,6 +518,7 @@ export interface DB {
   session: SessionTable;
   account: AccountTable;
   verification: VerificationTable;
+  install_owner: InstallOwnerTable;
   workspace: WorkspaceTable;
   member: MemberTable;
   credential: CredentialTable;
@@ -477,7 +544,153 @@ export interface DB {
   engine_job: EngineJobTable;
   rate_usage: RateUsageTable;
   oauth_state: OAuthStateTable;
+  queue_job: QueueJobTable;
+  engine_wake: EngineWakeTable;
 }
+
+/**
+ * Every table whose rows belong to one workspace (it has a `workspace_id` column). A query on
+ * one of these names the workspace in its own condition: there is no row-level security. The
+ * doctor checks the list against the database, and the tests' workspace-filter proof uses it.
+ */
+export const TENANT_TABLES = [
+  'member',
+  'credential',
+  'app_credential',
+  'channel',
+  'campaign',
+  'piece',
+  'variant',
+  'delivery',
+  'delivery_state_change',
+  'part',
+  'attempt',
+  'asset',
+  'rendition',
+  'piece_asset',
+  'part_asset',
+  'event',
+  'notification',
+  'engine_timer',
+  'engine_job',
+  'oauth_state',
+  'queue_job',
+] as const satisfies readonly (keyof DB)[];
+export type TenantTable = (typeof TENANT_TABLES)[number];
+
+type TablesWithWorkspaceId = { [K in keyof DB]: 'workspace_id' extends keyof DB[K] ? K : never }[keyof DB];
+/** Fails to compile when a table with a workspace_id column is missing from TENANT_TABLES, or the other way round. */
+export const TENANT_TABLES_MATCH_THE_TYPES: [TablesWithWorkspaceId] extends [TenantTable] ? ([TenantTable] extends [TablesWithWorkspaceId] ? true : never) : never = true;
+
+/**
+ * The unique key on each tenant table that the composite foreign keys point at: exactly
+ * `(workspace_id, id)`, or `(workspace_id, delivery_id)` on engine_job, whose id is its delivery.
+ * The doctor checks for this key by name and columns (another unique key that merely starts with
+ * workspace_id is not it). A test compares the list with a freshly migrated database.
+ */
+export const TENANT_WORKSPACE_KEYS: Readonly<Record<TenantTable, { readonly name: string; readonly columns: string }>> = {
+  member: { name: 'member_ws_id_uq', columns: 'workspace_id,id' },
+  credential: { name: 'credential_ws_id_uq', columns: 'workspace_id,id' },
+  app_credential: { name: 'app_credential_ws_id_uq', columns: 'workspace_id,id' },
+  channel: { name: 'channel_ws_id_uq', columns: 'workspace_id,id' },
+  campaign: { name: 'campaign_ws_id_uq', columns: 'workspace_id,id' },
+  piece: { name: 'piece_ws_id_uq', columns: 'workspace_id,id' },
+  variant: { name: 'variant_ws_id_uq', columns: 'workspace_id,id' },
+  delivery: { name: 'delivery_ws_id_uq', columns: 'workspace_id,id' },
+  delivery_state_change: { name: 'delivery_state_change_ws_id_uq', columns: 'workspace_id,id' },
+  part: { name: 'part_ws_id_uq', columns: 'workspace_id,id' },
+  attempt: { name: 'attempt_ws_id_uq', columns: 'workspace_id,id' },
+  asset: { name: 'asset_ws_id_uq', columns: 'workspace_id,id' },
+  rendition: { name: 'rendition_ws_id_uq', columns: 'workspace_id,id' },
+  piece_asset: { name: 'piece_asset_ws_id_uq', columns: 'workspace_id,id' },
+  part_asset: { name: 'part_asset_ws_id_uq', columns: 'workspace_id,id' },
+  event: { name: 'event_ws_id_uq', columns: 'workspace_id,id' },
+  notification: { name: 'notification_ws_id_uq', columns: 'workspace_id,id' },
+  engine_timer: { name: 'engine_timer_ws_id_uq', columns: 'workspace_id,id' },
+  engine_job: { name: 'engine_job_ws_delivery_uq', columns: 'workspace_id,delivery_id' },
+  oauth_state: { name: 'oauth_state_ws_id_uq', columns: 'workspace_id,id' },
+  queue_job: { name: 'queue_job_ws_id_uq', columns: 'workspace_id,id' },
+};
+
+/** One foreign key of the schema: its name, the child table and columns, the parent table and columns, and ON DELETE. */
+export type SchemaForeignKey = readonly [name: string, table: string, columns: string, parent: string, parentColumns: string, onDelete: 'CASCADE' | 'RESTRICT' | 'SET NULL'];
+
+/**
+ * Every foreign key the migrations create, by name. With one database user nothing but these
+ * keys stops a row from pointing into another workspace (a reference between two tenant tables
+ * carries workspace_id first, on both sides), and nothing stops someone with the password from
+ * dropping one. So the doctor checks that each is there and unchanged, and a test compares the
+ * list with a freshly migrated database: a migration that adds or changes a foreign key must
+ * change this list too.
+ *
+ * ON DELETE matters as well: `attempt_part_fk` is RESTRICT because a cascade would delete ledger
+ * rows without firing the trigger that forbids it.
+ */
+export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
+  ['account_user_fk', 'account', 'userId', 'user', 'id', 'CASCADE'],
+  ['app_credential_secret_fk', 'app_credential', 'workspace_id,secret_credential_id', 'credential', 'workspace_id,id', 'RESTRICT'],
+  ['app_credential_workspace_fk', 'app_credential', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['asset_workspace_fk', 'asset', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['attempt_part_fk', 'attempt', 'workspace_id,part_id', 'part', 'workspace_id,id', 'RESTRICT'],
+  ['attempt_workspace_fk', 'attempt', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['campaign_workspace_fk', 'campaign', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['channel_app_credential_fk', 'channel', 'workspace_id,app_credential_id', 'app_credential', 'workspace_id,id', 'RESTRICT'],
+  ['channel_credential_fk', 'channel', 'workspace_id,credential_id', 'credential', 'workspace_id,id', 'RESTRICT'],
+  ['channel_workspace_fk', 'channel', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['credential_workspace_fk', 'credential', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['delivery_channel_fk', 'delivery', 'workspace_id,channel_id', 'channel', 'workspace_id,id', 'RESTRICT'],
+  ['delivery_piece_fk', 'delivery', 'workspace_id,piece_id', 'piece', 'workspace_id,id', 'RESTRICT'],
+  ['delivery_workspace_fk', 'delivery', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['delivery_state_change_delivery_fk', 'delivery_state_change', 'workspace_id,delivery_id', 'delivery', 'workspace_id,id', 'CASCADE'],
+  ['delivery_state_change_workspace_fk', 'delivery_state_change', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['engine_job_delivery_fk', 'engine_job', 'workspace_id,delivery_id', 'delivery', 'workspace_id,id', 'CASCADE'],
+  ['engine_job_workspace_fk', 'engine_job', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['engine_timer_delivery_fk', 'engine_timer', 'workspace_id,delivery_id', 'delivery', 'workspace_id,id', 'CASCADE'],
+  ['engine_timer_workspace_fk', 'engine_timer', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['event_workspace_fk', 'event', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['install_owner_user_fk', 'install_owner', 'user_id', 'user', 'id', 'CASCADE'],
+  ['member_user_fk', 'member', 'user_id', 'user', 'id', 'CASCADE'],
+  ['member_workspace_fk', 'member', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['notification_event_fk', 'notification', 'workspace_id,event_id', 'event', 'workspace_id,id', 'CASCADE'],
+  ['notification_user_fk', 'notification', 'user_id', 'user', 'id', 'CASCADE'],
+  ['notification_workspace_fk', 'notification', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['oauth_state_app_credential_fk', 'oauth_state', 'workspace_id,app_credential_id', 'app_credential', 'workspace_id,id', 'CASCADE'],
+  ['oauth_state_channel_fk', 'oauth_state', 'workspace_id,reconnect_channel_id', 'channel', 'workspace_id,id', 'CASCADE'],
+  ['oauth_state_session_fk', 'oauth_state', 'session_id', 'session', 'id', 'CASCADE'],
+  ['oauth_state_user_fk', 'oauth_state', 'user_id', 'user', 'id', 'CASCADE'],
+  ['oauth_state_workspace_fk', 'oauth_state', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['part_delivery_fk', 'part', 'workspace_id,delivery_id', 'delivery', 'workspace_id,id', 'CASCADE'],
+  ['part_workspace_fk', 'part', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['part_asset_asset_fk', 'part_asset', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'RESTRICT'],
+  ['part_asset_part_fk', 'part_asset', 'workspace_id,part_id', 'part', 'workspace_id,id', 'CASCADE'],
+  ['part_asset_rendition_fk', 'part_asset', 'workspace_id,rendition_id', 'rendition', 'workspace_id,id', 'RESTRICT'],
+  ['part_asset_workspace_fk', 'part_asset', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['piece_author_fk', 'piece', 'author_id', 'user', 'id', 'SET NULL'],
+  ['piece_campaign_fk', 'piece', 'workspace_id,campaign_id', 'campaign', 'workspace_id,id', 'RESTRICT'],
+  ['piece_workspace_fk', 'piece', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['piece_asset_asset_fk', 'piece_asset', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'RESTRICT'],
+  ['piece_asset_piece_fk', 'piece_asset', 'workspace_id,piece_id', 'piece', 'workspace_id,id', 'CASCADE'],
+  ['piece_asset_workspace_fk', 'piece_asset', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['queue_job_workspace_fk', 'queue_job', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['rendition_asset_fk', 'rendition', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'CASCADE'],
+  ['rendition_workspace_fk', 'rendition', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['session_user_fk', 'session', 'userId', 'user', 'id', 'CASCADE'],
+  ['variant_channel_fk', 'variant', 'workspace_id,channel_id', 'channel', 'workspace_id,id', 'RESTRICT'],
+  ['variant_piece_fk', 'variant', 'workspace_id,piece_id', 'piece', 'workspace_id,id', 'CASCADE'],
+  ['variant_workspace_fk', 'variant', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+];
+
+/**
+ * Columns that hold the id of another row but deliberately have no foreign key, each with the
+ * reason. Nothing in the database stops such a column from naming a row of another workspace (or
+ * no row at all): the code that reads it must look the row up with its own workspace condition.
+ * A test compares this list with the schema, so a new keyless reference cannot appear unnoticed.
+ */
+export const KEYLESS_REFERENCES: Readonly<Record<string, string>> = {
+  'engine_job.channel_id': 'the channel of the job’s delivery, repeated for the per-channel index; it had no key on Postgres either (adding one is a schema decision)',
+  'credential.owner_id': 'names a channel or an app credential, depending on owner_kind: one foreign key cannot cover both',
+  'event.subject_id': 'names a row of whichever table subject_kind says: one foreign key cannot cover them all',
+};
 
 export type WorkspaceRow = Selectable<WorkspaceTable>;
 export type MemberRow = Selectable<MemberTable>;
