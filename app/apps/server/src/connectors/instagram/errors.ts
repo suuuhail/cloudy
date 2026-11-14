@@ -11,7 +11,8 @@
  * 9007), 2207052 media URI could not be fetched (code 9004), 2207008 container missing or expired
  * (code 24), 2207051 suspected spam (code 4), 2207050 restricted account (code 25), 2207026
  * unsupported video (code 352), 36000/36001/36003/36004 image size/format/aspect/caption, and the
- * code 100 2207xxx parameter errors.
+ * code 100 2207xxx parameter errors. Spec v2 §6 (Unified login, graph.facebook.com) carries them
+ * over; VERIFY them against the error-codes reference for this host.
  *
  * This is the only file of the connector that may look inside error text.
  */
@@ -37,10 +38,11 @@ const range = (from: number, to: number): number[] => Array.from({ length: to - 
 
 const MSG = {
   revoked: 'Instagram access expired or was revoked. Paste a new token.',
-  permission: 'The Meta app is missing a permission (instagram_business_content_publish).',
+  permission: 'The Meta app is missing a permission (instagram_content_publish).',
   rateLimited: 'Instagram rate limit; retrying automatically.',
   quota: 'Daily Instagram publishing limit reached.',
   trouble: 'Instagram is having trouble; retrying.',
+  download: "Instagram could not download the media. Check that Cloudy's media link is reachable from the internet (Settings → Media publishing).",
 } as const;
 
 export const errorTable: readonly InstagramErrorRow[] = [
@@ -67,14 +69,8 @@ export const errorTable: readonly InstagramErrorRow[] = [
   { match: { code: 24, subcode: 2207006 }, kind: 'validation', userMessage: 'Instagram could not find the prepared media (permission or token problem).', retryable: false },
 
   // --- media download (the public media URL)
-  {
-    match: { code: 9004 },
-    kind: 'media_rejected',
-    rule: 'media.public_url',
-    userMessage: 'Instagram could not download the media. Check that the media tunnel (MEDIA_PUBLIC_URL) is running and reachable.',
-    retryable: false,
-  },
-  { match: { subcode: 2207052 }, kind: 'media_rejected', rule: 'media.public_url', userMessage: 'Instagram could not download the media. Check that the media tunnel (MEDIA_PUBLIC_URL) is running and reachable.', retryable: false },
+  { match: { code: 9004 }, kind: 'media_rejected', rule: 'media.public_url', userMessage: MSG.download, retryable: false },
+  { match: { subcode: 2207052 }, kind: 'media_rejected', rule: 'media.public_url', userMessage: MSG.download, retryable: false },
   { match: { code: -2, subcode: 2207003 }, kind: 'transient', userMessage: 'Instagram timed out downloading the media; retrying.', retryable: true },
   { match: { code: -2, subcode: 2207020 }, kind: 'transient', userMessage: 'The media link expired before Instagram fetched it; retrying.', retryable: true },
   { match: { code: [-1, -2] }, kind: 'transient', userMessage: MSG.trouble, retryable: true, ambiguousAfterSend: true },
@@ -98,8 +94,9 @@ export const errorTable: readonly InstagramErrorRow[] = [
   // --- temporary / unknown platform errors
   { match: { code: [1, 2] }, kind: 'transient', userMessage: MSG.trouble, retryable: true, ambiguousAfterSend: true },
   { match: { status: { min: 500, max: 599 } }, kind: 'transient', userMessage: MSG.trouble, retryable: true, ambiguousAfterSend: true },
-  // No message-pattern rows: every documented case above has a structured code. The one documented
-  // text match ("does not exist", spec §4 verify) is isMissingObject() below.
+  // No message-pattern rows: every documented case above has a structured code. The documented text
+  // matches are isMissingObject() ("does not exist", spec §4 verify) and isNotProfessionalAccount()
+  // (spec §2) below.
 ];
 
 /** Graph error facts from a response (`parsed` is false when the body has no Graph error object). */
@@ -169,6 +166,17 @@ export function isMissingObject(res: Pick<HttpResponse, 'status' | 'json'>): boo
   if (!f.parsed) return false;
   if (String(f.code) === '100' && String(f.subcode) === '33') return true;
   return f.message !== undefined && /does not exist/i.test(f.message);
+}
+
+/**
+ * connect(): Meta refuses a personal (non-professional) account with "(#10) Access is denied because
+ * the instagram account type is not business or creator" (Unified login eligibility page; spec §2).
+ * Code 10 alone means a missing permission, so only the documented text tells the two apart.
+ */
+export function isNotProfessionalAccount(res: Pick<HttpResponse, 'status' | 'json'>): boolean {
+  const f = instagramErrorFacts(res);
+  if (!f.parsed || String(f.code) !== '10' || f.message === undefined) return false;
+  return /account type is not business or creator/i.test(f.message);
 }
 
 /**

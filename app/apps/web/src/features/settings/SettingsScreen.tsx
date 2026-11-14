@@ -179,8 +179,8 @@ function MediaSection() {
         <span id="media-title">Media publishing</span>
       </PanelTitle>
       <p className="-mt-1 mb-4 text-sm text-ink-2">
-        Instagram downloads media from a public HTTPS link. Set <code className="rounded bg-slate-100 px-1 font-mono text-xs">MEDIA_PUBLIC_URL</code> in <code className="rounded bg-slate-100 px-1 font-mono text-xs">.env</code> to your tunnel address
-        (it serves only signed media links), then restart CloudClipp.
+        Instagram downloads media from a public HTTPS link. On Hostinger that is your site's own address, so leave <code className="rounded bg-slate-100 px-1 font-mono text-xs">MEDIA_PUBLIC_URL</code> unset. On a PC, set it in{' '}
+        <code className="rounded bg-slate-100 px-1 font-mono text-xs">.env</code> to your tunnel address (it serves only signed media links), then restart Cloudy.
       </p>
       <div className="rounded-control bg-white/65 p-3" aria-live="polite">
         {doctor.isPending || doctor.isFetching ? (
@@ -206,7 +206,7 @@ function MediaSection() {
           Test public access
         </Button>
         <Button variant="soft" icon={<BookOpen size={15} />} onClick={() => setGuide(true)}>
-          Tunnel guide
+          Tunnel guide (PC only)
         </Button>
       </div>
       <GuideDrawer guide="public-media-tunnel" open={guide} onClose={() => setGuide(false)} />

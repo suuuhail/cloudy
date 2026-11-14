@@ -1,11 +1,12 @@
 /**
- * Instagram connector (connectors.md §3, platforms/instagram.md). Instagram API with Instagram
- * Login, owner-pasted long-lived token, media passed as public https URLs (MEDIA_PUBLIC_URL).
+ * Instagram connector (connectors.md §3, platforms/instagram.md v2, ADR 0006). Instagram API with
+ * Unified login on graph.facebook.com, owner-pasted token from the Meta app's "Generate access
+ * tokens", media passed as public https URLs (MEDIA_PUBLIC_URL, or APP_URL/m/… on Hostinger).
  *
  * | Operation | Calls (spec §4)                                                                         |
  * |-----------|-----------------------------------------------------------------------------------------|
- * | connect   | GET /me (professional accounts only)                                                    |
- * | refresh   | GET /refresh_access_token?grant_type=ig_refresh_token (24 h old, then < 50 days left)   |
+ * | connect   | GET /me/assigned_instagram_accounts, then GET /{ig_id} for the card (spec §2)           |
+ * | refresh   | none: the expiry is the owner's; an expired token needs a new paste (spec §3)            |
  * | probe     | GET /{ig_id}/content_publishing_limit (live quota)                                      |
  * | prepare   | POST /{ig_id}/media (image / reel / carousel items + carousel), poll until FINISHED     |
  * | commit    | POST /{ig_id}/media_publish (the irreversible call), then GET /{media_id} permalink     |
@@ -24,7 +25,6 @@ import {
   countHashtags,
   countMentions,
   INSTAGRAM_LIMITS,
-  INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES,
   type ErrorKind,
   type InstagramSettings,
   type ValidationResult,
@@ -52,17 +52,13 @@ import {
   type VerifyResult,
 } from '../sdk';
 import * as api from './api';
-import { classifyInstagramError, instagramUserMessage, isMissingContainer, isMissingObject, type InstagramErrorClass } from './errors';
+import { classifyInstagramError, instagramUserMessage, isMissingContainer, isMissingObject, isNotProfessionalAccount, type InstagramErrorClass } from './errors';
 import { manifest } from './manifest';
 
 const SECOND = 1000;
 const HOUR = 3600 * SECOND;
-const DAY = 24 * HOUR;
 
-/** Token policy (spec §3). */
-const TOKEN_LIFETIME_MS = INSTAGRAM_LIMITS.tokenLifetimeSeconds * SECOND;
-const FIRST_REFRESH_AFTER_MS = 24 * HOUR;
-const REFRESH_WHEN_REMAINING_MS = 50 * DAY;
+const NOT_PROFESSIONAL = 'Switch this account to a professional account.';
 /** Containers expire 24 h after creation; reuse one only with this much life left after due time. */
 const CONTAINER_LIFETIME_MS = INSTAGRAM_LIMITS.containerLifetimeSeconds * SECOND;
 const CONTAINER_REUSE_MARGIN_MS = HOUR;
@@ -70,9 +66,9 @@ const CONTAINER_REUSE_MARGIN_MS = HOUR;
 type NonUnknownKind = Exclude<ErrorKind, 'outcome_unknown'>;
 
 export interface InstagramConnectorOptions {
-  /** Container status poll interval (spec §4: every 15 s). */
+  /** Container status poll interval (spec §4: Meta recommends once per minute). */
   pollIntervalMs?: number;
-  /** Longest wait for a container with video (spec §4: up to 10 min). */
+  /** Longest wait for a container with video in one prepare run (spec §4: no more than 5 min). */
   maxVideoWaitMs?: number;
   /** Longest wait for image-only containers. */
   maxImageWaitMs?: number;
@@ -173,6 +169,7 @@ function errorFromClass(c: InstagramErrorClass): ConnectorError {
 }
 
 function errorFromResponse(res: HttpResponse, now: Date): ConnectorError {
+  if (isNotProfessionalAccount(res)) return new ConnectorError('validation', NOT_PROFESSIONAL, { status: res.status, field: 'accessToken', rule: 'account_type' });
   return errorFromClass(classifyInstagramError(res, now));
 }
 
@@ -220,8 +217,8 @@ export interface InstagramConnectorExtras {
 export type InstagramConnector = Connector<InstagramSettings> & InstagramConnectorExtras;
 
 export function createInstagramConnector(options: InstagramConnectorOptions = {}): InstagramConnector {
-  const pollIntervalMs = options.pollIntervalMs ?? 15 * SECOND;
-  const maxVideoWaitMs = options.maxVideoWaitMs ?? 10 * 60 * SECOND;
+  const pollIntervalMs = options.pollIntervalMs ?? 60 * SECOND;
+  const maxVideoWaitMs = options.maxVideoWaitMs ?? 5 * 60 * SECOND;
   const maxImageWaitMs = options.maxImageWaitMs ?? 3 * 60 * SECOND;
   const sleep = options.sleep ?? abortableSleep;
 
@@ -255,7 +252,7 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
 
   function publicUrl(ctx: Ctx, assetId: string, renditionId: string | null): string {
     if (!ctx.config.mediaPublicUrl) {
-      throw new ConnectorError('validation', 'Instagram downloads media from a public link. Set MEDIA_PUBLIC_URL (see docs/guides/public-media-tunnel.md).', {
+      throw new ConnectorError('validation', 'Instagram downloads media from a public link. Use an https APP_URL, or set MEDIA_PUBLIC_URL on a PC (see docs/guides/public-media-tunnel.md).', {
         rule: 'media.public_url',
       });
     }
@@ -334,14 +331,19 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
     if (!parsed.success) throw new ConnectorError('transient', 'Instagram returned an unreadable media list; retrying.');
     const want = normaliseForFingerprint(part.text);
     const since = lookupWindowStart(dispatchedAt).getTime();
+    // A reel reads back as media_type VIDEO; media_product_type REELS tells it apart (spec §4).
     const wantType = mediaType === 'CAROUSEL' ? 'CAROUSEL_ALBUM' : mediaType === 'REELS' ? 'VIDEO' : mediaType === 'IMAGE' ? 'IMAGE' : null;
+    const typeMatches = (m: api.InstagramMedia): boolean => {
+      if (mediaType === 'REELS' && m.media_product_type !== undefined) return m.media_product_type === 'REELS';
+      return wantType === null || m.media_type === undefined || m.media_type === wantType;
+    };
     const candidates = parsed.data.data
       .map((m) => ({ m, t: parsePlatformTime(m.timestamp) }))
       .filter(({ m, t }) => t !== null && t.getTime() >= since)
       .filter(({ m }) => normaliseForFingerprint(m.caption) === want)
       // A post already recorded for another delivery on this account is not this part's post.
       .filter(({ m }) => !claimed.has(m.id))
-      .filter(({ m }) => wantType === null || m.media_type === undefined || m.media_type === wantType)
+      .filter(({ m }) => typeMatches(m))
       .sort((a, b) => Math.abs((a.t?.getTime() ?? 0) - dispatchedAt.getTime()) - Math.abs((b.t?.getTime() ?? 0) - dispatchedAt.getTime()));
     return candidates[0]?.m ?? null;
   }
@@ -365,56 +367,60 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
     async connect(ctx: ConnectCtx, input) {
       if (input.kind !== 'token') throw new ConnectorError('validation', 'Instagram connects with a pasted access token.', { field: 'accessToken' });
       const token = input.accessToken.trim();
-      const res = await call(() => api.getMe(ctx.http, { version: ctx.config.instagramGraphVersion, token, signal: ctx.signal }));
+      const v = ctx.config.instagramGraphVersion;
+      // Spec §2: the accounts this token can use. A dashboard test token is made for one account.
+      const res = await call(() => api.getAssignedAccounts(ctx.http, { version: v, token, signal: ctx.signal }));
       if (!res.ok) throw errorFromResponse(res, ctx.now());
-      const parsed = api.meSchema.safeParse(res.json);
+      const parsed = api.assignedAccountsSchema.safeParse(res.json);
       if (!parsed.success) throw new ConnectorError('validation', 'Instagram returned an unexpected answer for this token.', { field: 'accessToken' });
-      const me = parsed.data;
-      const accountType = me.account_type ?? '';
-      if (!(INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES as readonly string[]).includes(accountType)) {
-        throw new ConnectorError('validation', 'Switch this account to a professional account.', { field: 'accessToken', rule: 'account_type' });
+      const accounts = parsed.data.data;
+      const first = accounts[0];
+      if (first === undefined) {
+        throw new ConnectorError('validation', 'This token has no Instagram account. Generate it again under "Generate access tokens" in your Meta app.', { field: 'accessToken' });
       }
-      const igUserId = me.user_id ?? me.id;
-      if (!igUserId) throw new ConnectorError('validation', 'Instagram did not return the account id for this token.', { field: 'accessToken' });
-      const now = ctx.now();
-      ctx.log.info({ connector: 'instagram', external_id: igUserId, account_type: accountType }, 'instagram token validated');
+      if (accounts.length > 1) {
+        const names = accounts.map((a) => (a.username ? `@${a.username}` : a.id)).join(', ');
+        throw new ConnectorError('validation', `This token covers several Instagram accounts (${names}). Generate a token for one account at a time.`, { field: 'accessToken' });
+      }
+      const igUserId = first.id;
+      // The channel card: name and picture. If Meta refuses those fields, the username from the list is enough.
+      let account: api.InstagramAccount | null = null;
+      const acc = await call(() => api.getAccount(ctx.http, { version: v, token, igUserId, signal: ctx.signal }));
+      if (acc.ok) {
+        const a = api.accountSchema.safeParse(acc.json);
+        if (a.success) account = a.data;
+      } else {
+        const failure = errorFromResponse(acc, ctx.now());
+        if (failure.kind !== 'validation' || failure.rule === 'account_type') throw failure;
+        ctx.log.warn({ connector: 'instagram', external_id: igUserId, platform_code: failure.platformCode ?? null }, 'instagram account details unavailable; using the username');
+      }
+      const username = account?.username ?? first.username ?? igUserId;
+      ctx.log.info({ connector: 'instagram', external_id: igUserId, expires: input.expiresAt ? input.expiresAt.toISOString() : 'never' }, 'instagram token validated');
       return {
         externalId: igUserId,
-        displayName: me.name && me.name.trim() !== '' ? me.name : me.username,
-        handle: me.username,
-        avatarUrl: me.profile_picture_url ?? null,
+        displayName: account?.name && account.name.trim() !== '' ? account.name : username,
+        handle: username,
+        avatarUrl: account?.profile_picture_url ?? null,
         credential: {
           kind: 'token',
           secret: { accessToken: token, tokenType: 'bearer' },
-          expiresAt: new Date(now.getTime() + TOKEN_LIFETIME_MS),
-          refreshAfter: new Date(now.getTime() + FIRST_REFRESH_AFTER_MS),
+          // Spec §3: the lifetime comes from the owner's Meta login configuration (null: never expires).
+          expiresAt: input.expiresAt ?? null,
+          refreshAfter: null,
         },
         capabilities: { ...manifest.capabilities },
-        settings: { accountType, username: me.username },
-        info: { username: me.username, accountType },
+        settings: { username },
+        info: { username },
       };
     },
 
     // --------------------------------------------------------------------------------- refresh
     async refresh(ctx: RefreshCtx, credential: CredentialData) {
-      const now = ctx.now();
-      // A token must be at least 24 h old to refresh (spec §3): before refresh_after there is nothing to do.
-      if (credential.refreshAfter && now.getTime() < credential.refreshAfter.getTime()) return { credential };
-      const res = await call(() => api.refreshToken(ctx.http, { token: credential.secret.accessToken, signal: ctx.signal }));
-      if (!res.ok) throw errorFromResponse(res, now);
-      const parsed = api.refreshSchema.safeParse(res.json);
-      if (!parsed.success) throw new ConnectorError('transient', 'Instagram returned an unreadable token refresh answer; retrying.');
-      const expiresAt = new Date(now.getTime() + (parsed.data.expires_in !== undefined ? parsed.data.expires_in * SECOND : TOKEN_LIFETIME_MS));
-      const refreshAfter = new Date(Math.max(now.getTime() + FIRST_REFRESH_AFTER_MS, expiresAt.getTime() - REFRESH_WHEN_REMAINING_MS));
-      ctx.log.info({ connector: 'instagram', channel_id: ctx.channel.id, expires_at: expiresAt.toISOString() }, 'instagram token refreshed');
-      return {
-        credential: {
-          kind: credential.kind,
-          secret: { ...credential.secret, accessToken: parsed.data.access_token, ...(parsed.data.token_type ? { tokenType: parsed.data.token_type } : {}) },
-          expiresAt,
-          refreshAfter,
-        },
-      };
+      // Nothing to renew (spec §3, ADR 0006). A still-valid token is handed back unchanged; an expired one needs the owner.
+      if (credential.expiresAt && credential.expiresAt.getTime() <= ctx.now().getTime()) {
+        throw new ConnectorError('auth_revoked', 'The Instagram token ran out. Generate a new one in your Meta app and reconnect the channel.');
+      }
+      return { credential: { ...credential, refreshAfter: null } };
     },
 
     // --------------------------------------------------------------------------------- probe
@@ -619,7 +625,7 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
     // --------------------------------------------------------------------------------- verify
     async verify(ctx, id): Promise<VerifyResult> {
       const token = await accessToken(ctx);
-      const res = await call(() => api.getMedia(ctx.http, { version: version(ctx), token, mediaId: id, fields: 'id,permalink', signal: ctx.signal }));
+      const res = await call(() => api.getMedia(ctx.http, { version: version(ctx), token, mediaId: id, fields: 'id,permalink,media_product_type', signal: ctx.signal }));
       if (res.ok) {
         const parsed = api.mediaSchema.safeParse(res.json);
         if (!parsed.success) throw new ConnectorError('transient', 'Instagram returned an unreadable media object; checking again later.');

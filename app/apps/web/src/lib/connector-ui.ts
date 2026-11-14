@@ -77,6 +77,8 @@ export interface ConnectorUi {
     guide?: GuideId;
     /** Where to find the token (token paste flows). */
     tokenHelp?: string;
+    /** Where to find how long the token lasts (token paste flows). */
+    expiryHelp?: string;
     /** Button text that starts an OAuth flow. */
     oauthLabel?: string;
     /** OAuth flows: what to do when the owner's platform app is not saved yet. */
@@ -166,17 +168,18 @@ export const CONNECTOR_UI: Readonly<Record<ConnectorId, ConnectorUi>> = {
       },
     },
     connect: {
-      blurb: 'Paste a long-lived token from your own Meta app (development mode, no review needed).',
+      blurb: 'Paste a token from your own Meta app (Unified login, development mode, no review needed).',
       checklist: [
         'Your Instagram account is Professional (Business or Creator).',
-        'You created a Meta app with the Instagram use case, in Development mode.',
-        'The app has instagram_business_basic and instagram_business_content_publish.',
+        'Your Meta app is owned by your business portfolio and stays in Development mode.',
+        'Its Unified login configuration has instagram_basic and instagram_content_publish.',
         'Your account is an Instagram Tester on the app, and you accepted the invite.',
-        'You generated an access token and copied it (Meta shows it only once).',
-        'For publishing: the media tunnel is running and MEDIA_PUBLIC_URL is set.',
+        'You generated a token for this account and copied it (Meta shows it only once).',
+        'You know how long the token lasts (the configuration preview shows it).',
       ],
       guide: 'connect-instagram',
-      tokenHelp: 'App dashboard → Instagram use case → API setup with Instagram business login → Generate token.',
+      tokenHelp: 'App dashboard → Use cases → Instagram API → Customize → API setup with Unified login → Generate access tokens → Generate token.',
+      expiryHelp: "Your Meta app's login configuration shows it (API setup with Unified login → the configuration preview).",
     },
   },
   youtube: {

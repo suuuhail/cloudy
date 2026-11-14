@@ -8,5 +8,7 @@ One file per decision: dated, in plain language, written or reviewed by the owne
 | [0002](0002-hostinger-business-hosting.md) | Run on Hostinger Business web hosting, with the engine driven by cron | Accepted; cron design proposed until the hosting test |
 | [0003](0003-mariadb-instead-of-postgres.md) | MariaDB instead of Postgres | Accepted |
 | [0004](0004-single-owner.md) | A single owner with many channels | Accepted |
+| [0005](0005-hostinger-runtime.md) | How Cloudy runs on Hostinger | Proposed |
+| [0006](0006-instagram-unified-login.md) | Instagram through Meta's Unified login (changes the Instagram spec to v2) | Accepted |
 
 CloudClipp's records 0002 (Postgres only) and 0003 (first-run scope) are not copied: 0002 is replaced here by 0003, and the first-run scope is described in `docs/spec/first-run.md`.

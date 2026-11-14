@@ -3,8 +3,8 @@
  * HTTP client's injectable `fetch`, a capturing logger, fake media helpers and a Ctx builder.
  *
  *   const fp = new FakePlatform();
- *   fp.on('GET', '/v25.0/me', { json: { user_id: '1784', username: 'acme', account_type: 'BUSINESS' } });
- *   fp.on('GET', /\/v25\.0\/ctr-\d+$/, [{ json: { status_code: 'IN_PROGRESS' } }, { json: { status_code: 'FINISHED' } }]);
+ *   fp.on('GET', '/v27.0/me/assigned_instagram_accounts', { json: { data: [{ id: '1784', username: 'acme' }] } });
+ *   fp.on('GET', /\/v27\.0\/ctr-\d+$/, [{ json: { status_code: 'IN_PROGRESS' } }, { json: { status_code: 'FINISHED' } }]);
  *   const ctx = testCtx({ fp, connectorId: 'instagram', externalId: '1784' });
  *
  * Replies given as an array are used in order; the last one repeats. A handler may throw a
@@ -192,7 +192,7 @@ export function runtimeConfig(overrides: Partial<ConnectorRuntimeConfig> = {}): 
   return {
     appUrl: 'http://localhost:5173',
     mediaPublicUrl: 'https://media.example.test',
-    instagramGraphVersion: 'v25.0',
+    instagramGraphVersion: 'v27.0',
     linkedinApiVersion: '202610',
     sandboxBaseUrl: 'http://127.0.0.1:18787/sandbox-platform',
     ...overrides,

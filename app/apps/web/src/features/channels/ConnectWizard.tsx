@@ -7,6 +7,7 @@ import {
   SANDBOX_PROFILE_INFO,
   SANDBOX_PROFILES,
   type AppCredentialPlatform,
+  type ConnectInstagramTokenBody,
   type ConnectInstagramTokenResponse,
   type ConnectKind,
   type ConnectorId,
@@ -110,11 +111,15 @@ function TokenPasteFlow({ choice, step, setStep, onDone, reconnect }: { choice: 
   const [token, setToken] = useState('');
   const [show, setShow] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // platforms/instagram.md §3: the lifetime comes from the owner's Meta login configuration; nothing is pre-selected.
+  const [expiry, setExpiry] = useState<'never' | 'days' | undefined>(undefined);
+  const [days, setDays] = useState('');
+  const [expiryError, setExpiryError] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
   const [result, setResult] = useState<ConnectInstagramTokenResponse | null>(null);
 
   const connect = useMutation({
-    mutationFn: (accessToken: string) => api.connectInstagramToken({ body: { accessToken } }),
+    mutationFn: (body: ConnectInstagramTokenBody) => api.connectInstagramToken({ body }),
     onSuccess: (res) => {
       setToken('');
       setResult(res);
@@ -129,10 +134,17 @@ function TokenPasteFlow({ choice, step, setStep, onDone, reconnect }: { choice: 
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    const parsed = connectInstagramTokenBodySchema.safeParse({ accessToken: token });
-    if (!parsed.success) return setError(parsed.error.issues[0]?.message ?? 'Paste the token');
-    setError(null);
-    connect.mutate(parsed.data.accessToken);
+    if (expiry === undefined) {
+      setExpiryError('Choose how long the token lasts');
+    }
+    const tokenLifetimeDays = expiry === 'days' ? (days.trim() === '' ? Number.NaN : Number(days)) : null;
+    const parsed = connectInstagramTokenBodySchema.safeParse({ accessToken: token, tokenLifetimeDays });
+    const tokenIssue = parsed.success ? undefined : parsed.error.issues.find((i) => i.path[0] === 'accessToken');
+    const daysIssue = parsed.success ? undefined : parsed.error.issues.find((i) => i.path[0] === 'tokenLifetimeDays');
+    setError(tokenIssue ? tokenIssue.message : null);
+    if (expiry !== undefined) setExpiryError(daysIssue ? daysIssue.message : null);
+    if (!parsed.success || expiry === undefined) return;
+    connect.mutate(parsed.data);
   };
 
   return (
@@ -173,9 +185,39 @@ function TokenPasteFlow({ choice, step, setStep, onDone, reconnect }: { choice: 
               }
             />
           </Field>
+          <div>
+            <p id="token-expiry" className="mb-1.5 text-xs font-bold text-ink-2">
+              How long does this token last? <span className="text-tone-rose">*</span>
+            </p>
+            <RadioCards
+              labelledBy="token-expiry"
+              describedBy="token-expiry-help"
+              value={expiry}
+              onValueChange={(v) => {
+                setExpiry(v);
+                setExpiryError(null);
+              }}
+              invalid={expiryError !== null && expiry === undefined}
+              columns={2}
+              size="sm"
+              options={[
+                { value: 'never', label: 'Never expires' },
+                { value: 'days', label: 'A number of days' },
+              ]}
+            />
+            <p id="token-expiry-help" className="mt-1.5 text-xs text-muted-strong">
+              {ui.connect.expiryHelp ?? 'Your Meta app shows this when you set up the token.'}
+            </p>
+            {expiry === undefined && expiryError ? <p className="mt-1 text-xs font-semibold text-tone-rose">{expiryError}</p> : null}
+          </div>
+          {expiry === 'days' ? (
+            <Field label="Days until it expires" error={expiryError} required>
+              <Input type="number" inputMode="numeric" min={1} step={1} value={days} onChange={(e) => setDays(e.target.value)} />
+            </Field>
+          ) : null}
           <p className="flex items-start gap-2 text-xs text-ink-2">
             <ShieldCheck size={15} className="mt-0.5 shrink-0 text-tone-emerald" aria-hidden="true" />
-            The token goes straight to your CloudClipp server, which checks it with {choice.name} and stores it encrypted. It is never shown again.
+            The token goes straight to your Cloudy server, which checks it with {choice.name} and stores it encrypted. It is never shown again.
           </p>
           <p className="text-xs text-muted-strong">Needs: {choice.scopes.join(', ')}</p>
         </form>
@@ -188,11 +230,15 @@ function TokenPasteFlow({ choice, step, setStep, onDone, reconnect }: { choice: 
           <h3 className="text-lg font-extrabold text-ink">{result.reconnected ? 'Reconnected' : 'Connected'} @{result.account.username}</h3>
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-left text-sm">
             <dt className="font-semibold text-ink-2">Account type</dt>
-            <dd className="text-ink">{result.account.accountType === 'MEDIA_CREATOR' ? 'Creator' : 'Business'}</dd>
+            <dd className="text-ink">{result.account.accountType === 'MEDIA_CREATOR' ? 'Creator' : result.account.accountType === 'BUSINESS' ? 'Business' : 'Professional'}</dd>
             <dt className="font-semibold text-ink-2">Token expires</dt>
-            <dd className="text-ink">about {formatDateTime(result.account.expiresAt, tz)}</dd>
+            <dd className="text-ink">{result.account.expiresAt ? `about ${formatDateTime(result.account.expiresAt, tz)}` : 'Never'}</dd>
           </dl>
-          <p className="max-w-sm text-xs text-ink-2">CloudClipp refreshes the token automatically, starting 24 hours from now.</p>
+          <p className="max-w-sm text-xs text-ink-2">
+            {result.account.expiresAt
+              ? 'Cloudy warns you two weeks and three days before it ends. Then generate a new token and use Reconnect.'
+              : 'If Meta ever stops the token, Cloudy tells you and asks for a new one.'}
+          </p>
         </motion.div>
       ) : null}
       <WizardFooter>

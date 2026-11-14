@@ -13,14 +13,14 @@ import { pkceChallenge } from '../../src/connectors/youtube/oauth';
 import { readCredential, tokenSecretSchema } from '../../src/vault/credentials';
 import { useTestDatabase } from '../helpers/db';
 import { cookieFrom, createTestApp, jsonInit, signUp, type TestApp } from '../helpers/fixtures';
-import { captureLogger, FakePlatform, formOf, type FakeReply } from './fake-platform';
+import { captureLogger, FakePlatform, formOf } from './fake-platform';
 
 const tdb = useTestDatabase();
 
 const IG = '17841400000000009';
-const IG_TOKEN = 'IGQVJ-route-test-token-0123456789abcdef';
-const IG_TOKEN_2 = 'IGQVJ-route-test-token-second-fedcba9876';
-const IG_TOKEN_3 = 'IGQVJ-route-test-token-refreshed-55555';
+const IG_TOKEN = 'EAAG-route-test-token-0123456789abcdef';
+const IG_TOKEN_2 = 'EAAG-route-test-token-second-fedcba9876';
+const IG_TOKEN_3 = 'EAAG-route-test-token-third-55555555';
 const CLIENT_ID = 'client-route.apps.googleusercontent.com';
 const CLIENT_SECRET = 'GOCSPX-route-test-client-secret';
 const YT_TOKEN = 'ya29.route-test-access-token';
@@ -60,8 +60,13 @@ const fakeSandbox: Connector = {
   },
 };
 
-function igMe(accountType = 'BUSINESS'): FakeReply {
-  return { json: { user_id: IG, username: 'acme.studio', name: 'Acme Studio', account_type: accountType, profile_picture_url: 'https://cdn.example/p.jpg' } };
+const IG_V = '/v27.0';
+const NOT_PRO = { status: 400, json: { error: { message: '(#10) Access is denied because the instagram account type is not business or creator.', type: 'OAuthException', code: 10 } } };
+
+/** The two reads of an Instagram connect (spec v2 §2); `professional: false` makes Meta refuse the account. */
+function installIgAccount(professional = true): void {
+  fp.on('GET', `${IG_V}/me/assigned_instagram_accounts`, { json: { data: [{ id: IG, username: 'acme.studio' }] } });
+  fp.on('GET', `${IG_V}/${IG}`, professional ? { json: { id: IG, username: 'acme.studio', name: 'Acme Studio', profile_picture_url: 'https://cdn.example/p.jpg' } } : NOT_PRO);
 }
 
 async function get(path: string, c = cookie): Promise<Response> {
@@ -94,7 +99,7 @@ describe('GET /api/connectors', () => {
     expect(body.items.map((i) => i.id)).toEqual(['instagram', 'youtube', 'linkedin', 'sandbox']);
     const by = Object.fromEntries(body.items.map((i) => [i.id, i]));
     expect(by.instagram?.setup.issues.map((i) => i.code)).toEqual(['needs_media_public_url']);
-    expect(by.instagram?.apiVersion.value).toBe('v25.0');
+    expect(by.instagram?.apiVersion.value).toBe('v27.0');
     expect(by.youtube?.setup.issues.map((i) => i.code)).toEqual(['needs_app_credential']);
     expect(by.linkedin?.setup.issues.map((i) => i.code)).toEqual(['needs_app_credential']);
     expect(by.linkedin?.apiVersion.value).toBe('202610');
@@ -141,80 +146,82 @@ describe('platform apps (app credentials)', () => {
   });
 });
 
-describe('Instagram token connect', () => {
-  it('creates the channel, then a reconnect keeps the channel id and replaces the credential', async () => {
-    fp.on('GET', '/v25.0/me', igMe());
-    let res = await send('POST', '/api/connect/instagram/token', { accessToken: IG_TOKEN });
+describe('Instagram token connect (Unified login, spec v2)', () => {
+  it('creates the channel with the stated expiry, then a reconnect keeps the channel id and replaces the credential', async () => {
+    installIgAccount();
+    let res = await send('POST', '/api/connect/instagram/token', { accessToken: IG_TOKEN, tokenLifetimeDays: 60 });
     expect(res.status).toBe(200);
     const text = await res.text();
     expect(text).not.toContain(IG_TOKEN);
-    const first = JSON.parse(text) as { channel: { id: string; tokenExpiresAt: string; quota: unknown; health: string; externalId: string }; reconnected: boolean; account: unknown };
+    const first = JSON.parse(text) as { channel: { id: string; tokenExpiresAt: string; quota: unknown; health: string; externalId: string; displayName: string }; reconnected: boolean; account: unknown };
     expect(first.reconnected).toBe(false);
-    expect(first.channel).toMatchObject({ externalId: IG, health: 'healthy', quota: { used: 0, total: 50, resetAt: null, label: 'publishes in 24 h' } });
+    expect(first.channel).toMatchObject({ externalId: IG, displayName: 'Acme Studio', health: 'healthy', quota: { used: 0, total: 50, resetAt: null, label: 'publishes in 24 h' } });
     expect(Date.parse(first.channel.tokenExpiresAt) - clock.getTime()).toBe(60 * 86_400_000);
-    expect(first.account).toEqual({ username: 'acme.studio', accountType: 'BUSINESS', expiresAt: first.channel.tokenExpiresAt });
-    const meCall = fp.callsTo('GET', '/v25.0/me').at(-1);
-    expect(meCall?.url.searchParams.get('access_token')).toBe(IG_TOKEN);
+    expect(first.account).toEqual({ username: 'acme.studio', accountType: null, expiresAt: first.channel.tokenExpiresAt });
+    const listCall = fp.callsTo('GET', `${IG_V}/me/assigned_instagram_accounts`).at(-1);
+    expect(listCall?.url.origin).toBe('https://graph.facebook.com');
+    expect(listCall?.url.searchParams.get('access_token')).toBe(IG_TOKEN);
 
-    res = await send('POST', '/api/connect/instagram/token', { accessToken: IG_TOKEN_2 });
-    const second = (await res.json()) as { channel: { id: string }; reconnected: boolean };
-    expect(second).toMatchObject({ reconnected: true, channel: { id: first.channel.id } });
+    // the reconnect uses a token that never expires
+    res = await send('POST', '/api/connect/instagram/token', { accessToken: IG_TOKEN_2, tokenLifetimeDays: null });
+    const second = (await res.json()) as { channel: { id: string; tokenExpiresAt: string | null }; reconnected: boolean; account: { expiresAt: string | null } };
+    expect(second).toMatchObject({ reconnected: true, channel: { id: first.channel.id, tokenExpiresAt: null }, account: { expiresAt: null } });
 
     const owner = tdb().dbs.owner;
     const ch = await owner.selectFrom('channel').selectAll().where('id', '=', first.channel.id).executeTakeFirstOrThrow();
     const cred = await readCredential(owner, ta.deps.vault, workspaceId, ch.credential_id ?? '', tokenSecretSchema);
     expect(cred?.secret.accessToken).toBe(IG_TOKEN_2);
     expect(cred?.version).toBe(2);
-    expect(cred?.refreshAfter?.getTime()).toBe(clock.getTime() + 86_400_000);
+    expect(cred?.expiresAt).toBeNull();
+    expect(cred?.refreshAfter).toBeNull();
     expect(await owner.selectFrom('channel').select('id').where('workspace_id', '=', workspaceId).where('connector_id', '=', 'instagram').execute()).toHaveLength(1);
   });
 
-  it('refuses a personal account with a 422 problem', async () => {
-    fp.on('GET', '/v25.0/me', igMe('PERSONAL'));
-    const res = await send('POST', '/api/connect/instagram/token', { accessToken: IG_TOKEN });
-    expect(res.status).toBe(422);
-    expect(await res.json()).toMatchObject({ code: 'validation', detail: 'Switch this account to a professional account.' });
-    fp.on('GET', '/v25.0/me', igMe());
+  it('requires the token lifetime (a number of days, or null for never)', async () => {
+    for (const body of [{ accessToken: IG_TOKEN }, { accessToken: IG_TOKEN, tokenLifetimeDays: 0 }, { accessToken: IG_TOKEN, tokenLifetimeDays: 1.5 }]) {
+      const res = await send('POST', '/api/connect/instagram/token', body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(await res.text()).not.toContain(IG_TOKEN);
+    }
   });
 
-  it('lists the channel, checks it (live quota) and refreshes the token', async () => {
+  it('refuses a personal account with a 422 problem', async () => {
+    installIgAccount(false);
+    const res = await send('POST', '/api/connect/instagram/token', { accessToken: IG_TOKEN, tokenLifetimeDays: 60 });
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ code: 'validation', detail: 'Switch this account to a professional account.' });
+    installIgAccount();
+  });
+
+  it('lists the channel, checks it (live quota), has nothing to refresh, and flags a revoked token', async () => {
     const list = (await (await get('/api/channels')).json()) as { items: { id: string; connectorId: string }[] };
     const ig = list.items.find((i) => i.connectorId === 'instagram');
     if (!ig) throw new Error('instagram channel missing');
 
-    fp.on('GET', `/v25.0/${IG}/content_publishing_limit`, { json: { data: [{ config: { quota_total: 100, quota_duration: 86_400 }, quota_usage: 4 }] } });
+    fp.on('GET', `${IG_V}/${IG}/content_publishing_limit`, { json: { data: [{ config: { quota_total: 100, quota_duration: 86_400 }, quota_usage: 4 }] } });
     let res = await send('POST', `/api/channels/${ig.id}/check`);
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ probe: { health: 'healthy', reason: null, quota: { used: 4, total: 100, label: 'publishes in 24 h' } }, channel: { id: ig.id, quota: { used: 4, total: 100 } } });
 
-    // a token younger than 24 h is not refreshed (nothing to call)
-    const before = fp.callsTo('GET', '/refresh_access_token').length;
+    // nothing renews this token (spec §3, like LinkedIn): the route says so and calls nothing
+    const before = fp.calls.length;
     res = await send('POST', `/api/channels/${ig.id}/refresh`);
-    expect(res.status).toBe(200);
-    expect(fp.callsTo('GET', '/refresh_access_token').length).toBe(before);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'no_credential' });
+    expect(fp.calls.length).toBe(before);
 
-    // two days later it is
-    clock = new Date(clock.getTime() + 2 * 86_400_000);
-    fp.on('GET', '/refresh_access_token', { json: { access_token: IG_TOKEN_3, token_type: 'bearer', expires_in: 5_184_000 } });
-    res = await send('POST', `/api/channels/${ig.id}/refresh`);
+    // a revoked token (code 190) marks the channel needs_reconnect
+    fp.on('GET', `${IG_V}/${IG}/content_publishing_limit`, { status: 400, json: { error: { message: 'Error validating access token', type: 'OAuthException', code: 190, error_subcode: 460 } } });
+    res = await send('POST', `/api/channels/${ig.id}/check`);
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { channel: { tokenExpiresAt: string } };
-    expect(Date.parse(body.channel.tokenExpiresAt)).toBe(clock.getTime() + 5_184_000_000);
-    expect(fp.callsTo('GET', '/refresh_access_token').at(-1)?.url.searchParams.get('access_token')).toBe(IG_TOKEN_2);
-
-    // a revoked token marks the channel needs_reconnect
-    clock = new Date(clock.getTime() + 11 * 86_400_000);
-    fp.on('GET', '/refresh_access_token', { status: 400, json: { error: { message: 'Error validating access token', type: 'OAuthException', code: 190, error_subcode: 460 } } });
-    res = await send('POST', `/api/channels/${ig.id}/refresh`);
-    expect(res.status).toBe(422);
-    expect(await res.json()).toMatchObject({ code: 'auth_revoked' });
+    expect(await res.json()).toMatchObject({ probe: { health: 'needs_reconnect' } });
     const after = (await (await get('/api/channels')).json()) as { items: { id: string; health: string; healthReason: string }[] };
     expect(after.items.find((i) => i.id === ig.id)).toMatchObject({ health: 'needs_reconnect', healthReason: 'Instagram access expired or was revoked. Paste a new token.' });
     const events = await tdb().dbs.owner.selectFrom('event').select(['type', 'payload']).where('subject_id', '=', ig.id).execute();
     expect(events.map((e) => e.type)).toContain('channel.unhealthy');
 
     // reconnecting with a new token recovers it and keeps the id
-    res = await send('POST', '/api/connect/instagram/token', { accessToken: IG_TOKEN_3 });
+    res = await send('POST', '/api/connect/instagram/token', { accessToken: IG_TOKEN_3, tokenLifetimeDays: 60 });
     expect(await res.json()).toMatchObject({ reconnected: true, channel: { id: ig.id, health: 'healthy' } });
     const events2 = await tdb().dbs.owner.selectFrom('event').select(['type']).where('subject_id', '=', ig.id).execute();
     expect(events2.map((e) => e.type)).toContain('channel.recovered');

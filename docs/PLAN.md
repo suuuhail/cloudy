@@ -198,7 +198,7 @@ Scale check: the 3 GB per-database cap holds years of one owner's deliveries and
 - **Claiming a public install.** On the open internet, "first to sign up owns it" is a race. The hosted app therefore asks for a one-time **setup key** (an hPanel environment variable) on the sign-up screen. Without it, nobody can create the owner.
 - **Many channels per platform.** A channel is one connected account. The database allows any number per platform, one row per external account:
   - **YouTube:** press Connect once per channel and pick the Google account or brand channel each time. All channels share your one Google OAuth client, and its daily upload allowance.
-  - **Instagram:** add each of your professional accounts as an Instagram Tester on your Meta app, then connect each one.
+  - **Instagram:** add each of your professional accounts as an Instagram Tester on your Meta app (owned by your business portfolio, Unified login setup), generate a token for each, then connect each one (§5, ADR 0006).
   - **LinkedIn:** sign in once per LinkedIn account; each profile becomes its own channel, all through your one LinkedIn app (§5a).
   - The composer's channel picker lists them all, so one post can go to several at once.
 - **Platform apps** stay as they are: your own Google Cloud project and your own Meta app, entered once in Settings and stored in the vault.
@@ -282,9 +282,11 @@ Built 2026-11-12; the rules are in [spec/campaigns.md](spec/campaigns.md).
 
 ## 5. Instagram: several accounts
 
-- Your Meta app stays in **Development mode**. Add each of your Instagram professional accounts as an **Instagram Tester** in the app's roles, and accept each invite in Instagram's settings.
-- **Today** each account is connected by pasting a long-lived token from the Meta dashboard, refreshed at least every 60 days.
-- **Phase 4** replaces the paste with **Instagram Login OAuth** (authorise, exchange the code, get a 60-day token, refresh proactively), which the hosted HTTPS domain makes possible. Connecting a second or third account is then one click each.
+Changed on 2026-11-14 by [ADR 0006](adr/0006-instagram-unified-login.md): Meta's dashboard now offers only **Unified login** for new setups, so Cloudy uses the Instagram API with Unified login. The rules are in [spec/platforms/instagram.md](spec/platforms/instagram.md) (v2).
+
+- Your Meta app is owned by your own **business portfolio** (Unified login requires one) and stays in **Development mode**. Add each of your Instagram professional accounts as an **Instagram Tester**, and accept each invite on instagram.com.
+- **Today** each account is connected by pasting a token generated under **API setup with Unified login → Generate access tokens**. Its lifetime is set in your login configuration; pick the longest offered. Cloudy warns before it ends and asks for a new one; it does not renew it automatically yet.
+- **Phase 4** replaces the paste with **Facebook Login for Business** (the sign-in that Unified login is built on). Connecting a second or third account is then one click each.
 - No App Review or Business Verification is needed, because every account has a role on your own app.
 
 ## 5a. LinkedIn: your personal profile
@@ -351,7 +353,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 - Create the owner account on the hosted app with the setup key, and turn on two-factor sign-in.
 - Enter your Google and Meta app credentials, add the new redirect URI in Google, and **connect every YouTube channel and Instagram account** (§4, §5).
 - Create your LinkedIn app, **connect your LinkedIn profile**, and confirm the seven open points of the LinkedIn spec (§10 there) with the first real post (§5a).
-- **Instagram Login OAuth** in place of the pasted token.
+- **Facebook Login for Business** (Unified login) in place of the pasted Instagram token (ADR 0006).
 - SMTP email alerts and the daily digest.
 - **A read-only API key for your AI:** it lists deliveries with their campaign, state, due time and permalink, and can filter by campaign.
 - **Ops runbook:**

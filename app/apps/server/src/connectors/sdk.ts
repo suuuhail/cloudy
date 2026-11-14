@@ -204,7 +204,11 @@ export interface RefreshCtx extends BaseCtx {
 // =================================================================================================
 
 export type ConnectInput =
-  | { kind: 'token'; accessToken: string }
+  /**
+   * `expiresAt`: the token's expiry as the owner stated it (null: it does not expire). Present when
+   * the platform cannot report it (platforms/instagram.md §3).
+   */
+  | { kind: 'token'; accessToken: string; expiresAt?: Date | null }
   /** `codeVerifier` is present only for platforms whose sign-in uses PKCE. */
   | { kind: 'oauth_code'; code: string; redirectUri: string; codeVerifier?: string }
   | { kind: 'none'; options: JsonObject };

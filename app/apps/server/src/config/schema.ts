@@ -71,8 +71,8 @@ export const configSchema = z
     FFPROBE_PATH: z.preprocess(emptyToUndefined, z.string().optional()),
     INSTAGRAM_GRAPH_VERSION: z
       .string()
-      .regex(/^v\d+\.\d+$/, 'must look like v25.0')
-      .default('v25.0'),
+      .regex(/^v\d+\.\d+$/, 'must look like v27.0')
+      .default('v27.0'),
     LINKEDIN_API_VERSION: z
       .string()
       .regex(/^\d{6}$/, 'must look like 202610 (YYYYMM)')
@@ -147,7 +147,7 @@ export const CONFIG_VARS: readonly ConfigVarDoc[] = [
   { name: 'DATA_DIR', example: './.data', description: 'Media files (media/), renditions and the dev MariaDB data (mariadb/). Relative paths start at the repository root. On Hostinger: a full path outside the build folder, for example /home/ACCOUNT/domains/YOUR-DOMAIN/cloudy-data.' },
   { name: 'FFMPEG_PATH', example: '', description: 'ffmpeg binary (detected on PATH by npm run setup).' },
   { name: 'FFPROBE_PATH', example: '', description: 'ffprobe binary (detected on PATH by npm run setup).' },
-  { name: 'INSTAGRAM_GRAPH_VERSION', example: 'v25.0', description: 'Pinned Instagram Graph API version.' },
+  { name: 'INSTAGRAM_GRAPH_VERSION', example: 'v27.0', description: 'Pinned Meta Graph API version for Instagram (graph.facebook.com, Unified login).' },
   { name: 'LINKEDIN_API_VERSION', example: '202610', description: 'Pinned LinkedIn API version (YYYYMM). LinkedIn retires each version after about a year; raise it before then.' },
   { name: 'ENABLE_SANDBOX', example: '', description: 'Show the Sandbox connector and mount the fake platform. Empty: on locally, off on Hostinger (where it is not available yet).' },
   { name: 'LOG_LEVEL', example: 'info', description: 'pino level: fatal, error, warn, info, debug, trace or silent.' },

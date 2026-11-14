@@ -30,8 +30,12 @@ function settingChips(settings: Record<string, unknown>): string[] {
  * platform's warning windows; short access tokens that renew themselves are not alarming.
  */
 function tokenLine(channel: Channel, now: number): { text: string; tone: 'rose' | 'amber' | null } {
-  const policy = getPlatform(channel.connectorId).token;
-  if (!channel.tokenExpiresAt) return { text: policy.refresh === 'none' ? 'no token' : 'renews automatically', tone: null };
+  const platform = getPlatform(channel.connectorId);
+  const policy = platform.token;
+  if (!channel.tokenExpiresAt) {
+    // refresh 'none' with no expiry: no token at all (Sandbox), or a token that never expires (Instagram, spec §3).
+    return { text: policy.refresh !== 'none' ? 'renews automatically' : platform.connect === 'none' ? 'no token' : 'does not expire', tone: null };
+  }
   const left = (Date.parse(channel.tokenExpiresAt) - now) / 1000;
   if (policy.refresh === 'oauth_refresh') return left > 0 ? { text: 'renews automatically', tone: null } : { text: 'renewing…', tone: null };
   if (left <= 0) return { text: 'expired', tone: 'rose' };

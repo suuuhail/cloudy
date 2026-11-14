@@ -101,16 +101,19 @@ export function connectRoutes(deps: AppDeps): Hono<AppEnv> {
   r.post('/api/connect/instagram/token', async (c) => {
     const body = await parseJson(c, connectInstagramTokenBodySchema);
     const connectorId: ConnectorId = 'instagram';
-    const result = await deps.connectors[connectorId].connect(connectCtx(deps, c, connectorId), { kind: 'token', accessToken: body.accessToken });
+    // platforms/instagram.md §3: the owner states the lifetime from the Meta login configuration.
+    const tokenExpiresAt = body.tokenLifetimeDays === null ? null : new Date(deps.now().getTime() + body.tokenLifetimeDays * 86_400_000);
+    const result = await deps.connectors[connectorId].connect(connectCtx(deps, c, connectorId), { kind: 'token', accessToken: body.accessToken, expiresAt: tokenExpiresAt });
     const saved = await saveAndView(deps, { workspaceId: c.var.workspaceId, connectorId, result, appCredentialId: null });
-    const expiresAt = result.credential?.expiresAt ?? deps.now();
+    const expiresAt = result.credential?.expiresAt ?? null;
+    const accountType = str(result.info, 'accountType');
     return respond(c, connectInstagramTokenResponseSchema, {
       channel: saved.view,
       reconnected: saved.reconnected,
       account: {
         username: str(result.info, 'username') ?? result.handle ?? result.displayName,
-        accountType: (str(result.info, 'accountType') ?? '') as 'BUSINESS' | 'MEDIA_CREATOR',
-        expiresAt: expiresAt.toISOString(),
+        accountType: accountType === 'BUSINESS' || accountType === 'MEDIA_CREATOR' ? accountType : null,
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
       },
     });
   });

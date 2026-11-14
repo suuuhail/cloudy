@@ -25,7 +25,7 @@ function setup(idempotency: string, token = '') {
     http,
     log: cap.log,
     signal: AbortSignal.timeout(5_000),
-    config: { appUrl: 'http://localhost:5173', mediaPublicUrl: undefined, instagramGraphVersion: 'v25.0', linkedinApiVersion: '202610', sandboxBaseUrl: 'http://127.0.0.1:1/sandbox-platform' },
+    config: { appUrl: 'http://localhost:5173', mediaPublicUrl: undefined, instagramGraphVersion: 'v27.0', linkedinApiVersion: '202610', sandboxBaseUrl: 'http://127.0.0.1:1/sandbox-platform' },
     now: clock.now,
   });
   return { clock, platform, ctx, lines: cap.lines };

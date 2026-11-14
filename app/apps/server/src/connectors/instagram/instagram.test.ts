@@ -8,13 +8,12 @@ import { INSTAGRAM_LIMITS, INSTAGRAM_PREPARE_LEAD_SECONDS, instagramSettingsSche
 import { captureLogger, FakeMedia, FakePlatform, formOf, testConnectCtx, testCtx, testRefreshCtx, transportError, type FakeReply } from '../../../test/connectors/fake-platform';
 import { matchErrorTable } from '../error-table';
 import { ConnectorError, validateManifest, type AttemptInput, type PartInput, type PartMedia, type PreparedRef } from '../sdk';
-import { classifyInstagramError, errorTable, isMissingObject } from './errors';
+import { classifyInstagramError, errorTable, isMissingObject, isNotProfessionalAccount } from './errors';
 import { createInstagramConnector, instagramConnector } from './index';
 
 const IG = '17841400000000001';
-const TOKEN = 'IGQVJ-secret-long-lived-token-value-0123456789';
-const NEW_TOKEN = 'IGQVJ-refreshed-token-value-9876543210';
-const V = '/v25.0';
+const TOKEN = 'EAAG-secret-system-user-token-value-0123456789';
+const V = '/v27.0';
 const NOW = new Date('2026-11-11T12:00:00.000Z');
 const IMG_ID = '11111111-1111-4111-8111-111111111111';
 const IMG2_ID = '22222222-2222-4222-8222-222222222222';
@@ -79,7 +78,10 @@ describe('instagram manifest', () => {
     expect(INSTAGRAM_PREPARE_LEAD_SECONDS).toEqual({ image: 300, carousel: 600, reel: 1200 });
     expect(m.prepareLeadSeconds({ postTypeId: 'reel', media: [], nativeSchedule: false })).toBe(1200);
     expect(m.rate[0]).toMatchObject({ scope: 'channel', op: 'publish', kind: 'rolling', capacity: 50, windowSeconds: 86_400 });
-    expect(m.scopes).toEqual(['instagram_business_basic', 'instagram_business_content_publish']);
+    expect(m.scopes).toEqual(['instagram_basic', 'instagram_content_publish']);
+    expect(m.token.refresh).toBe('none');
+    expect(m.token.lifetimeSeconds).toBeUndefined();
+    expect(m.apiVersion.value).toBe('v27.0');
     expect(instagramConnector.needsPublicMediaUrl).toBe(true);
   });
 });
@@ -96,7 +98,7 @@ describe('instagram error table', () => {
     { name: 'user rate limit 17', reply: graphError(400, 17, undefined, 'User request limit reached'), kind: 'rate_limited' },
     { name: '429 without code', reply: { status: 429, json: { error: { message: 'Too many requests', type: 'OAuthException' } } }, kind: 'rate_limited' },
     { name: 'permission 10', reply: graphError(403, 10, undefined, 'Application does not have permission for this action'), kind: 'permission_missing' },
-    { name: 'permission 200', reply: graphError(403, 200, undefined, 'Requires instagram_business_content_publish permission'), kind: 'permission_missing' },
+    { name: 'permission 200', reply: graphError(403, 200, undefined, 'Requires instagram_content_publish permission'), kind: 'permission_missing' },
     { name: 'media not ready 9007/2207027', reply: graphError(400, 9007, 2207027, 'Media ID is not available'), kind: 'transient' },
     { name: 'container expired 24/2207008', reply: graphError(400, 24, 2207008, 'The media container has expired'), kind: 'transient' },
     { name: 'media not found 24/2207006', reply: graphError(400, 24, 2207006, 'The media could not be found'), kind: 'validation' },
@@ -156,56 +158,94 @@ describe('instagram error table', () => {
     expect(isMissingObject({ status: 400, json: graphError(400, 100, 33, "Unsupported get request. Object with ID '1' does not exist").json })).toBe(true);
     expect(isMissingObject({ status: 400, json: graphError(400, 190).json })).toBe(false);
   });
+
+  it('tells a personal account (#10 with the documented text) apart from a missing permission', () => {
+    expect(isNotProfessionalAccount({ status: 400, json: graphError(400, 10, undefined, NOT_PRO_TEXT).json })).toBe(true);
+    expect(isNotProfessionalAccount({ status: 403, json: graphError(403, 10, undefined, 'Application does not have permission for this action').json })).toBe(false);
+    expect(isNotProfessionalAccount({ status: 400, json: graphError(400, 100, undefined, NOT_PRO_TEXT).json })).toBe(false);
+  });
 });
 
-describe('instagram connect and refresh', () => {
-  it('validates the token with /me and stores a 60-day token refreshable after 24 h', async () => {
+const NOT_PRO_TEXT = '(#10) Access is denied because the instagram account type is not business or creator.';
+const IN_30_DAYS = new Date(NOW.getTime() + 30 * 86_400_000);
+
+function assigned(...accounts: { id: string; username?: string }[]): FakeReply {
+  return { json: { data: accounts } };
+}
+
+describe('instagram connect and refresh (Unified login, spec v2 §2-3)', () => {
+  it('finds the account with /me/assigned_instagram_accounts and stores the expiry the owner stated', async () => {
     const fp = new FakePlatform();
-    fp.on('GET', `${V}/me`, { json: { user_id: IG, id: '999', username: 'acme.studio', name: 'Acme Studio', account_type: 'BUSINESS', profile_picture_url: 'https://cdn.example/p.jpg' } });
-    const r = await instagramConnector.connect(testConnectCtx({ fp, now: () => NOW }), { kind: 'token', accessToken: `  ${TOKEN} ` });
+    fp.on('GET', `${V}/me/assigned_instagram_accounts`, assigned({ id: IG, username: 'acme.studio' }));
+    fp.on('GET', `${V}/${IG}`, { json: { id: IG, username: 'acme.studio', name: 'Acme Studio', profile_picture_url: 'https://cdn.example/p.jpg' } });
+    const r = await instagramConnector.connect(testConnectCtx({ fp, now: () => NOW }), { kind: 'token', accessToken: `  ${TOKEN} `, expiresAt: IN_30_DAYS });
     expect(r.externalId).toBe(IG);
     expect(r.handle).toBe('acme.studio');
     expect(r.displayName).toBe('Acme Studio');
+    expect(r.avatarUrl).toBe('https://cdn.example/p.jpg');
     expect(r.credential?.secret.accessToken).toBe(TOKEN);
-    expect(r.credential?.expiresAt).toEqual(new Date(NOW.getTime() + 60 * 86_400_000));
-    expect(r.credential?.refreshAfter).toEqual(new Date(NOW.getTime() + 86_400_000));
-    expect(r.info).toEqual({ username: 'acme.studio', accountType: 'BUSINESS' });
-    const call = fp.calls[0];
-    expect(call?.url.searchParams.get('fields')).toBe('user_id,username,name,account_type,profile_picture_url');
-    expect(call?.url.searchParams.get('access_token')).toBe(TOKEN);
+    expect(r.credential?.expiresAt).toEqual(IN_30_DAYS);
+    expect(r.credential?.refreshAfter).toBeNull();
+    expect(r.info).toEqual({ username: 'acme.studio' });
+    const list = fp.callsTo('GET', `${V}/me/assigned_instagram_accounts`)[0];
+    expect(list?.url.origin).toBe('https://graph.facebook.com');
+    expect(list?.url.searchParams.get('fields')).toBe('id,username');
+    expect(list?.url.searchParams.get('access_token')).toBe(TOKEN);
+    expect(fp.callsTo('GET', `${V}/${IG}`)[0]?.url.searchParams.get('fields')).toBe('id,username,name,profile_picture_url');
   });
 
-  it('refuses personal accounts and revoked tokens', async () => {
+  it('stores no expiry for a token that never expires', async () => {
     const fp = new FakePlatform();
-    fp.on('GET', `${V}/me`, { json: { user_id: IG, username: 'me', account_type: 'PERSONAL' } });
-    await expect(instagramConnector.connect(testConnectCtx({ fp }), { kind: 'token', accessToken: TOKEN })).rejects.toMatchObject({ kind: 'validation', userMessage: 'Switch this account to a professional account.' });
+    fp.on('GET', `${V}/me/assigned_instagram_accounts`, assigned({ id: IG, username: 'acme.studio' }));
+    fp.on('GET', `${V}/${IG}`, { json: { id: IG, username: 'acme.studio' } });
+    const r = await instagramConnector.connect(testConnectCtx({ fp, now: () => NOW }), { kind: 'token', accessToken: TOKEN, expiresAt: null });
+    expect(r.credential?.expiresAt).toBeNull();
+    expect(r.displayName).toBe('acme.studio');
+  });
+
+  it('falls back to the listed username when the account details are refused', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/me/assigned_instagram_accounts`, assigned({ id: IG, username: 'acme.studio' }));
+    fp.on('GET', `${V}/${IG}`, graphError(400, 100, undefined, 'Tried accessing nonexisting field (name)'));
+    const r = await instagramConnector.connect(testConnectCtx({ fp, now: () => NOW }), { kind: 'token', accessToken: TOKEN, expiresAt: null });
+    expect(r).toMatchObject({ externalId: IG, handle: 'acme.studio', displayName: 'acme.studio', avatarUrl: null });
+  });
+
+  it('refuses a token with no account, or with several', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/me/assigned_instagram_accounts`, assigned());
+    await expect(instagramConnector.connect(testConnectCtx({ fp }), { kind: 'token', accessToken: TOKEN, expiresAt: null })).rejects.toMatchObject({ kind: 'validation', userMessage: expect.stringContaining('no Instagram account') });
+    fp.on('GET', `${V}/me/assigned_instagram_accounts`, assigned({ id: IG, username: 'one' }, { id: '17841400000000002', username: 'two' }));
+    await expect(instagramConnector.connect(testConnectCtx({ fp }), { kind: 'token', accessToken: TOKEN, expiresAt: null })).rejects.toMatchObject({
+      kind: 'validation',
+      userMessage: 'This token covers several Instagram accounts (@one, @two). Generate a token for one account at a time.',
+    });
+  });
+
+  it('refuses personal accounts, revoked tokens and a missing permission', async () => {
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/me/assigned_instagram_accounts`, assigned({ id: IG, username: 'me' }));
+    fp.on('GET', `${V}/${IG}`, graphError(400, 10, undefined, NOT_PRO_TEXT));
+    await expect(instagramConnector.connect(testConnectCtx({ fp }), { kind: 'token', accessToken: TOKEN, expiresAt: null })).rejects.toMatchObject({ kind: 'validation', userMessage: 'Switch this account to a professional account.' });
     const fp2 = new FakePlatform();
-    fp2.on('GET', `${V}/me`, graphError(400, 190, 460, 'The session has been invalidated'));
-    await expect(instagramConnector.connect(testConnectCtx({ fp: fp2 }), { kind: 'token', accessToken: TOKEN })).rejects.toMatchObject({ kind: 'auth_revoked' });
+    fp2.on('GET', `${V}/me/assigned_instagram_accounts`, graphError(400, 10, undefined, NOT_PRO_TEXT));
+    await expect(instagramConnector.connect(testConnectCtx({ fp: fp2 }), { kind: 'token', accessToken: TOKEN, expiresAt: null })).rejects.toMatchObject({ kind: 'validation', userMessage: 'Switch this account to a professional account.' });
+    fp2.on('GET', `${V}/me/assigned_instagram_accounts`, graphError(400, 190, 460, 'The session has been invalidated'));
+    await expect(instagramConnector.connect(testConnectCtx({ fp: fp2 }), { kind: 'token', accessToken: TOKEN, expiresAt: null })).rejects.toMatchObject({ kind: 'auth_revoked' });
+    fp2.on('GET', `${V}/me/assigned_instagram_accounts`, graphError(403, 200, undefined, 'Requires instagram_basic permission'));
+    await expect(instagramConnector.connect(testConnectCtx({ fp: fp2 }), { kind: 'token', accessToken: TOKEN, expiresAt: null })).rejects.toMatchObject({ kind: 'permission_missing' });
   });
 
-  it('refreshes with ig_refresh_token and schedules the next refresh 50 days before expiry', async () => {
+  it('refresh renews nothing: a valid token comes back unchanged, an expired one needs the owner', async () => {
     const fp = new FakePlatform();
-    fp.on('GET', '/refresh_access_token', { json: { access_token: NEW_TOKEN, token_type: 'bearer', expires_in: 5_184_000 } });
-    const cred = { kind: 'token' as const, secret: { accessToken: TOKEN }, expiresAt: new Date(NOW.getTime() + 50 * 86_400_000), refreshAfter: new Date(NOW.getTime() - 1000) };
-    const r = await instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', externalId: IG, now: () => NOW }), cred);
-    expect(r.credential.secret.accessToken).toBe(NEW_TOKEN);
-    expect(r.credential.expiresAt).toEqual(new Date(NOW.getTime() + 5_184_000_000));
-    expect(r.credential.refreshAfter).toEqual(new Date(NOW.getTime() + 10 * 86_400_000));
-    expect(fp.calls[0]?.url.searchParams.get('grant_type')).toBe('ig_refresh_token');
-  });
-
-  it('does not refresh a token younger than 24 h, maps 190 to auth_revoked and 5xx to transient', async () => {
-    const fp = new FakePlatform();
-    const young = { kind: 'token' as const, secret: { accessToken: TOKEN }, expiresAt: new Date(NOW.getTime() + 60 * 86_400_000), refreshAfter: new Date(NOW.getTime() + 3600_000) };
-    const r = await instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), young);
-    expect(r.credential).toBe(young);
+    const valid = { kind: 'token' as const, secret: { accessToken: TOKEN }, expiresAt: IN_30_DAYS, refreshAfter: new Date(NOW.getTime() - 1) };
+    const r = await instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), valid);
+    expect(r.credential).toEqual({ ...valid, refreshAfter: null });
+    const never = { ...valid, expiresAt: null };
+    expect((await instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), never)).credential.secret.accessToken).toBe(TOKEN);
+    const expired = { ...valid, expiresAt: new Date(NOW.getTime() - 1) };
+    await expect(instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), expired)).rejects.toMatchObject({ kind: 'auth_revoked' });
     expect(fp.calls).toHaveLength(0);
-    const due = { ...young, refreshAfter: new Date(NOW.getTime() - 1) };
-    fp.on('GET', '/refresh_access_token', graphError(400, 190, 463));
-    await expect(instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), due)).rejects.toMatchObject({ kind: 'auth_revoked' });
-    fp.on('GET', '/refresh_access_token', { status: 502, text: 'bad gateway' });
-    await expect(instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', now: () => NOW }), due)).rejects.toMatchObject({ kind: 'transient' });
   });
 });
 
@@ -265,7 +305,7 @@ describe('instagram container lifecycle (prepare)', () => {
   it('carousel: one child per item (video as VIDEO), each FINISHED, then the CAROUSEL parent', async () => {
     const fp = new FakePlatform();
     fp.on('POST', `${V}/${IG}/media`, [{ json: { id: 'ctr-c1' } }, { json: { id: 'ctr-c2' } }, { json: { id: 'ctr-c3' } }, { json: { id: 'ctr-p' } }]);
-    fp.on('GET', /\/v25\.0\/ctr-(c1|c2|c3|p)$/, { json: { status_code: 'FINISHED' } });
+    fp.on('GET', /\/v27\.0\/ctr-(c1|c2|c3|p)$/, { json: { status_code: 'FINISHED' } });
     const items = [media(IMG_ID, 'image'), media(IMG2_ID, 'image'), media(VID_ID, 'video')];
     const out = await fast.prepare(ctxFor(fp), part('carousel', items), settings({ postType: 'carousel' }), null);
     expect(out).toMatchObject({ status: 'prepared', preparedRef: { mediaType: 'CAROUSEL', containerId: 'ctr-p', childIds: ['ctr-c1', 'ctr-c2', 'ctr-c3'] } });
@@ -315,6 +355,22 @@ describe('instagram container lifecycle (prepare)', () => {
     const slow = createInstagramConnector({ sleep: async () => undefined, pollIntervalMs: 1000, maxImageWaitMs: 3000 });
     expect(await slow.prepare(ctxFor(fp4), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), null)).toMatchObject({ status: 'failed', kind: 'transient' });
     expect(fp4.callsTo('GET', `${V}/ctr-s`).length).toBe(4);
+  });
+
+  it('by default polls once a minute for at most 5 minutes per prepare run (Meta: spec §4)', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media`, { json: { id: 'ctr-v' } });
+    fp.on('GET', `${V}/ctr-v`, { json: { status_code: 'IN_PROGRESS' } });
+    const waits: number[] = [];
+    const defaults = createInstagramConnector({
+      sleep: async (ms) => {
+        waits.push(ms);
+      },
+    });
+    expect(await defaults.prepare(ctxFor(fp), part('reel', [media(VID_ID, 'video')]), settings({ postType: 'reel' }), null)).toMatchObject({ status: 'failed', kind: 'transient' });
+    expect(new Set(waits)).toEqual(new Set([60_000]));
+    expect(waits.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(5 * 60_000);
+    expect(fp.callsTo('GET', `${V}/ctr-v`).length).toBe(6);
   });
 });
 
@@ -415,6 +471,22 @@ describe('instagram reconcile (container, then lookup)', () => {
     expect(await fast.reconcile(ctxFor(fp), attempt(dispatched), p, preparedRef())).toEqual({ found: { platformId: '172', permalink: 'https://www.instagram.com/p/new/' } });
   });
 
+  it('a reel is matched by media_product_type REELS (its media_type reads back as VIDEO)', async () => {
+    const reel = part('reel', [media(VID_ID, 'video')], 'Launch day! #cloudclipp');
+    const fp = new FakePlatform();
+    fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'PUBLISHED' } });
+    fp.on('GET', `${V}/${IG}/media`, {
+      json: {
+        data: [
+          { id: '180', caption: 'Launch day! #cloudclipp', timestamp: '2026-11-11T11:58:34+0000', media_type: 'VIDEO', media_product_type: 'FEED' },
+          { id: '181', caption: 'Launch day! #cloudclipp', timestamp: '2026-11-11T11:58:36+0000', media_type: 'VIDEO', media_product_type: 'REELS', permalink: 'https://www.instagram.com/reel/r1/' },
+        ],
+      },
+    });
+    expect(await fast.reconcile(ctxFor(fp), attempt(dispatched), reel, preparedRef({ mediaType: 'REELS' }))).toEqual({ found: { platformId: '181', permalink: 'https://www.instagram.com/reel/r1/' } });
+    expect(fp.callsTo('GET', `${V}/${IG}/media`)[0]?.url.searchParams.get('fields')).toBe('id,caption,timestamp,permalink,media_type,media_product_type');
+  });
+
   it('FINISHED (valid, not published): absent, so publishing the same container again is safe', async () => {
     const fp = new FakePlatform();
     fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'FINISHED' } });
@@ -468,12 +540,12 @@ describe('instagram logs', () => {
   it('never write the access token', async () => {
     const cap = captureLogger();
     const fp = new FakePlatform();
-    fp.on('GET', `${V}/me`, { json: { user_id: IG, username: 'acme', account_type: 'MEDIA_CREATOR' } });
+    fp.on('GET', `${V}/me/assigned_instagram_accounts`, assigned({ id: IG, username: 'acme' }));
+    fp.on('GET', `${V}/${IG}`, { json: { id: IG, username: 'acme' } });
     fp.on('POST', `${V}/${IG}/media`, { json: { id: 'ctr-1' } });
     fp.on('GET', `${V}/ctr-1`, { json: { status_code: 'FINISHED' } });
     fp.on('POST', `${V}/${IG}/media_publish`, { status: 500, text: `{"error":{"message":"bad access_token=${TOKEN}"}}` });
-    fp.on('GET', '/refresh_access_token', { json: { access_token: NEW_TOKEN, expires_in: 5_184_000 } });
-    await instagramConnector.connect(testConnectCtx({ fp, log: cap.log }), { kind: 'token', accessToken: TOKEN });
+    await instagramConnector.connect(testConnectCtx({ fp, log: cap.log }), { kind: 'token', accessToken: TOKEN, expiresAt: IN_30_DAYS });
     const prepared = await fast.prepare(ctxFor(fp, { log: cap.log }), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), null);
     if (prepared.status !== 'prepared') throw new Error('expected prepared');
     const out = await fast.commit(ctxFor(fp, { log: cap.log }), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image' }), prepared.preparedRef, 'cc:p');
@@ -482,6 +554,5 @@ describe('instagram logs', () => {
     await instagramConnector.refresh(testRefreshCtx({ fp, connectorId: 'instagram', log: cap.log }), { kind: 'token', secret: { accessToken: TOKEN }, expiresAt: null, refreshAfter: null });
     expect(cap.lines.length).toBeGreaterThan(3);
     expect(cap.text()).not.toContain(TOKEN);
-    expect(cap.text()).not.toContain(NEW_TOKEN);
   });
 });

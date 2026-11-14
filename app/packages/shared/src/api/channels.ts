@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { IDEMPOTENCY_STRATEGIES } from '../ledger';
 import { CONNECTOR_IDS } from '../platforms/types';
 import { SANDBOX_PROFILES } from '../platforms/sandbox';
-import { INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES } from '../platforms/instagram';
+import { INSTAGRAM_LIMITS, INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES } from '../platforms/instagram';
 import { channelHealthSchema, isoDateTimeSchema, jsonObjectSchema, nullableIsoDateTime, quotaSchema, uuidSchema } from './common';
 
 const connectorId = z.enum(CONNECTOR_IDS);
@@ -133,9 +133,18 @@ export type ChannelCheckResponse = z.infer<typeof channelCheckResponseSchema>;
 
 // ---------------------------------------------------------------- connect flows
 
-/** POST /api/connect/instagram/token */
+/**
+ * POST /api/connect/instagram/token. `tokenLifetimeDays` is the lifetime shown in the owner's Meta
+ * login configuration (platforms/instagram.md §3); null means the token does not expire.
+ */
 export const connectInstagramTokenBodySchema = z.object({
   accessToken: z.string().trim().min(20, 'That does not look like an access token').max(4096),
+  tokenLifetimeDays: z
+    .number('Enter the number of days, or choose "Never expires"')
+    .int('Enter whole days')
+    .min(1, 'At least 1 day')
+    .max(INSTAGRAM_LIMITS.tokenLifetimeMaxDays, `At most ${INSTAGRAM_LIMITS.tokenLifetimeMaxDays} days`)
+    .nullable(),
 });
 export type ConnectInstagramTokenBody = z.infer<typeof connectInstagramTokenBodySchema>;
 
@@ -145,9 +154,10 @@ export const connectInstagramTokenResponseSchema = z.object({
   reconnected: z.boolean(),
   account: z.object({
     username: z.string(),
-    accountType: z.enum(INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES),
-    /** Estimated token expiry (now + 60 days). */
-    expiresAt: isoDateTimeSchema,
+    /** Business or Creator when Meta reports it; null when it does not (Unified login). */
+    accountType: z.enum(INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES).nullable(),
+    /** Token expiry from the lifetime the owner entered; null when it does not expire. */
+    expiresAt: isoDateTimeSchema.nullable(),
   }),
 });
 export type ConnectInstagramTokenResponse = z.infer<typeof connectInstagramTokenResponseSchema>;

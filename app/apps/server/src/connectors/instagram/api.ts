@@ -1,8 +1,8 @@
 /**
- * Thin typed calls to the Instagram Graph API (Instagram API with Instagram Login), all through the
- * shared HTTP client. See docs/spec/platforms/instagram.md §2-4.
+ * Thin typed calls to the Instagram API with Unified login (Meta Graph API), all through the shared
+ * HTTP client. See docs/spec/platforms/instagram.md (v2) §2-4 and ADR 0006.
  *
- * - Every versioned call goes to `https://graph.instagram.com/{INSTAGRAM_GRAPH_VERSION}`.
+ * - Every call goes to `https://graph.facebook.com/{INSTAGRAM_GRAPH_VERSION}`.
  * - The access token travels as the documented `access_token` parameter (query for GET, form body
  *   for POST). The HTTP client logs the path only (never the query or the body).
  * - Calls return the raw HttpResponse; index.ts classifies non-2xx answers with errors.ts.
@@ -11,9 +11,9 @@
 import { z } from 'zod';
 import type { HttpClient, HttpResponse } from '../http';
 
-export const INSTAGRAM_GRAPH_HOST = 'https://graph.instagram.com';
+export const INSTAGRAM_GRAPH_HOST = 'https://graph.facebook.com';
 
-/** `https://graph.instagram.com/{version}` (version from INSTAGRAM_GRAPH_VERSION). */
+/** `https://graph.facebook.com/{version}` (version from INSTAGRAM_GRAPH_VERSION). */
 export function graphBase(version: string): string {
   return `${INSTAGRAM_GRAPH_HOST}/${version}`;
 }
@@ -37,41 +37,37 @@ function sig(signal: AbortSignal | undefined): { signal?: AbortSignal } {
 
 const idSchema = z.union([z.string().min(1), z.number().transform(String)]);
 
-// ------------------------------------------------------------------ /me (§2)
+// ------------------------------------------------------------------ accounts (§2)
 
-export const meSchema = z.object({
-  user_id: idSchema.optional(),
-  id: idSchema.optional(),
-  username: z.string().min(1),
-  name: z.string().optional(),
-  account_type: z.string().optional(),
-  profile_picture_url: z.string().optional(),
+export const assignedAccountsSchema = z.object({
+  data: z.array(z.object({ id: idSchema, username: z.string().optional() })).default([]),
 });
-export type InstagramMe = z.infer<typeof meSchema>;
+export type AssignedAccount = z.infer<typeof assignedAccountsSchema>['data'][number];
 
-export function getMe(http: HttpClient, o: CallOpts): Promise<HttpResponse> {
-  return http.get(`${graphBase(o.version)}/me`, {
-    query: { fields: 'user_id,username,name,account_type,profile_picture_url', access_token: o.token },
+/** `GET /me/assigned_instagram_accounts?fields=id,username`: the Instagram accounts this token can use. */
+export function getAssignedAccounts(http: HttpClient, o: CallOpts): Promise<HttpResponse> {
+  return http.get(`${graphBase(o.version)}/me/assigned_instagram_accounts`, {
+    query: { fields: 'id,username', access_token: o.token },
     deadlineMs: DEADLINES.read,
-    op: 'ig.me',
+    op: 'ig.assigned_accounts',
     ...sig(o.signal),
   });
 }
 
-// ------------------------------------------------------------------ token refresh (§3)
-
-export const refreshSchema = z.object({
-  access_token: z.string().min(1),
-  token_type: z.string().optional(),
-  expires_in: z.number().positive().optional(),
+export const accountSchema = z.object({
+  id: idSchema,
+  username: z.string().min(1),
+  name: z.string().optional(),
+  profile_picture_url: z.string().optional(),
 });
+export type InstagramAccount = z.infer<typeof accountSchema>;
 
-/** `GET https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=…` (unversioned). */
-export function refreshToken(http: HttpClient, o: Omit<CallOpts, 'version'>): Promise<HttpResponse> {
-  return http.get(`${INSTAGRAM_GRAPH_HOST}/refresh_access_token`, {
-    query: { grant_type: 'ig_refresh_token', access_token: o.token },
+/** `GET /{ig_id}?fields=id,username,name,profile_picture_url` (channel card). VERIFY: field names on this host. */
+export function getAccount(http: HttpClient, o: CallOpts & { igUserId: string }): Promise<HttpResponse> {
+  return http.get(`${graphBase(o.version)}/${encodeURIComponent(o.igUserId)}`, {
+    query: { fields: 'id,username,name,profile_picture_url', access_token: o.token },
     deadlineMs: DEADLINES.read,
-    op: 'ig.refresh_access_token',
+    op: 'ig.account',
     ...sig(o.signal),
   });
 }
@@ -131,6 +127,8 @@ export const mediaSchema = z.object({
   timestamp: z.string().optional(),
   caption: z.string().optional(),
   media_type: z.string().optional(),
+  /** `REELS` for a reel (its `media_type` reads back as `VIDEO`), `FEED` for feed posts. */
+  media_product_type: z.string().optional(),
 });
 export type InstagramMedia = z.infer<typeof mediaSchema>;
 
@@ -146,10 +144,10 @@ export function getMedia(http: HttpClient, o: CallOpts & { mediaId: string; fiel
 
 export const mediaListSchema = z.object({ data: z.array(mediaSchema) });
 
-/** `GET /{ig_id}/media?fields=id,caption,timestamp,permalink,media_type&limit=10` (reconcile lookup). */
+/** `GET /{ig_id}/media?fields=id,caption,timestamp,permalink,media_type,media_product_type&limit=10` (reconcile lookup). */
 export function listRecentMedia(http: HttpClient, o: CallOpts & { igUserId: string; limit?: number }): Promise<HttpResponse> {
   return http.get(`${graphBase(o.version)}/${encodeURIComponent(o.igUserId)}/media`, {
-    query: { fields: 'id,caption,timestamp,permalink,media_type', limit: o.limit ?? 10, access_token: o.token },
+    query: { fields: 'id,caption,timestamp,permalink,media_type,media_product_type', limit: o.limit ?? 10, access_token: o.token },
     deadlineMs: DEADLINES.read,
     op: 'ig.media_list',
     ...sig(o.signal),
@@ -169,7 +167,7 @@ export const publishingLimitSchema = z.object({
     .default([]),
 });
 
-/** `GET /{ig_id}/content_publishing_limit?fields=config,quota_usage`. */
+/** `GET /{ig_id}/content_publishing_limit?fields=config,quota_usage`. VERIFY: response format on this host (spec §4). */
 export function getPublishingLimit(http: HttpClient, o: CallOpts & { igUserId: string }): Promise<HttpResponse> {
   return http.get(`${graphBase(o.version)}/${encodeURIComponent(o.igUserId)}/content_publishing_limit`, {
     query: { fields: 'config,quota_usage', access_token: o.token },

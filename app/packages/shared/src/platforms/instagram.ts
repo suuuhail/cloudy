@@ -1,7 +1,8 @@
 /**
- * Instagram platform data, transcribed from docs/spec/platforms/instagram.md (v1, 2026-11-11).
- * Items marked (verify) in the spec carry a `VERIFY:` comment here; the connector owner confirms
- * them against Meta's current docs and updates both the spec and this file.
+ * Instagram platform data, transcribed from docs/spec/platforms/instagram.md (v2, 2026-11-14:
+ * Instagram API with Unified login, ADR 0006). Items marked (verify) in the spec carry a `VERIFY:`
+ * comment here; the connector owner confirms them against Meta's current docs and updates both the
+ * spec and this file.
  */
 import { z } from 'zod';
 import { countCodePoints } from '../text';
@@ -32,9 +33,11 @@ export const INSTAGRAM_LIMITS = {
   reelMaxFps: 60,
   reelMaxAudioSampleRate: 48_000,
   reelMaxVideoBitrate: 25_000_000, // VBR <= 25 Mbps
-  publishBudgetPer24h: 50, // default when content_publishing_limit is unknown
+  // Default when content_publishing_limit is unknown. VERIFY: Meta's page states 100 and 50 in two places.
+  publishBudgetPer24h: 50,
   containerLifetimeSeconds: 24 * 3600,
-  tokenLifetimeSeconds: 60 * 24 * 3600,
+  /** Longest token lifetime the connect wizard accepts, in days (spec §3: the owner enters it). */
+  tokenLifetimeMaxDays: 3650,
 } as const;
 
 /** Prepare leads (§4): image 5 min, carousel 10 min, reel 20 min. */
@@ -107,10 +110,10 @@ const IG_VIDEO_RULES = {
 export const instagramPlatform = {
   id: 'instagram',
   name: 'Instagram',
-  version: '1',
+  version: '2',
   connect: 'token_paste',
   appCredential: 'none',
-  scopes: ['instagram_business_basic', 'instagram_business_content_publish'],
+  scopes: ['instagram_basic', 'instagram_content_publish'],
   postTypes: [
     { id: 'image', label: 'Image', media: { min: 1, max: 1, kinds: ['image'] } },
     {
@@ -163,18 +166,20 @@ export const instagramPlatform = {
     { scope: 'channel', op: 'publish', kind: 'rolling', capacity: INSTAGRAM_LIMITS.publishBudgetPer24h, windowSeconds: 86_400 },
   ],
   token: {
-    lifetimeSeconds: INSTAGRAM_LIMITS.tokenLifetimeSeconds,
-    refresh: 'exchange',
-    refreshAfterSeconds: 24 * 3600, // a token must be at least 24 h old to refresh
-    refreshWhenRemainingSeconds: 50 * 24 * 3600, // refresh when fewer than 50 days remain (about every 10 days)
+    // Spec §3: the lifetime is set in the owner's Meta login configuration (the owner enters it when
+    // connecting; it may never expire). No automatic renewal in M1: a new token is pasted instead.
+    refresh: 'none',
     warnBeforeExpirySeconds: [14 * 24 * 3600, 3 * 24 * 3600],
     skewSeconds: 300,
   },
   verifyDelays: [120, 86_400],
-  apiVersion: { value: 'v25.0' }, // runtime value: INSTAGRAM_GRAPH_VERSION
+  apiVersion: { value: 'v27.0' }, // runtime value: INSTAGRAM_GRAPH_VERSION
   permalink: 'deferred', // §4: if the permalink read fails, still accepted with the id; verify fills it later
   preview: { truncateAtChars: 125 }, // UI cosmetic only
 } as const satisfies PlatformData<typeof instagramSettingsSchema, typeof instagramChannelSettingsSchema>;
 
-/** Accepted account types (§2): anything else is refused with "Switch this account to a professional account." */
+/**
+ * Professional account types. Under Unified login a personal account is refused by Meta itself
+ * (error #10, spec §2); the type is kept when Meta reports it.
+ */
 export const INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES = ['BUSINESS', 'MEDIA_CREATOR'] as const;

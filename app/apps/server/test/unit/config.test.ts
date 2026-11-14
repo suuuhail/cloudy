@@ -37,7 +37,7 @@ describe('config', () => {
     expect(c.APP_DATABASE_URL).toBeUndefined();
     expect(c.runtimeDatabaseUrl).toBe(DEV_DATABASE_URL);
     expect(c).not.toHaveProperty('WORKER_DATABASE_URL');
-    expect(c.INSTAGRAM_GRAPH_VERSION).toBe('v25.0');
+    expect(c.INSTAGRAM_GRAPH_VERSION).toBe('v27.0');
     expect(c.ENABLE_SANDBOX).toBe(true);
     expect(c.LOG_LEVEL).toBe('info');
     expect(c.MEDIA_PUBLIC_URL).toBeUndefined();
