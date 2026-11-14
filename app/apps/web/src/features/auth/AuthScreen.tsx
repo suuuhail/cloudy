@@ -10,7 +10,7 @@ import { ApiError, authApi } from '../../lib/api';
 import { SPRING } from '../../lib/motion';
 import { installQuery, qk } from '../../lib/queries';
 
-type FieldErrors = Partial<Record<'name' | 'email' | 'password', string>>;
+type FieldErrors = Partial<Record<'name' | 'email' | 'password' | 'setupKey', string>>;
 
 function zodFieldErrors(issues: readonly { path: readonly PropertyKey[]; message: string }[]): FieldErrors {
   const out: FieldErrors = {};
@@ -38,11 +38,13 @@ export function AuthScreen({ next }: { next?: string }) {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [setupKey, setSetupKey] = useState('');
   const [errors, setErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<{ title: string; detail?: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
   const signUp = install.data ? !install.data.hasOwner : false;
+  const needsSetupKey = signUp && install.data?.setupKeyRequired === true;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -52,10 +54,14 @@ export function AuthScreen({ next }: { next?: string }) {
       setErrors(zodFieldErrors(parsed.error.issues));
       return;
     }
+    if (needsSetupKey && setupKey.trim() === '') {
+      setErrors({ setupKey: 'Enter the setup key from your hosting settings.' });
+      return;
+    }
     setErrors({});
     setBusy(true);
     try {
-      if (signUp) await authApi.signUp({ name: name.trim(), email: email.trim(), password });
+      if (signUp) await authApi.signUp({ name: name.trim(), email: email.trim(), password }, needsSetupKey ? setupKey.trim() : undefined);
       else await authApi.signIn({ email: email.trim(), password });
       await qc.invalidateQueries({ queryKey: qk.me });
       await qc.invalidateQueries({ queryKey: qk.install });
@@ -97,6 +103,11 @@ export function AuthScreen({ next }: { next?: string }) {
             {signUp ? (
               <Field label="Your name" error={errors.name} required>
                 <Input autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} leading={<User size={16} strokeWidth={1.75} />} />
+              </Field>
+            ) : null}
+            {needsSetupKey ? (
+              <Field label="Setup key" error={errors.setupKey} hint="The SETUP_KEY value from your hosting settings. It proves this install is yours." required>
+                <Input type="password" autoComplete="off" value={setupKey} onChange={(e) => setSetupKey(e.target.value)} leading={<Lock size={16} strokeWidth={1.75} />} />
               </Field>
             ) : null}
             <Field label="Email" error={errors.email} required>
