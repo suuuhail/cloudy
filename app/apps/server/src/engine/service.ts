@@ -2,7 +2,6 @@
  * Glue for the API services (pieces, delivery actions): an EngineCore built from the API
  * dependencies, and a typed error the routes turn into problem+json.
  */
-import type { PgBoss } from 'pg-boss';
 import type { ConnectorId } from '@cloudclipp/shared';
 import type { Config } from '../config/index';
 import type { HttpClient } from '../connectors/http';
@@ -14,7 +13,7 @@ import type { Vault } from '../vault/index';
 import { defaultEngineOptions } from './config';
 import { newStats, type EngineCore } from './core';
 import { edb } from './db';
-import { pgBossJobSink, type JobSink } from './jobs';
+import type { JobSink } from './jobs';
 
 export interface ServiceDeps {
   config: Config;
@@ -24,7 +23,6 @@ export interface ServiceDeps {
   media: MediaService;
   http: HttpClient;
   connectors: Readonly<Record<ConnectorId, Connector>>;
-  boss?: PgBoss;
   now: () => Date;
 }
 
@@ -35,18 +33,19 @@ const noJobs: JobSink = {
 };
 
 /**
- * An EngineCore for API-side services (they never send jobs: the dispatcher does). The services run
- * inside the request's withWorkspace() transaction and pass it explicitly; `db` is the app role (RLS),
- * never the BYPASSRLS worker role, so a stray query outside that transaction fails closed.
+ * An EngineCore for API-side services. They never send jobs: they change rows and ask for a
+ * wake-up, and the dispatcher claims the work, so the job sink here does nothing. The services
+ * run inside the request's withWorkspace() transaction and pass it explicitly; every query they
+ * make names the request's workspace itself (there is no row-level security on MariaDB).
  */
 export function serviceCore(deps: ServiceDeps): EngineCore {
   return {
-    deps: { ...deps, boss: deps.boss as PgBoss },
+    deps,
     db: edb(deps.dbs.app),
     opts: defaultEngineOptions(),
     log: deps.log.child({ component: 'engine-service' }),
     now: deps.now,
-    jobs: deps.boss ? pgBossJobSink(deps.boss) : noJobs,
+    jobs: noJobs,
     stats: newStats(),
   };
 }

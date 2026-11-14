@@ -1,6 +1,6 @@
 /**
- * Loads everything the engine needs about one delivery (worker role: every query filters by the
- * delivery's workspace) and turns parts into connector `PartInput`s.
+ * Loads everything the engine needs about one delivery (every query filters by the delivery's
+ * workspace, which the caller supplies) and turns parts into connector `PartInput`s.
  *
  * Part text is derived, not stored: the root part uses the channel override or the piece text;
  * thread replies and the first comment come from the variant settings (`thread[]`, `firstComment`)
@@ -102,9 +102,9 @@ export function parseSettings(connector: Connector, raw: unknown): { settings: u
   return { settings: undefined, error: r.error.issues.map((i) => `${i.path.join('.') || '(settings)'}: ${i.message}`).join('; ') };
 }
 
-/** Loads the delivery and everything around it. Null when it does not exist. */
-export async function loadBundle(core: EngineCore, deliveryId: string, db: EQueryable = core.db): Promise<DeliveryBundle | null> {
-  const delivery = await db.selectFrom('delivery').selectAll().where('id', '=', deliveryId).executeTakeFirst();
+/** Loads the delivery and everything around it. Null when it does not exist in this workspace. */
+export async function loadBundle(core: EngineCore, workspaceId: string, deliveryId: string, db: EQueryable = core.db): Promise<DeliveryBundle | null> {
+  const delivery = await db.selectFrom('delivery').selectAll().where('workspace_id', '=', workspaceId).where('id', '=', deliveryId).executeTakeFirst();
   if (!delivery) return null;
   const ws = delivery.workspace_id;
   const [channel, piece, variant, partRows] = await Promise.all([
@@ -187,7 +187,7 @@ export async function loadBundle(core: EngineCore, deliveryId: string, db: EQuer
         renditionId: useRendition && rendition ? rendition.id : null,
         kind: asset.kind,
         mime: useRendition && rendition?.mime ? rendition.mime : asset.mime,
-        bytes: useRendition && rendition?.bytes != null ? rendition.bytes : asset.bytes,
+        bytes: Number(useRendition && rendition?.bytes != null ? rendition.bytes : asset.bytes),
         probe: probe.data as MediaProbe,
         altText: pieceAsset?.alt_text ?? null,
         coverMs: pieceAsset?.cover_ms ?? null,

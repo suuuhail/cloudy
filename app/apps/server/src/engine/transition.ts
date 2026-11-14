@@ -151,21 +151,21 @@ export async function recordSameState(
 }
 
 /** Locks the delivery row for the rest of the transaction and returns it (null when gone). */
-export async function lockDelivery(trx: EQueryable, deliveryId: string, workspaceId?: string): Promise<DeliveryRow | null> {
-  let q = trx.selectFrom('delivery').selectAll().where('id', '=', deliveryId);
-  if (workspaceId) q = q.where('workspace_id', '=', workspaceId);
-  const row = await q.forUpdate().executeTakeFirst();
+export async function lockDelivery(trx: EQueryable, deliveryId: string, workspaceId: string): Promise<DeliveryRow | null> {
+  const row = await trx.selectFrom('delivery').selectAll().where('id', '=', deliveryId).where('workspace_id', '=', workspaceId).forUpdate().executeTakeFirst();
   return row ?? null;
 }
 
 /** True when any part of the delivery has a successful attempt (accepted / reconciled_found). */
-export async function anyPartLive(trx: EQueryable, deliveryId: string): Promise<boolean> {
-  const r = await sql<{ live: boolean }>`
-    select exists (
-      select 1 from part p
-      where p.delivery_id = ${deliveryId}
-        and p.state <> 'replaced'
-        and (p.state = 'live' or exists (select 1 from attempt a where a.part_id = p.id and a.outcome in ('accepted', 'reconciled_found')))
-    ) as live`.execute(trx);
-  return r.rows[0]?.live === true;
+export async function anyPartLive(trx: EQueryable, workspaceId: string, deliveryId: string): Promise<boolean> {
+  // A row or no row: on MariaDB `select exists (...)` gives 1 or 0, never true.
+  const r = await sql<{ live: number }>`
+    select 1 as live from part p
+    where p.workspace_id = ${workspaceId} and p.delivery_id = ${deliveryId}
+      and p.state <> 'replaced'
+      and (p.state = 'live' or exists (
+        select 1 from attempt a
+        where a.workspace_id = ${workspaceId} and a.part_id = p.id and a.outcome in ('accepted', 'reconciled_found')))
+    limit 1`.execute(trx);
+  return r.rows.length > 0;
 }

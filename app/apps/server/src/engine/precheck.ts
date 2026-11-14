@@ -13,7 +13,7 @@ import { emitEvent } from '../events/index';
 import { addSeconds, backoffSeconds, defaultEngineOptions, type EngineOptions } from './config';
 import type { EngineCore } from './core';
 import { runChecks, summarize, type CheckReport } from './checks';
-import type { EngineTimerRow, EQueryable } from './db';
+import { engineTx, type EngineTimerRow, type EQueryable } from './db';
 import { loadBundle, type DeliveryBundle } from './load';
 import { wake } from './progress';
 import { clearTimer, payloadNumber, payloadString, setTimer, claimMatches } from './timers';
@@ -22,6 +22,8 @@ import { lockDelivery, transition } from './transition';
 export type PrecheckStage = 'warn' | 'gate' | 'recheck';
 
 export interface PrecheckJob {
+  /** The timer's workspace (engine_timer.workspace_id): every query of the job filters by it. */
+  workspaceId: string;
   deliveryId: string;
   timerId?: string;
   /** Claim token of the timer firing (from the dispatcher). */
@@ -47,7 +49,7 @@ export function planPrecheck(due: Date, now: Date, opts: Pick<EngineOptions, 'pr
 export async function schedulePrecheck(db: EQueryable, d: Pick<DeliveryRow, 'id' | 'workspace_id' | 'due_at'>, now: Date, opts?: Pick<EngineOptions, 'precheckWarnOffsetsSeconds' | 'precheckGateOffsetSeconds'>): Promise<void> {
   const plan = planPrecheck(d.due_at, now, opts);
   if (!plan) {
-    await clearTimer(db, d.id, 'precheck');
+    await clearTimer(db, d.workspace_id, d.id, 'precheck');
     return;
   }
   await setTimer(db, { workspaceId: d.workspace_id, deliveryId: d.id, kind: 'precheck', runAt: plan.runAt, payload: { stage: plan.stage, offset: plan.offset } });
@@ -75,7 +77,7 @@ export async function blockDelivery(
 }
 
 async function warn(core: EngineCore, b: DeliveryBundle, report: CheckReport, stage: string): Promise<void> {
-  await core.db.transaction().execute(async (etrx) => {
+  await engineTx(core.db, async (etrx) => {
     const trx = etrx as unknown as Trx;
     const tokenProblem = report.failures.some((f) => f.check === 'token');
     if (tokenProblem && b.channel.health === 'healthy') {
@@ -105,12 +107,13 @@ export async function runPrecheck(core: EngineCore, job: PrecheckJob): Promise<v
   const timer = await core.db
     .selectFrom('engine_timer')
     .selectAll()
+    .where('workspace_id', '=', job.workspaceId)
     .where('delivery_id', '=', job.deliveryId)
     .where('kind', '=', 'precheck')
     .$if(job.timerId !== undefined, (q) => q.where('id', '=', job.timerId as string))
     .executeTakeFirst();
   if (!timer || !claimMatches(timer, job.claim)) return;
-  const b = await loadBundle(core, job.deliveryId);
+  const b = await loadBundle(core, job.workspaceId, job.deliveryId);
   if (!b) return;
   const stage = (payloadString(timer.payload, 'stage') ?? 'gate') as PrecheckStage;
   if (stage === 'recheck') await recheckBlocked(core, b, timer, log);
@@ -120,14 +123,14 @@ export async function runPrecheck(core: EngineCore, job: PrecheckJob): Promise<v
 async function dueCheck(core: EngineCore, b: DeliveryBundle, timer: EngineTimerRow, stage: PrecheckStage, log: Logger): Promise<void> {
   const d0 = b.delivery;
   if ((d0.state !== 'scheduled' && d0.state !== 'ready') || d0.platform_scheduled) {
-    await clearTimer(core.db, d0.id, 'precheck', timer.id);
+    await clearTimer(core.db, d0.workspace_id, d0.id, 'precheck', timer.id);
     return;
   }
   const report = await runChecks(core, b, { full: true }, log);
   const now = core.now();
   if (!report.ok) {
     if (stage === 'gate' && d0.state === 'ready') {
-      await core.db.transaction().execute(async (trx) => {
+      await engineTx(core.db, async (trx) => {
         const d = await lockDelivery(trx, d0.id, d0.workspace_id);
         if (d?.state === 'ready') await blockDelivery(core, trx, d, `Pre-due check failed: ${summarize(report.failures)}`);
       });
@@ -143,14 +146,14 @@ async function dueCheck(core: EngineCore, b: DeliveryBundle, timer: EngineTimerR
   if (plan) {
     await setTimer(core.db, { workspaceId: d0.workspace_id, deliveryId: d0.id, kind: 'precheck', runAt: plan.runAt, payload: { stage: plan.stage, offset: plan.offset } });
   } else {
-    await clearTimer(core.db, d0.id, 'precheck', timer.id);
+    await clearTimer(core.db, d0.workspace_id, d0.id, 'precheck', timer.id);
   }
 }
 
 async function recheckBlocked(core: EngineCore, b: DeliveryBundle, timer: EngineTimerRow, log: Logger): Promise<void> {
   const d0 = b.delivery;
   if (d0.state !== 'blocked') {
-    await clearTimer(core.db, d0.id, 'precheck', timer.id);
+    await clearTimer(core.db, d0.workspace_id, d0.id, 'precheck', timer.id);
     return;
   }
   const now = core.now();
@@ -164,19 +167,19 @@ async function recheckBlocked(core: EngineCore, b: DeliveryBundle, timer: Engine
     report.failures.push({ check: 'validation', message: `${payloadString(timer.payload, 'cause') ?? 'The platform refused this post.'} Edit the post to fix it.` });
   }
   if (report.ok) {
-    await core.db.transaction().execute(async (trx) => {
+    await engineTx(core.db, async (trx) => {
       const d = await lockDelivery(trx, d0.id, d0.workspace_id);
       if (d?.state !== 'blocked') return;
       await transition(trx, { delivery: d, to: 'scheduled', trigger: 'check_passed', actor: 'engine', reason: 'The problem is fixed; scheduled again.', anyPartLive: false, at: now, set: { retry_at: null } });
-      await clearTimer(trx, d.id, 'precheck', timer.id);
+      await clearTimer(trx, d.workspace_id, d.id, 'precheck', timer.id);
       await schedulePrecheck(trx, d, now, core.opts);
       await wake(trx);
     });
     return;
   }
   const reason = `Blocked: ${summarize(report.failures)}`.slice(0, 1000);
-  await core.db.transaction().execute(async (trx) => {
-    await trx.updateTable('delivery').set({ state_reason: reason }).where('id', '=', d0.id).where('state', '=', 'blocked').execute();
+  await engineTx(core.db, async (trx) => {
+    await trx.updateTable('delivery').set({ state_reason: reason }).where('workspace_id', '=', d0.workspace_id).where('id', '=', d0.id).where('state', '=', 'blocked').execute();
     await setTimer(trx, {
       workspaceId: d0.workspace_id,
       deliveryId: d0.id,

@@ -56,7 +56,7 @@ export function deliveryRoutes(deps: AppDeps): Hono<AppEnv> {
         trx.selectFrom('channel').selectAll().where('workspace_id', '=', workspaceId).where('id', '=', d.channel_id).executeTakeFirstOrThrow(),
         trx.selectFrom('variant').select(['overrides', 'validation']).where('workspace_id', '=', workspaceId).where('piece_id', '=', d.piece_id).where('channel_id', '=', d.channel_id).executeTakeFirst(),
         trx.selectFrom('part').selectAll().where('workspace_id', '=', workspaceId).where('delivery_id', '=', d.id).orderBy('seq').execute(),
-        trx.selectFrom('delivery_state_change').selectAll().where('workspace_id', '=', workspaceId).where('delivery_id', '=', d.id).orderBy('at').orderBy('created_at').execute(),
+        trx.selectFrom('delivery_state_change').selectAll().where('workspace_id', '=', workspaceId).where('delivery_id', '=', d.id).orderBy('seq').execute(),
       ]);
       const attempts = parts.length
         ? await trx.selectFrom('attempt').selectAll().where('workspace_id', '=', workspaceId).where('part_id', 'in', parts.map((p) => p.id)).orderBy('dispatched_at').orderBy('attempt_no').execute()

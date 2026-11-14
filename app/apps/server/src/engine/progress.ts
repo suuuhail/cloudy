@@ -11,7 +11,7 @@ import { redactString } from '../log';
 import { addSeconds, backoffSeconds, commitDeadlineMs, type EngineOptions } from './config';
 import type { EngineCore } from './core';
 import type { ETrx, EQueryable } from './db';
-import { WAKE_CHANNEL } from './wake';
+import { requestWake } from './wake';
 import { isLiveAttempt, mediaBytes, type DeliveryBundle, type PartBundle } from './load';
 import { setTimer } from './timers';
 import { transition } from './transition';
@@ -40,8 +40,9 @@ export function cleanPermalink(v: string | null | undefined): string | null {
   return isSafePermalink(v) ? v : null;
 }
 
+/** Asks the dispatcher to tick soon (a row in `engine_wake`; seen when `db`'s transaction commits). */
 export async function wake(db: EQueryable): Promise<void> {
-  await sql`select pg_notify(${WAKE_CHANNEL}, '')`.execute(db);
+  await requestWake(db);
 }
 
 /** Lateness deadline of a part: its own scheduled time (due, or previous acceptance + delay) plus max lateness. */
@@ -59,14 +60,16 @@ export function acceptedAtOf(p: PartBundle): Date | null {
 }
 
 /** When the user last chose to publish (publish now / resume / not posted): budgets restart there. */
-export async function budgetSince(db: EQueryable, deliveryId: string): Promise<Date | null> {
+export async function budgetSince(db: EQueryable, workspaceId: string, deliveryId: string): Promise<Date | null> {
   const r = await db
     .selectFrom('delivery_state_change')
     .select('at')
+    .where('workspace_id', '=', workspaceId)
     .where('delivery_id', '=', deliveryId)
     .where('actor', '=', 'user')
     .where('to_state', '=', 'publishing')
-    .orderBy('at', 'desc')
+    // `seq` is the exact order of a delivery's history (two changes can share one `at`).
+    .orderBy('seq', 'desc')
     .limit(1)
     .executeTakeFirst();
   return r?.at ?? null;
@@ -100,7 +103,7 @@ export function reconcileLeaseSeconds(opts: EngineOptions, strategy: Idempotency
 
 /** Schedules the reconcile timer for an unknown attempt (lookup: first read at dispatch + 60 s). */
 export async function ensureReconcileTimer(core: EngineCore, trx: EQueryable, b: DeliveryBundle, attempt: Pick<AttemptRow, 'id' | 'dispatched_at' | 'part_id'>): Promise<void> {
-  const existing = await trx.selectFrom('engine_timer').select(['id', 'payload']).where('delivery_id', '=', b.delivery.id).where('kind', '=', 'reconcile').executeTakeFirst();
+  const existing = await trx.selectFrom('engine_timer').select(['id', 'payload']).where('workspace_id', '=', b.delivery.workspace_id).where('delivery_id', '=', b.delivery.id).where('kind', '=', 'reconcile').executeTakeFirst();
   if (existing && existing.payload.attemptId === attempt.id) return;
   const strategy = idempotencyStrategyFor(b.connector, channelRefFromRow(b.channel));
   const firstRead = strategy === 'lookup' ? addSeconds(attempt.dispatched_at, core.opts.lookupReadDelaysSeconds[0] ?? 60) : core.now();
@@ -130,19 +133,21 @@ export async function scheduleVerify(core: EngineCore, trx: EQueryable, b: Deliv
 }
 
 /** Re-reads the parts' current state inside a transaction (after updates). Replaced parts are history. */
-export async function partStates(trx: EQueryable, deliveryId: string): Promise<{ id: string; seq: number; state: string; live: boolean; accepted_at: Date | null }[]> {
-  const rows = await sql<{ id: string; seq: number; state: string; live: boolean; accepted_at: Date | null }>`
+export async function partStates(trx: EQueryable, workspaceId: string, deliveryId: string): Promise<{ id: string; seq: number; state: string; live: boolean; accepted_at: Date | null }[]> {
+  // MariaDB answers a boolean expression with 0 / 1, so `live` is turned into a real boolean here.
+  const rows = await sql<{ id: string; seq: number; state: string; live: number | string | boolean; accepted_at: Date | null }>`
     select p.id, p.seq, p.state, p.accepted_at,
-      (p.state = 'live' or exists (select 1 from attempt a where a.part_id = p.id and a.outcome in ('accepted', 'reconciled_found'))) as live
-    from part p where p.delivery_id = ${deliveryId} and p.state <> 'replaced' order by p.seq`.execute(trx);
-  return rows.rows;
+      (p.state = 'live' or exists (select 1 from attempt a where a.workspace_id = ${workspaceId} and a.part_id = p.id and a.outcome in ('accepted', 'reconciled_found'))) as live
+    from part p where p.workspace_id = ${workspaceId} and p.delivery_id = ${deliveryId} and p.state <> 'replaced' order by p.seq`.execute(trx);
+  return rows.rows.map((r) => ({ id: r.id, seq: r.seq, state: r.state, live: r.live === true || Number(r.live) === 1, accepted_at: r.accepted_at }));
 }
 
 /** The delivery's root part (the first part that was not replaced): its platform id and permalink. */
-export async function rootPart(trx: EQueryable, deliveryId: string): Promise<{ id: string; platform_id: string | null; permalink: string | null } | undefined> {
+export async function rootPart(trx: EQueryable, workspaceId: string, deliveryId: string): Promise<{ id: string; platform_id: string | null; permalink: string | null } | undefined> {
   return trx
     .selectFrom('part')
     .select(['id', 'platform_id', 'permalink'])
+    .where('workspace_id', '=', workspaceId)
     .where('delivery_id', '=', deliveryId)
     .where('state', '<>', 'replaced')
     .orderBy('seq')
@@ -158,13 +163,13 @@ export async function rootPart(trx: EQueryable, deliveryId: string): Promise<{ i
  */
 export async function finalizeIfDone(core: EngineCore, trx: ETrx, b: DeliveryBundle, d: Pick<DeliveryRow, 'id' | 'workspace_id' | 'state' | 'piece_id' | 'channel_id'>): Promise<boolean> {
   if (d.state !== 'publishing') return false;
-  const parts = await partStates(trx, d.id);
+  const parts = await partStates(trx, d.workspace_id, d.id);
   const pending = parts.filter((p) => !p.live && p.state !== 'skipped');
   if (pending.length) return false;
   const now = core.now();
   const anyLive = parts.some((p) => p.live);
   const skipped = parts.filter((p) => p.state === 'skipped').length;
-  const root = await rootPart(trx, d.id);
+  const root = await rootPart(trx, d.workspace_id, d.id);
   if (skipped === 0) {
     const readBack = b.connector.manifest.capabilities.readBack && typeof b.connector.verify === 'function';
     await transition(trx, {
@@ -225,7 +230,7 @@ export async function permanentFailure(
   extra: { kind?: ErrorKind; platformCode?: string | null } = {},
 ): Promise<void> {
   await trx.updateTable('part').set({ state: 'failed' }).where('id', '=', part.id).where('workspace_id', '=', d.workspace_id).execute();
-  const live = (await partStates(trx, d.id)).some((p) => p.live);
+  const live = (await partStates(trx, d.workspace_id, d.id)).some((p) => p.live);
   const now = core.now();
   const payload = { partSeq: part.seq, errorKind: extra.kind ?? null, platformCode: extra.platformCode ?? null };
   if (d.state !== 'publishing') return;
@@ -241,7 +246,7 @@ export async function permanentFailure(
  * publishing -> missed row, so it goes publishing -> retry_wait -> missed / partially_published.
  */
 export async function stopForLateness(core: EngineCore, trx: ETrx, d: Pick<DeliveryRow, 'id' | 'workspace_id' | 'state' | 'piece_id' | 'channel_id'>, detail: string): Promise<void> {
-  const live = (await partStates(trx, d.id)).some((p) => p.live);
+  const live = (await partStates(trx, d.workspace_id, d.id)).some((p) => p.live);
   const now = core.now();
   if (d.state === 'publishing') {
     await transition(trx, { delivery: d, to: 'retry_wait', trigger: 'retryable_failure', actor: 'engine', reason: detail, anyPartLive: live, at: now, set: { retry_at: null } });

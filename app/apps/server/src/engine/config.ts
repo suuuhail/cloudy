@@ -22,7 +22,7 @@ export interface EngineDeadlines {
 }
 
 export interface EngineOptions {
-  /** Dispatcher tick (engine.md §6: 5 s, plus NOTIFY wake-ups). */
+  /** Dispatcher tick (engine.md §6: 5 s, plus wake-up rows, engine/wake.ts). */
   tickMs: number;
   /** Sweeper interval (engine.md §13.5: 30 s). */
   sweepMs: number;
@@ -32,7 +32,7 @@ export interface EngineOptions {
   channelCommitCap: number;
   workspaceCommitCap: number;
   deadlines: EngineDeadlines;
-  /** Seconds a prepare / commit job may run (pg-boss expireInSeconds). The sweeper re-enqueues after 2x. */
+  /** Seconds a prepare / commit job may run (QUEUE_DEFINITIONS expireInSeconds). The sweeper re-enqueues after 2x. */
   prepareJobTimeoutSeconds: number;
   commitJobTimeoutSeconds: number;
   /** A timer whose job was enqueued fires again after this lease if the job never finished. */
@@ -65,7 +65,7 @@ export interface EngineOptions {
   refreshRetrySeconds: number;
   /** Alert after this many consecutive platform_down failures per platform (engine.md §9). */
   platformDownAlertAfter: number;
-  /** Concurrency of the pg-boss workers (global worker pool sized for the host). */
+  /** Concurrency of the queue worker, per queue (sized for the host). */
   workerConcurrency: Readonly<Record<'prepare' | 'commit' | 'reconcile' | 'verify' | 'precheck' | 'refresh', number>>;
   /** Projector gap wait (outbox: an event seq may commit after a later one). */
   projectorGapWaitMs: number;
@@ -91,8 +91,8 @@ export function defaultEngineOptions(): EngineOptions {
     channelCommitCap: 1,
     workspaceCommitCap: 4,
     deadlines: { ...DEFAULT_DEADLINES },
-    prepareJobTimeoutSeconds: QUEUE_DEFINITIONS[QUEUE_NAMES.prepare].expireInSeconds ?? 3600,
-    commitJobTimeoutSeconds: QUEUE_DEFINITIONS[QUEUE_NAMES.commit].expireInSeconds ?? 3 * 3600,
+    prepareJobTimeoutSeconds: QUEUE_DEFINITIONS[QUEUE_NAMES.prepare].expireInSeconds,
+    commitJobTimeoutSeconds: QUEUE_DEFINITIONS[QUEUE_NAMES.commit].expireInSeconds,
     timerLeaseSeconds: 15 * 60,
     lookupReadDelaysSeconds: [60, 300],
     reconcileRetrySeconds: [30, 120, 300, 600, 1200],

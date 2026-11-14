@@ -13,11 +13,18 @@
  *   7. continue  next part (honouring delay_after_prev), or published
  *
  * Native scheduling (engine.md §5) runs the same steps 2-6 from prepare with `nativeSchedule()`.
+ *
+ * Transactions (MariaDB): no transaction is open while a platform is called. The database-only
+ * transactions around the send (`engineTx`) are run again when they lose a deadlock or a lock wait:
+ * they re-read what they decide on, and running them again sends nothing. Opening the attempt
+ * (`insertAttempt`) is the one transaction that is never run again: a lost race there means
+ * someone else holds the part.
  */
 import type { Logger } from 'pino';
 import { idempotencyKeyForPart, isSafePermalink } from '@cloudclipp/shared';
 import { HttpTransportError } from '../connectors/http';
 import { ConnectorError, outcomes, type Outcome, type PreparedRef } from '../connectors/sdk';
+import { isDeadlock, isDuplicateKey, isLockTimeout, isSignal } from '../db/errors';
 import type { AttemptRow } from '../db/types';
 import { emitEvent } from '../events/index';
 import { toJson, type Trx } from '../db/index';
@@ -26,11 +33,11 @@ import { usesNativeSchedule } from './connector-extras';
 import type { EngineCore } from './core';
 import { getAccessToken, markNeedsReconnect, refreshCredential } from './credentials';
 import { engineCtx } from './ctx';
-import type { ETrx } from './db';
+import { engineTx, type ETrx } from './db';
 import { rethrowCrash } from './hooks';
 import { finishDeliveryJob } from './jobs';
 import { bundleAnyPartLive, loadBundle, mediaBytes, openAttemptOf, partInput, partIsLive, type DeliveryBundle, type PartBundle } from './load';
-import { prepareOnePart } from './prepare-part';
+import { prepareOnePart, type PrepareFailure } from './prepare-part';
 import {
   acceptedAtOf,
   budgetSince,
@@ -58,12 +65,29 @@ type StepResult = 'continue' | 'done';
 
 export interface CommitJob {
   deliveryId: string;
+  /** The delivery's workspace (the engine_job row carries it): every statement names it. */
+  workspaceId: string;
   token?: string;
 }
 
-function isUniqueViolation(err: unknown): boolean {
-  const code = (err as { code?: unknown } | null)?.code;
-  return code === '23505' || code === 'P0001';
+/**
+ * The attempt was not opened and nothing was written: someone else holds the part. Never retried.
+ *   1062  duplicate key: one open attempt per part (I2), one success per part (I3), or the same
+ *         attempt_no;
+ *   1213  this insert lost a deadlock: on MariaDB a lost unique-key race can be reported that way
+ *         instead of as 1062, and the transaction is already rolled back;
+ *   1644  SIGNAL from the ledger trigger: the part already has a successful attempt (I4).
+ * Anything else (a lock wait timeout, a lost connection) is thrown: nothing is sent either, and the
+ * commit job tries again in 60 s.
+ */
+function attemptNotOpened(err: unknown): boolean {
+  return isDuplicateKey(err) || isDeadlock(err) || isSignal(err);
+}
+
+/** A platform error code as stored on the attempt (`platform_code` holds at most 255 characters). */
+export function cleanPlatformCode(code: string | null | undefined): string | null {
+  if (code === null || code === undefined) return null;
+  return code.length > 255 ? code.slice(0, 255) : code;
 }
 
 export function pendingParts(b: DeliveryBundle): PartBundle[] {
@@ -75,7 +99,7 @@ export async function runCommit(core: EngineCore, job: CommitJob): Promise<void>
   const log = core.log.child({ delivery_id: job.deliveryId, phase: 'commit' });
   try {
     for (let i = 0; i < 64; i++) {
-      const b = await loadBundle(core, job.deliveryId);
+      const b = await loadBundle(core, job.workspaceId, job.deliveryId);
       if (!b) break;
       if (b.delivery.state === 'preparing') {
         // A native-scheduling commit (engine.md §5). It runs as a commit-phase job, so the per-channel
@@ -94,10 +118,11 @@ export async function runCommit(core: EngineCore, job: CommitJob): Promise<void>
       .updateTable('delivery')
       .set({ retry_at: addSeconds(core.now(), 60) })
       .where('id', '=', job.deliveryId)
+      .where('workspace_id', '=', job.workspaceId)
       .where('state', 'in', ['publishing', 'preparing'])
       .execute();
   }
-  await core.db.transaction().execute((trx) => finishDeliveryJob(trx, job.deliveryId, job.token));
+  await engineTx(core.db, (trx) => finishDeliveryJob(trx, job.workspaceId, job.deliveryId, job.token));
 }
 
 async function setRetryAt(core: EngineCore, b: DeliveryBundle, at: Date | null): Promise<void> {
@@ -109,7 +134,7 @@ async function commitStep(core: EngineCore, b: DeliveryBundle, log: Logger): Pro
   const now = core.now();
   const pending = pendingParts(b);
   if (!pending.length) {
-    await core.db.transaction().execute(async (trx) => {
+    await engineTx(core.db, async (trx) => {
       const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
       if (d) await finalizeIfDone(core, trx, b, d);
     });
@@ -121,7 +146,13 @@ async function commitStep(core: EngineCore, b: DeliveryBundle, log: Logger): Pro
   // I5: an open attempt blocks the part. Unknown -> reconcile decides; dispatching -> its owner (or the sweeper).
   const open = openAttemptOf(part);
   if (open) {
-    if (open.outcome === 'unknown') await core.db.transaction().execute((trx) => ensureReconcileTimer(core, trx, b, open));
+    if (open.outcome === 'unknown') {
+      await engineTx(core.db, async (trx) => {
+        // The delivery row first, then the timer: one lock order everywhere.
+        await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
+        await ensureReconcileTimer(core, trx, b, open);
+      });
+    }
     await setRetryAt(core, b, null);
     return 'done';
   }
@@ -129,7 +160,7 @@ async function commitStep(core: EngineCore, b: DeliveryBundle, log: Logger): Pro
   // "Cancel" during publishing (engine.md §13.2): the current part resolved without going live, so
   // nothing more is sent. partially_published, or cancelled when nothing went live.
   if (b.delivery.stop_requested_at) {
-    await core.db.transaction().execute(async (trx) => {
+    await engineTx(core.db, async (trx) => {
       const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
       if (d?.state === 'publishing') await stopAfterCurrentPart(core, trx, b, d);
     });
@@ -156,7 +187,7 @@ async function commitStep(core: EngineCore, b: DeliveryBundle, log: Logger): Pro
   // I11: never start an attempt past the part's lateness deadline.
   const deadline = partDeadline(b.delivery, prevAcceptedAt, part.row.delay_after_prev_seconds);
   if (now.getTime() > deadline.getTime()) {
-    await core.db.transaction().execute(async (trx) => {
+    await engineTx(core.db, async (trx) => {
       const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
       if (d?.state === 'publishing') await stopForLateness(core, trx, d, `due ${b.delivery.due_at.toISOString()}, lateness ${b.delivery.max_lateness_minutes} min`);
     });
@@ -164,10 +195,10 @@ async function commitStep(core: EngineCore, b: DeliveryBundle, log: Logger): Pro
   }
 
   // Retry budget (engine.md §11.1).
-  const since = await budgetSince(core.db, b.delivery.id);
+  const since = await budgetSince(core.db, b.delivery.workspace_id, b.delivery.id);
   const used = budgetUsed(part.attempts, since);
   if (used >= core.opts.maxTransientAttempts) {
-    await core.db.transaction().execute(async (trx) => {
+    await engineTx(core.db, async (trx) => {
       const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
       if (d?.state === 'publishing') await permanentFailure(core, trx, d, part.row, `Gave up after ${used} attempts that could not be completed.`);
     });
@@ -177,7 +208,9 @@ async function commitStep(core: EngineCore, b: DeliveryBundle, log: Logger): Pro
   // Prepared refs must exist and be unexpired (engine.md §7: expired refs re-prepare first).
   if (part.row.prepared_ref === null || (part.row.prepared_expires_at && part.row.prepared_expires_at.getTime() <= now.getTime())) {
     const r = await prepareOnePart(core, b, part, plog, { reuse: part.row.prepared_expires_at === null || part.row.prepared_expires_at.getTime() > now.getTime() });
-    if (r.status === 'prepared') return 'continue';
+    // `superseded`: the delivery moved on or another worker is sending the part. The next step
+    // re-reads the delivery and ends on what it finds (an open attempt, another state, a live part).
+    if (r.status === 'prepared' || r.status === 'superseded') return 'continue';
     await handlePrepareFailureWhilePublishing(core, b, part, r);
     return 'done';
   }
@@ -189,9 +222,9 @@ async function handlePrepareFailureWhilePublishing(
   core: EngineCore,
   b: DeliveryBundle,
   part: PartBundle,
-  r: Exclude<Awaited<ReturnType<typeof prepareOnePart>>, { status: 'prepared' }>,
+  r: PrepareFailure,
 ): Promise<void> {
-  await core.db.transaction().execute(async (trx) => {
+  await engineTx(core.db, async (trx) => {
     const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
     if (!d || d.state !== 'publishing') return;
     const live = bundleAnyPartLive(b);
@@ -207,21 +240,44 @@ async function handlePrepareFailureWhilePublishing(
   });
 }
 
-/** Inserts the attempt and commits it (I1). Null when another worker owns the part or the state moved. */
+/**
+ * Inserts the attempt and commits it (I1). Null when another worker owns the part or the state moved.
+ *
+ * Under the same delivery lock it reads the part's `prepared_ref` again and puts it on `part.row`:
+ * what is sent is the reference stored at the moment the attempt was opened, and from then on
+ * prepare cannot replace it (prepare-part.ts). So the reference reconcile later reads from the
+ * part is the one this attempt sent.
+ *
+ * A plain transaction, on purpose not `engineTx`: opening an attempt is never tried again here. The
+ * insert stays a plain INSERT that fails loudly (never INSERT IGNORE or ON DUPLICATE KEY UPDATE),
+ * and the error is caught outside the transaction callback, after the rollback.
+ */
 async function insertAttempt(core: EngineCore, b: DeliveryBundle, part: PartBundle, deadlineMs: number, mode: CommitMode): Promise<AttemptRow | null> {
   const now = core.now();
+  const workspaceId = b.delivery.workspace_id;
   try {
     return await core.db.transaction().execute(async (trx) => {
-      const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
+      const d = await lockDelivery(trx, b.delivery.id, workspaceId);
       const expected = mode === 'native' ? 'preparing' : 'publishing';
       if (!d || d.state !== expected) return null;
-      const p = await trx.selectFrom('part').select(['state']).where('id', '=', part.row.id).executeTakeFirst();
+      const p = await trx
+        .selectFrom('part')
+        .select(['state', 'prepared_ref', 'prepared_expires_at'])
+        .where('id', '=', part.row.id)
+        .where('workspace_id', '=', workspaceId)
+        .executeTakeFirst();
       if (!p || p.state === 'skipped' || p.state === 'live') return null;
+      // The reference was cleared since this job read the part (an edit, a reconcile): nothing to send.
+      if (p.prepared_ref === null) return null;
+      part.row.prepared_ref = p.prepared_ref;
+      part.row.prepared_expires_at = p.prepared_expires_at;
       const max = await trx
         .selectFrom('attempt')
         .select((eb) => eb.fn.max<number>('attempt_no').as('n'))
         .where('part_id', '=', part.row.id)
+        .where('workspace_id', '=', workspaceId)
         .executeTakeFirst();
+      // INSERT … RETURNING: the row comes back from the insert itself, inside this transaction.
       return trx
         .insertInto('attempt')
         .values({
@@ -237,7 +293,7 @@ async function insertAttempt(core: EngineCore, b: DeliveryBundle, part: PartBund
         .executeTakeFirstOrThrow();
     });
   } catch (err) {
-    if (isUniqueViolation(err)) return null; // I2 / I4: another worker owns this part
+    if (attemptNotOpened(err)) return null; // I2 / I4: another worker owns this part; nothing written, do not send
     throw err;
   }
 }
@@ -246,15 +302,27 @@ async function insertAttempt(core: EngineCore, b: DeliveryBundle, part: PartBund
 async function send(core: EngineCore, b: DeliveryBundle, part: PartBundle, attempt: AttemptRow, deadlineMs: number, mode: CommitMode, log: Logger): Promise<Outcome> {
   // Connectors with a resumable session (YouTube) store it on the part before sending any bytes, so
   // reconcile can probe the session after a crash or an unknown outcome (platforms/youtube.md §3).
+  // One statement outside any transaction, committed before the connector sends any bytes. A lost
+  // deadlock or lock wait wrote nothing, so the statement is simply run again: thrown from inside
+  // the connector it would be taken for an unknown outcome. `numUpdatedRows` counts matched rows, so
+  // storing the same ref twice still counts 1.
   const checkpoint = async (next: PreparedRef): Promise<void> => {
-    const res = await core.db
-      .updateTable('part')
-      .set({ prepared_ref: toJson(next) })
-      .where('id', '=', part.row.id)
-      .where('workspace_id', '=', b.delivery.workspace_id)
-      .where('state', 'not in', ['live', 'skipped'])
-      .executeTakeFirst();
-    if (Number(res.numUpdatedRows) !== 1) throw new Error('The part changed while sending; nothing was sent.');
+    const json = toJson(next);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const res = await core.db
+          .updateTable('part')
+          .set({ prepared_ref: json })
+          .where('id', '=', part.row.id)
+          .where('workspace_id', '=', b.delivery.workspace_id)
+          .where('state', 'not in', ['live', 'skipped'])
+          .executeTakeFirst();
+        if (Number(res.numUpdatedRows) !== 1) throw new Error('The part changed while sending; nothing was sent.');
+        break;
+      } catch (err) {
+        if (attempt >= 4 || !(isDeadlock(err) || isLockTimeout(err))) throw err;
+      }
+    }
     part.row.prepared_ref = next;
   };
   const { ctx } = await engineCtx(core, b, deadlineMs, log.child({ attempt_id: attempt.id }), { checkpoint });
@@ -290,10 +358,10 @@ export async function attemptPart(core: EngineCore, b: DeliveryBundle, part: Par
   const buckets = bucketsFor(b.connector, b.channel);
   const expected = mode === 'native' ? 'preparing' : 'publishing';
 
-  // 2. rate tokens, all or nothing
-  const take = await core.db.transaction().execute((trx) => takeTokens(trx, buckets, now));
+  // 2. rate tokens, all or nothing (before anything is recorded or sent: a lost lock race runs it again)
+  const take = await engineTx(core.db, (trx) => takeTokens(trx, buckets, now));
   if (!take.ok) {
-    await core.db.transaction().execute(async (trx) => {
+    await engineTx(core.db, async (trx) => {
       const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
       if (!d || d.state !== expected) return;
       if (mode === 'native') {
@@ -319,6 +387,8 @@ export async function attemptPart(core: EngineCore, b: DeliveryBundle, part: Par
   await hooks.killPoint?.('before_attempt_insert', { deliveryId: b.delivery.id, partId: part.row.id });
   const attempt = await insertAttempt(core, b, part, deadlineMs, mode);
   if (!attempt) return 'done';
+  // Never send without the committed row in hand (its id and idempotency key).
+  if (!attempt.id || !attempt.idem_key || attempt.outcome !== 'dispatching') throw new Error('The attempt row was not read back; nothing was sent.');
   core.stats.attempts++;
   const alog = log.child({ attempt_id: attempt.id });
   await hooks.killPoint?.('after_attempt_insert', { deliveryId: b.delivery.id, partId: part.row.id, attemptId: attempt.id });
@@ -341,9 +411,11 @@ export async function attemptPart(core: EngineCore, b: DeliveryBundle, part: Par
 export async function nativeCommitStep(core: EngineCore, b: DeliveryBundle, log: Logger): Promise<void> {
   const now = core.now();
   const toReady = async (reason: string, open?: AttemptRow) => {
-    await core.db.transaction().execute(async (trx) => {
-      if (open?.outcome === 'unknown') await ensureReconcileTimer(core, trx, b, open);
+    await engineTx(core.db, async (trx) => {
+      // The delivery row first, then the timer (inserting a timer share-locks the delivery row
+      // through its foreign key; taking the row lock afterwards is a deadlock between two sessions).
       const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
+      if (open?.outcome === 'unknown') await ensureReconcileTimer(core, trx, b, open);
       if (d?.state === 'preparing') await transition(trx, { delivery: d, to: 'ready', trigger: 'prepare_succeeded', actor: 'engine', reason, anyPartLive: false, at: now, set: { retry_at: null } });
     });
   };
@@ -355,9 +427,9 @@ export async function nativeCommitStep(core: EngineCore, b: DeliveryBundle, log:
   if (!refOk || !usesNativeSchedule(b.connector, partInput(b, root), b.settings, { dueAt: b.delivery.due_at, now })) {
     return toReady('Prepared and waiting for the due time.');
   }
-  const since = await budgetSince(core.db, b.delivery.id);
+  const since = await budgetSince(core.db, b.delivery.workspace_id, b.delivery.id);
   if (budgetUsed(root.attempts, since) >= core.opts.maxTransientAttempts) {
-    await core.db.transaction().execute(async (trx) => {
+    await engineTx(core.db, async (trx) => {
       const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
       if (d?.state === 'preparing') await blockDelivery(core, trx, d, 'Scheduling on the platform failed too many times.');
     });
@@ -369,7 +441,7 @@ export async function nativeCommitStep(core: EngineCore, b: DeliveryBundle, log:
 /** A failure before anything was recorded (credential): no attempt row exists. */
 async function applyPreSendFailure(core: EngineCore, b: DeliveryBundle, part: PartBundle, mode: CommitMode, err: ConnectorError): Promise<void> {
   const now = core.now();
-  await core.db.transaction().execute(async (trx) => {
+  await engineTx(core.db, async (trx) => {
     const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
     if (!d) return;
     const live = bundleAnyPartLive(b);
@@ -391,6 +463,12 @@ async function applyPreSendFailure(core: EngineCore, b: DeliveryBundle, part: Pa
 interface ClassifyState {
   refreshAfter: boolean;
   result: StepResult;
+  /**
+   * The connector's new count of consecutive platform_down failures, when this outcome changes it.
+   * Written to the in-process counter only after the classify transaction has committed, so a
+   * transaction that is run again after a lost lock race does not count twice.
+   */
+  platformDownStreak?: number;
   /** I6: accepted without the permalink the manifest requires: read it back right away. */
   fillPermalink?: string;
 }
@@ -414,9 +492,10 @@ async function fillPermalink(core: EngineCore, b: DeliveryBundle, part: PartBund
       return;
     }
     const permalink = r.permalink;
-    await core.db.transaction().execute(async (trx) => {
-      await trx.updateTable('attempt').set({ permalink }).where('id', '=', attemptId).where('permalink', 'is', null).execute();
-      await trx.updateTable('part').set({ permalink }).where('id', '=', part.row.id).where('permalink', 'is', null).execute();
+    const workspaceId = b.delivery.workspace_id;
+    await engineTx(core.db, async (trx) => {
+      await trx.updateTable('attempt').set({ permalink }).where('id', '=', attemptId).where('workspace_id', '=', workspaceId).where('permalink', 'is', null).execute();
+      await trx.updateTable('part').set({ permalink }).where('id', '=', part.row.id).where('workspace_id', '=', workspaceId).where('permalink', 'is', null).execute();
     });
   } catch (err) {
     rethrowCrash(err);
@@ -429,9 +508,16 @@ async function recordOutcome(core: EngineCore, b: DeliveryBundle, part: PartBund
   const now = core.now();
   const buckets = bucketsFor(b.connector, b.channel);
   const connectorId = b.channel.connector_id;
-  const since = await budgetSince(core.db, b.delivery.id);
+  const since = await budgetSince(core.db, b.delivery.workspace_id, b.delivery.id);
+  const streakBefore = core.stats.platformDownStreak.get(connectorId) ?? 0;
 
-  const state: ClassifyState = await core.db.transaction().execute(async (trx) => {
+  // The request has left, but this transaction is database work only: after a lost deadlock or lock
+  // wait (the whole transaction was rolled back) it runs again and sends nothing. It re-reads the
+  // attempt under the delivery lock, so it records the answer once. Dropping a definite answer
+  // instead would leave the attempt `dispatching` for the sweeper and a reconcile.
+  const state: ClassifyState = await engineTx(
+    core.db,
+    async (trx) => {
     const out: ClassifyState = { refreshAfter: false, result: 'done' };
     const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
     if (!d) return out;
@@ -442,12 +528,12 @@ async function recordOutcome(core: EngineCore, b: DeliveryBundle, part: PartBund
     // definite `accepted` answer then closes it as `reconciled_found` (the ledger allows only
     // unknown -> reconciled_*), and any other answer is left to the reconcile. Anything else means the
     // attempt was already resolved: nothing to record.
-    const current = await trx.selectFrom('attempt').select(['outcome']).where('id', '=', attempt.id).forUpdate().executeTakeFirst();
+    const current = await trx.selectFrom('attempt').select(['outcome']).where('id', '=', attempt.id).where('workspace_id', '=', d.workspace_id).forUpdate().executeTakeFirst();
     if (current?.outcome !== 'dispatching' && current?.outcome !== 'unknown') return out;
     const late = current.outcome === 'unknown';
     if (late && outcome.outcome !== 'accepted') {
       log.warn({ outcome: outcome.outcome }, 'the platform answered after the attempt was marked unknown; the reconcile decides');
-      await trx.updateTable('attempt').set({ message: cleanMessage(`The platform answered after the attempt was marked unknown (${outcome.outcome}): ${outcome.message}`) }).where('id', '=', attempt.id).execute();
+      await trx.updateTable('attempt').set({ message: cleanMessage(`The platform answered after the attempt was marked unknown (${outcome.outcome}): ${outcome.message}`) }).where('id', '=', attempt.id).where('workspace_id', '=', d.workspace_id).execute();
       await ensureReconcileTimer(core, trx, b, attempt);
       if (mode === 'native' && d.state === 'preparing') {
         await transition(trx, { delivery: d, to: 'ready', trigger: 'prepare_succeeded', actor: 'engine', reason: 'Prepared; confirming whether the platform accepted the scheduled post.', anyPartLive: false, at: now, set: { retry_at: null } });
@@ -458,21 +544,23 @@ async function recordOutcome(core: EngineCore, b: DeliveryBundle, part: PartBund
     if (outcome.outcome === 'accepted') {
       if (late) {
         await markFound(core, trx, attempt, d.workspace_id, { platformId: outcome.platformId, permalink: cleanPermalink(outcome.permalink), message: 'The platform confirmed the post after the attempt was marked unknown.' });
-        await clearTimer(trx, d.id, 'reconcile');
+        await clearTimer(trx, d.workspace_id, d.id, 'reconcile');
       } else {
         await trx
           .updateTable('attempt')
           .set({ outcome: 'accepted', platform_id: outcome.platformId, permalink: cleanPermalink(outcome.permalink), resolved_at: now, error_kind: null })
           .where('id', '=', attempt.id)
+          .where('workspace_id', '=', d.workspace_id)
           .where('outcome', '=', 'dispatching')
           .execute();
         await trx
           .updateTable('part')
           .set({ state: 'live', platform_id: outcome.platformId, permalink: cleanPermalink(outcome.permalink), accepted_at: now })
           .where('id', '=', part.row.id)
+          .where('workspace_id', '=', d.workspace_id)
           .execute();
       }
-      core.stats.platformDownStreak.set(connectorId, 0);
+      out.platformDownStreak = 0;
       if (!cleanPermalink(outcome.permalink) && b.connector.manifest.permalink === 'required') out.fillPermalink = outcome.platformId;
       if (mode === 'native') {
         if (d.state === 'preparing') {
@@ -493,7 +581,7 @@ async function recordOutcome(core: EngineCore, b: DeliveryBundle, part: PartBund
         if (!done && d.state === 'publishing') {
           const next = pendingParts(b).find((p) => p.row.id !== part.row.id);
           if (next && next.row.delay_after_prev_seconds > 0) {
-            await trx.updateTable('delivery').set({ retry_at: addSeconds(now, next.row.delay_after_prev_seconds) }).where('id', '=', d.id).execute();
+            await trx.updateTable('delivery').set({ retry_at: addSeconds(now, next.row.delay_after_prev_seconds) }).where('id', '=', d.id).where('workspace_id', '=', d.workspace_id).execute();
           } else out.result = 'continue';
         }
       }
@@ -502,6 +590,7 @@ async function recordOutcome(core: EngineCore, b: DeliveryBundle, part: PartBund
         .updateTable('attempt')
         .set({ outcome: 'unknown', error_kind: 'outcome_unknown', message: cleanMessage(outcome.message), response_excerpt: cleanExcerpt(outcome.excerpt) })
         .where('id', '=', attempt.id)
+        .where('workspace_id', '=', d.workspace_id)
         .execute();
       await ensureReconcileTimer(core, trx, b, attempt);
       if (mode === 'native') {
@@ -510,12 +599,12 @@ async function recordOutcome(core: EngineCore, b: DeliveryBundle, part: PartBund
           await transition(trx, { delivery: d, to: 'ready', trigger: 'prepare_succeeded', actor: 'engine', reason: 'Prepared; confirming whether the platform accepted the scheduled post.', anyPartLive: false, at: now, set: { retry_at: null } });
         }
       } else {
-        await trx.updateTable('delivery').set({ retry_at: null, state_reason: 'Checking whether the post went out (the platform did not confirm).' }).where('id', '=', d.id).where('state', '=', 'publishing').execute();
+        await trx.updateTable('delivery').set({ retry_at: null, state_reason: 'Checking whether the post went out (the platform did not confirm).' }).where('id', '=', d.id).where('workspace_id', '=', d.workspace_id).where('state', '=', 'publishing').execute();
       }
     } else {
       const kind = outcome.kind;
       const message = outcome.message;
-      const platformCode = outcome.outcome === 'rejected' ? (outcome.platformCode ?? null) : null;
+      const platformCode = outcome.outcome === 'rejected' ? cleanPlatformCode(outcome.platformCode) : null;
       await trx
         .updateTable('attempt')
         .set({
@@ -527,15 +616,19 @@ async function recordOutcome(core: EngineCore, b: DeliveryBundle, part: PartBund
           resolved_at: now,
         })
         .where('id', '=', attempt.id)
+        .where('workspace_id', '=', d.workspace_id)
         .execute();
       const expected = mode === 'native' ? 'preparing' : 'publishing';
-      if (d.state === expected) await applyFailure(core, trx, b, d, part, attempt, outcome, since, buckets, out, mode);
+      if (d.state === expected) await applyFailure(core, trx, b, d, part, attempt, outcome, since, buckets, out, mode, streakBefore);
     }
 
     await core.opts.hooks.killPoint?.('after_classify', { deliveryId: b.delivery.id, partId: part.row.id, attemptId: attempt.id });
     void live;
     return out;
-  });
+    },
+    { tries: 6 },
+  );
+  if (state.platformDownStreak !== undefined) core.stats.platformDownStreak.set(connectorId, state.platformDownStreak);
 
   if (state.fillPermalink) await fillPermalink(core, b, part, attempt.id, state.fillPermalink, log);
 
@@ -544,7 +637,7 @@ async function recordOutcome(core: EngineCore, b: DeliveryBundle, part: PartBund
       await refreshCredential(core, b.channel, b.connector);
       if (mode === 'commit') return 'continue';
       // Native scheduling: prepare again right away with the fresh token.
-      await core.db.transaction().execute(async (trx) => {
+      await engineTx(core.db, async (trx) => {
         const d = await lockDelivery(trx, b.delivery.id, b.delivery.workspace_id);
         if (d?.state !== 'preparing') return;
         await transition(trx, { delivery: d, to: 'scheduled', trigger: 'prepare_transient_failure', actor: 'engine', reason: 'The token was refreshed; preparing again.', anyPartLive: false, at: core.now(), set: { retry_at: null } });
@@ -574,11 +667,13 @@ async function applyFailure(
   buckets: ReturnType<typeof bucketsFor>,
   out: ClassifyState,
   mode: CommitMode,
+  /** The connector's consecutive platform_down failures before this outcome. */
+  streakBefore: number,
 ): Promise<void> {
   const now = core.now();
   const live = bundleAnyPartLive(b);
   const kind = outcome.kind;
-  const platformCode = outcome.outcome === 'rejected' ? (outcome.platformCode ?? null) : null;
+  const platformCode = outcome.outcome === 'rejected' ? cleanPlatformCode(outcome.platformCode) : null;
   const toRetry = async (retryAt: Date, reason: string) => {
     if (mode === 'native') {
       await transition(trx, { delivery: d, to: 'scheduled', trigger: 'prepare_transient_failure', actor: 'engine', reason, anyPartLive: false, at: now, set: { retry_at: retryAt } });
@@ -652,8 +747,8 @@ async function applyFailure(
     case 'platform_down':
     default: {
       if (kind === 'platform_down') {
-        const streak = (core.stats.platformDownStreak.get(b.channel.connector_id) ?? 0) + 1;
-        core.stats.platformDownStreak.set(b.channel.connector_id, streak);
+        const streak = streakBefore + 1;
+        out.platformDownStreak = streak;
         if (streak === core.opts.platformDownAlertAfter) {
           await emitEvent(trx as unknown as Trx, {
             type: 'channel.unhealthy',
@@ -696,6 +791,7 @@ export async function markFound(
       ...(found.message ? { message: cleanMessage(found.message) } : {}),
     })
     .where('id', '=', attempt.id)
+    .where('workspace_id', '=', workspaceId)
     .where('outcome', '=', 'unknown')
     .execute();
   await trx

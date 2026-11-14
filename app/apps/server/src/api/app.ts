@@ -25,6 +25,8 @@ import { OWNER_EXISTS_MESSAGE } from '../auth/index';
 import { hasAnyUser } from '../auth/workspace';
 import { WEB_DIST_DIR } from '../config/paths';
 import { SANDBOX_KEY_HEADER } from '../connectors/sandbox/api';
+import { SETUP_KEY_HEADER } from '@cloudclipp/shared';
+import { signedMediaHandler } from '../media/listener';
 import { authAllowList, hostCheck, isPublicApiPath, keyMatches, originCheck, requestContext, requireSession } from './middleware';
 import { ProblemError, problemResponse, problems, toProblem } from './problem';
 import { mountRoutes } from './routes/index';
@@ -56,6 +58,11 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   app.use('*', requestContext(deps));
   app.use('*', hostCheck(deps));
+  // One address (Hostinger): signed media is served here. Registered before the headers below,
+  // so the media answer keeps its own (cross-origin readable, sandboxed, never cached).
+  if (deps.config.mediaOnMainAddress) {
+    app.on(['GET', 'HEAD'], '/m/:token', signedMediaHandler({ media: deps.media, log: deps.log.child({ component: 'media-listener' }) }));
+  }
   app.use(
     '*',
     secureHeaders({
@@ -98,6 +105,11 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   app.use('/api/auth/*', authAllowList(deps));
   app.post('/api/auth/sign-up/email', async (_c, next) => {
     if (await hasAnyUser(deps.dbs.app)) throw problems.forbidden(OWNER_EXISTS_MESSAGE, { code: 'owner_exists' });
+    // Claiming the install (PLAN §3.5): with SETUP_KEY set, only someone who knows it may create the owner.
+    const setupKey = deps.config.SETUP_KEY;
+    if (setupKey !== undefined && !keyMatches(_c.req.header(SETUP_KEY_HEADER)?.trim(), setupKey)) {
+      throw problems.forbidden('The setup key is missing or wrong. It is the SETUP_KEY value in your hosting settings.', { code: 'setup_key_required' });
+    }
     await next();
   });
   app.on(['GET', 'POST'], '/api/auth/*', async (c) => {
@@ -128,15 +140,37 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     app.route('/sandbox-platform', deps.sandbox.app);
   }
 
-  // Signed media (/m/:token) is served only by the media listener on MEDIA_PORT (first-run.md §10).
-  // Answer a plain 404 here instead of the SPA page, so a tunnel pointed at PORT fails visibly.
+  // Signed media (/m/:token) is served by the media listener on MEDIA_PORT (first-run.md §10), or
+  // above when this install has one address. Anything else under /m/ is a plain 404, never the
+  // SPA page, so a tunnel pointed at PORT fails visibly.
   app.all('/m/*', (c) => c.text('Not Found', 404));
 
   if (deps.serveWeb && existsSync(WEB_DIST_DIR)) {
     // serveStatic resolves `root` against the working directory.
     const root = relative(process.cwd(), WEB_DIST_DIR).replace(/\\/g, '/') || '.';
-    app.use('/*', serveStatic({ root }));
-    app.get('*', serveStatic({ root, path: 'index.html' }));
+    // Built files under /assets/ carry a hash in their name and never change; everything else
+    // (the page itself above all) is checked with the server every time.
+    app.use(
+      '/*',
+      serveStatic({
+        root,
+        onFound: (file, c) => {
+          c.header('cache-control', /[\\/]assets[\\/]/.test(file) ? 'public, max-age=31536000, immutable' : 'no-cache');
+        },
+      }),
+    );
+    // The app page answers only for addresses that look like pages: a missing file is a 404.
+    app.get('*', (c, next) => (/\.[A-Za-z0-9]{1,8}$/.test(c.req.path) ? c.text('Not Found', 404) : next()));
+    app.get(
+      '*',
+      serveStatic({
+        root,
+        path: 'index.html',
+        onFound: (_file, c) => {
+          c.header('cache-control', 'no-store');
+        },
+      }),
+    );
   }
 
   return app;

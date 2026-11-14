@@ -1,9 +1,11 @@
 /**
  * Publishing engine entry points (docs/spec/engine.md).
  *
- * main.ts calls startEngine() after the queues are up and stopEngine() on shutdown;
- * GET /api/healthz reads getEngineHealth(). Tests build their own `Engine` with `createEngine()`
- * (fake clock, small deadlines, kill-point hooks) and drive `tick()`, `sweep()` and `drain()`.
+ * main.ts calls startEngine() once the migrations are known to be current and stopEngine() on
+ * shutdown; GET /api/healthz reads getEngineHealth() and unclaimedDueCount(). A program that
+ * lives for a minute (cron) builds an `Engine` with `createEngine()` and calls `runUntil(deadline)`.
+ * Tests build their own `Engine` too (fake clock, small deadlines, kill-point hooks) and drive
+ * `tick()`, `sweep()` and `drain()`.
  *
  * Modules:
  *   dispatcher.ts   claims due work (SKIP LOCKED + same-transaction enqueue), lateness, reconnects
@@ -18,15 +20,14 @@
  *   transition.ts   the only place delivery states change (guard + state-change rows + events)
  *   pieces.ts / actions.ts / views.ts   services behind the pieces and deliveries API
  */
-import { sql } from 'kysely';
 import type { Queryable } from '../db/index';
 import { Engine, type CreateEngineOptions, type EngineHealth } from './engine';
 import type { EngineDeps } from './core';
-import { WAKE_CHANNEL } from './wake';
+import { requestWake } from './wake';
 
-export { WAKE_CHANNEL } from './wake';
 export type { EngineDeps } from './core';
-export { Engine, type EngineHealth, type CreateEngineOptions } from './engine';
+export { Engine, type EngineHealth, type CreateEngineOptions, type EngineRunOptions, type EngineRunSummary, type EngineStopOptions } from './engine';
+export { unclaimedDueCount } from './dispatcher';
 export { EngineCrash, KILL_POINTS, type KillPoint, type EngineHooks } from './hooks';
 
 let current: Engine | undefined;
@@ -43,7 +44,7 @@ export async function startEngine(deps: EngineDeps, opts: CreateEngineOptions = 
   return current;
 }
 
-/** Stops loops and workers; waits for in-flight jobs within a short grace period. */
+/** Stops the loops and the worker, and waits for the jobs that are running. */
 export async function stopEngine(): Promise<void> {
   const e = current;
   current = undefined;
@@ -60,7 +61,10 @@ export function getEngineHealth(): EngineHealth {
   return current.health();
 }
 
-/** Wakes the dispatcher at commit of the surrounding transaction (e.g. after "publish now"). */
+/**
+ * Wakes the dispatcher at commit of the surrounding transaction (e.g. after "publish now"): a
+ * wake-up row, which the engine finds within about a second, in whichever process it runs.
+ */
 export async function wakeDispatcher(db: Queryable): Promise<void> {
-  await sql`select pg_notify(${WAKE_CHANNEL}, '')`.execute(db);
+  await requestWake(db);
 }

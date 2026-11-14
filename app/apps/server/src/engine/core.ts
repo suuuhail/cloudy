@@ -1,9 +1,11 @@
 /**
- * The engine's shared context: dependencies, the worker database (BYPASSRLS, always filter by the
- * ids you own), the engine clock, options and in-process counters.
+ * The engine's shared context: dependencies, the engine database handle, the engine clock, options
+ * and in-process counters.
+ *
+ * The database does not separate workspaces for us (MariaDB has no row-level security): every
+ * engine query on a tenant table carries `workspace_id = <the delivery's workspace>` itself.
  */
 import type { Kysely } from 'kysely';
-import type { PgBoss } from 'pg-boss';
 import type { ConnectorId } from '@cloudclipp/shared';
 import type { Config } from '../config/index';
 import type { HttpClient } from '../connectors/http';
@@ -19,7 +21,6 @@ import type { JobSink } from './jobs';
 export interface EngineDeps {
   config: Config;
   dbs: Databases;
-  boss: PgBoss;
   log: Logger;
   vault: Vault;
   media: MediaService;
@@ -45,7 +46,7 @@ export interface EngineStats {
 
 export interface EngineCore {
   deps: EngineDeps;
-  /** Worker database widened with the engine tables. */
+  /** The engine's database handle (typed with the engine tables). */
   db: Kysely<EngineDB>;
   opts: EngineOptions;
   log: Logger;

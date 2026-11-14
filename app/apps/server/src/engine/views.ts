@@ -1,6 +1,7 @@
 /**
  * Response views for the pieces / deliveries API (packages/shared api/deliveries.ts schemas).
- * Run inside the request's withWorkspace() transaction (RLS) — every query is workspace scoped.
+ * Run inside the request's withWorkspace() transaction. Every query filters by `workspace_id`
+ * itself: nothing in the database does it for us.
  */
 import {
   allowedActions,
