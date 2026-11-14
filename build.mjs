@@ -1,35 +1,95 @@
 /**
- * Build step run by Hostinger (`npm run build`) and locally.
+ * Build step run by Hostinger (`npm run build`) and locally. It turns the Cloudy app in `app/`
+ * into files Hostinger can run directly (docs/PLAN.md §3.7):
  *
- * Bundles our own code plus Hono into three files Hostinger can run directly:
- *   dist/server.js      the web app (the site's entry file)
- *   dist/cron-tick.js   the every-minute cron test
- *   dist/cron-long.js   the 30-minute cron limit test
+ *   dist/server.js        the website: API, web app and signed media (the site's entry file)
+ *   dist/engine-tick.js   the publisher, started every minute by cron
+ *   dist/migrate.js       creates or updates the database tables (run by hand, once per change)
+ *   dist/web/             the built web app
+ *   dist/migrations/      the SQL files dist/migrate.js applies
+ *   dist/build-info.json  what was built, and whether the two modules left outside load
  *
- * mysql2, nodemailer, sharp and ffmpeg-static stay outside the bundle. They are loaded with
- * import() inside try/catch at run time, so the app still starts, and says what is missing,
- * if node_modules is not there on the server.
+ * Steps:
+ * 1. install the app's own packages in `app/` (only when they are not there yet: on Hostinger
+ *    every build, on a developer's PC never);
+ * 2. build the web app with Vite;
+ * 3. bundle the server with esbuild. Everything is bundled except `mysql2` and `sharp`, which
+ *    load from the root `node_modules` at run time (sharp has a compiled part);
+ * 4. copy the web app and the migrations next to the bundles.
+ *
+ * No secret, host name or folder path is written into `dist/` (the folder path on Hostinger
+ * holds the account name).
  */
 import { build } from 'esbuild';
-import { existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+
+const APP = 'app';
+const SERVER = `${APP}/apps/server`;
+
+function run(command, args, cwd) {
+  console.log(`> (${cwd}) ${command} ${args.join(' ')}`);
+  // shell: npm is a .cmd file on Windows.
+  const res = spawnSync(command, args, { cwd, stdio: 'inherit', shell: true });
+  if (res.status !== 0) {
+    console.error(`build: "${command} ${args.join(' ')}" failed`);
+    process.exit(res.status ?? 1);
+  }
+}
+
+// 1. The app's packages (with the development ones: Vite and TypeScript build the web app).
+if (!existsSync(`${APP}/node_modules`)) run('npm', ['ci', '--include=dev', '--no-audit', '--no-fund'], APP);
+
+// 2. The web app.
+run('npm', ['run', 'build'], APP);
+if (!existsSync(`${APP}/apps/web/dist/index.html`)) {
+  console.error('build: the web app was not built (app/apps/web/dist/index.html is missing)');
+  process.exit(1);
+}
+
+// 3. The server bundles. Start clean, so a file from an older build is never served or run.
+rmSync('dist', { recursive: true, force: true });
+mkdirSync('dist', { recursive: true });
 
 await build({
   entryPoints: {
-    server: 'spike/src/server.ts',
-    'cron-tick': 'spike/src/cron-tick.ts',
-    'cron-long': 'spike/src/cron-long.ts',
+    server: `${SERVER}/src/main.ts`,
+    'engine-tick': `${SERVER}/src/cron/publisher.ts`,
+    migrate: `${SERVER}/src/cli/migrate.ts`,
   },
   outdir: 'dist',
   bundle: true,
   platform: 'node',
   format: 'esm',
   target: 'node22',
-  external: ['mysql2', 'mysql2/promise', 'nodemailer', 'sharp', 'ffmpeg-static'],
+  external: ['mysql2', 'mysql2/promise', 'sharp', 'pino-pretty'],
+  // Tells the code it runs as a bundle: paths.ts then finds dist/web and dist/migrations, and a
+  // command-line module knows it is the entry point only in its own file (cli/is-main.ts).
+  define: { __CLOUDY_BUNDLE__: 'true' },
+  // Some bundled packages are CommonJS and call require() for Node's own modules.
+  banner: {
+    js: [
+      "import { createRequire as __cloudyCreateRequire } from 'node:module';",
+      "import { fileURLToPath as __cloudyFileURLToPath } from 'node:url';",
+      "import { dirname as __cloudyDirname } from 'node:path';",
+      'const require = __cloudyCreateRequire(import.meta.url);',
+      'const __filename = __cloudyFileURLToPath(import.meta.url);',
+      'const __dirname = __cloudyDirname(__filename);',
+    ].join('\n'),
+  },
+  legalComments: 'none',
   logLevel: 'info',
 });
 
-/** What the build machine looked like, so the app can report whether build and run time match. */
+// 4. What the bundles read from disk.
+cpSync(`${APP}/apps/web/dist`, 'dist/web', { recursive: true });
+mkdirSync('dist/migrations', { recursive: true });
+for (const file of readdirSync(`${SERVER}/src/db/migrations-mariadb`)) {
+  if (file.endsWith('.sql')) cpSync(`${SERVER}/src/db/migrations-mariadb/${file}`, `dist/migrations/${file}`);
+}
+
+/** What the build machine looked like, so a failed start can be told from a failed build. */
 async function loads(name) {
   try {
     await import(name);
@@ -39,30 +99,13 @@ async function loads(name) {
   }
 }
 
-let ffmpegStatic = 'not installed';
-try {
-  const mod = await import('ffmpeg-static');
-  const binary = mod.default;
-  ffmpegStatic = typeof binary === 'string' && existsSync(binary) ? 'binary present' : 'package present, binary missing';
-} catch {
-  // optional dependency: its download may be blocked on the build machine
-}
-
 const info = {
   builtAt: new Date().toISOString(),
   node: process.version,
-  npm: process.env.npm_config_user_agent ?? null,
   platform: process.platform,
   arch: process.arch,
-  // No host name and no folder path: on Hostinger the path holds the account name, and this file
-  // sits in the app folder. The running app reports both, behind the access key.
-  nodeEnv: process.env.NODE_ENV ?? null,
-  modules: {
-    sharp: await loads('sharp'),
-    mysql2: await loads('mysql2/promise'),
-    nodemailer: await loads('nodemailer'),
-    ffmpegStatic,
-  },
+  migrations: readdirSync('dist/migrations').length,
+  modules: { sharp: await loads('sharp'), mysql2: await loads('mysql2/promise') },
 };
 await writeFile('dist/build-info.json', JSON.stringify(info, null, 2));
-console.log('build-info:', JSON.stringify(info.modules));
+console.log('build-info:', JSON.stringify(info));

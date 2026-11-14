@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "version": "0.0.1",
-  "description": "Cloudy. Phase 0: a hosting test app that answers the open questions in docs/PLAN.md §2 on the real Hostinger plan.",
+  "description": "Cloudy. The root build turns the app in app/ into dist/server.js (website), dist/engine-tick.js (cron publisher) and dist/migrate.js for Hostinger (docs/PLAN.md §3.7).",
   "main": "dist/server.js",
   "engines": {
     "node": ">=22.12"
@@ -11,8 +11,8 @@
   "scripts": {
     "build": "node build.mjs",
     "start": "node dist/server.js",
-    "dev": "node --env-file-if-exists=.env --import tsx spike/src/server.ts",
     "typecheck": "tsc -p tsconfig.json",
+    "spike:dev": "node --env-file-if-exists=.env --import tsx spike/src/server.ts",
     "probe": "node --env-file-if-exists=.env --import tsx spike/client/probe.ts"
   },
   "dependencies": {
