@@ -24,10 +24,9 @@ import {
   type Asset,
   type Rendition,
 } from '@cloudclipp/shared';
-import { isUuid, withWorkspaceOn } from '../../db/index';
+import { isUuid } from '../../db/index';
 import type { AssetRow, RenditionRow } from '../../db/types';
 import { isMediaError } from '../../media/errors';
-import { describeStorage, storageUse } from '../../media/storage-cap';
 import { serveMedia } from '../../media/http';
 import { mediaSourceFor } from '../../media/listener';
 import { receiveSingleFile } from '../../media/upload';
@@ -123,28 +122,12 @@ export function mediaRoutes(deps: AppDeps): Hono<AppEnv> {
     const body = c.req.raw.body;
     if (!body) throw problems.badRequest('The upload is empty.', { code: 'missing_file' });
     const workspaceId = c.var.workspaceId;
-    // The storage cap (ADR 0009 §3): checked before the upload is read, and no more than what
-    // still fits is read.
-    const use = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => storageUse(trx, workspaceId));
-    const storageFull = () =>
-      new ProblemError(413, 'Storage full', {
-        detail: `This upload does not fit in your storage (${describeStorage(use)} used). Delete media you no longer need, or ask the owner for more space.`,
-        code: 'storage_full',
-        extra: { usedBytes: use.usedBytes, limitMb: use.limitMb },
-      });
-    if (use.roomBytes !== null && (use.roomBytes <= 0 || (Number.isFinite(declared) && declared - MULTIPART_OVERHEAD_BYTES > use.roomBytes))) throw storageFull();
-    const cap = use.roomBytes === null ? maxFile : Math.min(maxFile, use.roomBytes);
     const source = Readable.fromWeb(body as unknown as WebReadableStream<Uint8Array>);
-    let saved;
-    try {
-      saved = await receiveSingleFile(source, contentType, cap, (file, info) =>
+    const saved = await guard(() =>
+      receiveSingleFile(source, contentType, maxFile, (file, info) =>
         deps.media.saveUpload({ workspaceId, stream: file, originalName: info.filename, declaredMime: info.mimeType, signal: c.req.raw.signal }),
-      );
-    } catch (err) {
-      // Cut off at what still fits: that is the storage cap speaking, not the size rule of the file type.
-      if (cap < maxFile && isMediaError(err) && err.code === 'too_large' && err.extra?.['maxBytes'] === cap) throw storageFull();
-      throw mediaProblem(err);
-    }
+      ),
+    );
     const data = await guard(() => assetResponse(workspaceId, saved.asset));
     if (saved.deduplicated) c.header('x-cloudclipp-deduplicated', 'true');
     return respond(c, mediaAssetResponseSchema, data, saved.deduplicated ? 200 : 201);

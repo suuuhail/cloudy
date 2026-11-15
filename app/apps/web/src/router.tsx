@@ -2,8 +2,6 @@
  * TanStack Router (code-based route tree) for the screens in docs/spec/ui.md §3.
  *
  * - /signin                 sign up / sign in (public)
- * - /join                   create an account with an invite link, code after # (public, ADR 0009)
- * - /reset-password         new password with the owner's reset link, code after # (public)
  * - _app layout             requires a session (GET /api/me); app shell around every screen
  *   - /                     Dashboard ("Mission control")
  *   - /compose              Compose (?pieceId= edits an existing piece)
@@ -11,23 +9,20 @@
  *   - /deliveries           Deliveries list
  *   - /deliveries/$id       Delivery detail + timeline
  *   - /channels             Channels + connect wizard (?connected= / ?error= after a YouTube or LinkedIn callback)
- *   - /settings             Settings (platform apps and system checks: the owner only)
- *   - /users                Users and invites (the owner only; anyone else gets "not found")
+ *   - /settings             Settings
  *   - /sandbox              Sandbox feed (dev only)
  *
  * Each route has a loader for its main data, so loading and error states are route-level
  * (pendingComponent / errorComponent); secondary panels handle their own states.
  */
 import type { QueryClient } from '@tanstack/react-query';
-import { createRootRouteWithContext, createRoute, createRouter, isRedirect, notFound, Outlet, redirect } from '@tanstack/react-router';
+import { createRootRouteWithContext, createRoute, createRouter, isRedirect, Outlet, redirect } from '@tanstack/react-router';
 import { MotionConfig } from 'motion/react';
 import { lazy } from 'react';
 import { Aurora } from './components/Brand';
 import { NotFound, RouteError, RoutePending } from './components/RouteStates';
 import { ToastProvider } from './components/ui';
 import { AuthScreen } from './features/auth/AuthScreen';
-import { JoinScreen } from './features/auth/JoinScreen';
-import { ResetPasswordScreen } from './features/auth/ResetPasswordScreen';
 import { ChannelsScreen } from './features/channels/ChannelsScreen';
 import { DashboardScreen } from './features/dashboard/DashboardScreen';
 import { DeliveriesScreen } from './features/deliveries/DeliveriesScreen';
@@ -35,8 +30,7 @@ import { DeliveryDetailScreen } from './features/deliveries/DeliveryDetailScreen
 import { SandboxFeedScreen } from './features/sandbox/SandboxFeedScreen';
 import { SettingsScreen } from './features/settings/SettingsScreen';
 import { AppShell } from './features/shell/AppShell';
-import { UsersScreen } from './features/users/UsersScreen';
-import { appCredentialsQuery, channelsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, meQuery, pieceQuery, sandboxFeedQuery, usersQuery } from './lib/queries';
+import { appCredentialsQuery, channelsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, meQuery, pieceQuery, sandboxFeedQuery } from './lib/queries';
 import { queryClient } from './lib/query';
 import type { CalendarSearch, ChannelsSearch, DeliveriesSearch } from './lib/search';
 
@@ -86,18 +80,6 @@ const signInRoute = createRoute({
     const { next } = signInRoute.useSearch();
     return <AuthScreen {...(next ? { next } : {})} />;
   },
-});
-
-const joinRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: '/join',
-  component: JoinScreen,
-});
-
-const resetPasswordRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: '/reset-password',
-  component: ResetPasswordScreen,
 });
 
 /** Layout for signed-in screens. 401 → /signin; other failures → route error boundary. */
@@ -219,23 +201,8 @@ const channelsRoute = createRoute({
 const settingsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/settings',
-  // The platform apps are the owner's (ADR 0009): only the owner's Settings loads them.
-  loader: async ({ context }) => {
-    const me = await context.queryClient.ensureQueryData(meQuery);
-    if (me.isOwner) await context.queryClient.ensureQueryData(appCredentialsQuery);
-  },
+  loader: ({ context }) => context.queryClient.ensureQueryData(appCredentialsQuery),
   component: SettingsScreen,
-});
-
-const usersRoute = createRoute({
-  getParentRoute: () => appRoute,
-  path: '/users',
-  loader: async ({ context }) => {
-    const me = await context.queryClient.ensureQueryData(meQuery);
-    if (!me.isOwner) throw notFound();
-    await context.queryClient.ensureQueryData(usersQuery);
-  },
-  component: UsersScreen,
 });
 
 const sandboxRoute = createRoute({
@@ -255,9 +222,7 @@ const sandboxRoute = createRoute({
 
 export const routeTree = rootRoute.addChildren([
   signInRoute,
-  joinRoute,
-  resetPasswordRoute,
-  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, settingsRoute, usersRoute, sandboxRoute]),
+  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, settingsRoute, sandboxRoute]),
 ]);
 
 export const router = createRouter({

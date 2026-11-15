@@ -1,51 +1,37 @@
 /**
- * Better Auth setup (first-run.md §11, ADR 0009): email + password, server-side sessions in
- * MariaDB, httpOnly SameSite=Lax cookies.
- *
- * Who may sign up: the first account becomes the owner (the sign-up route checks the setup key);
- * every later one needs an open invite. The route checks the invite first (api/app.ts); the
- * `user.create.before` hook below then claims it for the email it is about to create, and the
- * database trigger `user_insert_guard` accepts the new user row only with that claim. Each new
- * user gets a workspace of their own in the after-hook. A user the owner has disabled gets no new
- * session (`session.create.before`).
+ * Better Auth setup (first-run.md §11): email + password, server-side sessions in MariaDB,
+ * httpOnly SameSite=Lax cookies. Signup is allowed only while no user exists; the first user gets a
+ * new workspace (timezone from the request) and an owner membership.
  *
  * Better Auth speaks to the database through its MySQL path (`type: 'mysql'`: no RETURNING,
  * booleans as 1/0) and writes a sign-up (user, account, session) in one real transaction
- * (`transaction: true`), so a failure half-way cannot leave an account without a password. Its
- * `create.after` hook runs after that transaction has committed.
+ * (`transaction: true`), so a failure half-way cannot leave an owner without a password and
+ * sign-up closed. Its `create.after` hook runs after that transaction has committed.
  *
  * Mounted at /api/auth/* by api/app.ts. Routes read the session through `requireSession` in
  * api/middleware.ts, never directly.
  */
 import { betterAuth } from 'better-auth';
 import { APIError } from 'better-auth/api';
-import { INVITE_HEADER, TIMEZONE_HEADER } from '@cloudclipp/shared';
+import { TIMEZONE_HEADER } from '@cloudclipp/shared';
 import type { Config } from '../config/index';
 import type { Databases } from '../db/index';
 import type { Logger } from '../log';
-import { claimInvite, userAccess } from './users';
-import { ensureUserWorkspace, hasAnyUser, normaliseTimeZone } from './workspace';
+import { ensureOwnerWorkspace, hasAnyUser, normaliseTimeZone } from './workspace';
 
-export const INVITE_REQUIRED_MESSAGE = 'Cloudy accounts are by invitation. Ask the owner for an invite link.';
-export const INVITE_INVALID_MESSAGE = 'This invite link cannot be used any more: it was used, revoked or has expired. Ask the owner for a new one.';
-export const ACCOUNT_DISABLED_MESSAGE = 'This account is disabled. Ask the owner of this Cloudy.';
+export const OWNER_EXISTS_MESSAGE = 'this install already has an owner';
 
 export interface AuthDeps {
-  config: Pick<Config, 'APP_URL' | 'AUTH_SECRET' | 'appOrigin' | 'USER_STORAGE_LIMIT_MB'>;
+  config: Pick<Config, 'APP_URL' | 'AUTH_SECRET' | 'appOrigin'>;
   dbs: Pick<Databases, 'app'>;
   log: Logger;
 }
 
-type HookContext = { body?: { timezone?: unknown }; headers?: Headers; request?: Request } | null;
-
-function headerFrom(ctx: unknown, name: string): string | undefined {
-  const c = ctx as HookContext;
-  return (c?.headers?.get(name) ?? c?.request?.headers.get(name))?.trim() || undefined;
-}
-
 function timezoneFrom(ctx: unknown): string {
-  const fromBody = (ctx as HookContext)?.body?.timezone;
-  return normaliseTimeZone(fromBody ?? headerFrom(ctx, TIMEZONE_HEADER));
+  const c = ctx as { body?: { timezone?: unknown }; headers?: Headers; request?: Request } | null;
+  const fromBody = c?.body?.timezone;
+  const fromHeader = c?.headers?.get(TIMEZONE_HEADER) ?? c?.request?.headers.get(TIMEZONE_HEADER);
+  return normaliseTimeZone(fromBody ?? fromHeader);
 }
 
 export function createAuth(deps: AuthDeps) {
@@ -93,32 +79,20 @@ export function createAuth(deps: AuthDeps) {
     databaseHooks: {
       user: {
         create: {
-          before: async (user, ctx) => {
-            // The first account is the owner (the route guard in api/app.ts checked the setup
-            // key). Every later one needs an invite: the route guard answers 403 problem+json
-            // first; this claims the invite for the email being created, and the trigger
-            // user_insert_guard (0006_invited_users.sql) accepts the user row only with that claim.
-            if (!(await hasAnyUser(dbs.app))) return;
-            const code = headerFrom(ctx, INVITE_HEADER);
-            if (!code) throw new APIError('FORBIDDEN', { message: INVITE_REQUIRED_MESSAGE, code: 'INVITE_REQUIRED' });
-            if (!(await claimInvite(dbs.app, code, user.email))) throw new APIError('FORBIDDEN', { message: INVITE_INVALID_MESSAGE, code: 'INVITE_INVALID' });
+          before: async () => {
+            // The route guard in api/app.ts answers 403 problem+json first; this is the in-process
+            // backstop, and the database trigger user_first_only (0001_auth.sql, with the
+            // install_owner slot) is the race-proof one.
+            if (await hasAnyUser(dbs.app)) {
+              throw new APIError('FORBIDDEN', { message: OWNER_EXISTS_MESSAGE, code: 'OWNER_EXISTS' });
+            }
           },
           after: async (user, ctx) => {
             try {
-              await ensureUserWorkspace(dbs.app, { id: user.id, name: user.name }, timezoneFrom(ctx), { defaultStorageLimitMb: config.USER_STORAGE_LIMIT_MB });
+              await ensureOwnerWorkspace(dbs.app, { id: user.id, name: user.name }, timezoneFrom(ctx));
             } catch (err) {
               // The session middleware retries the bootstrap on the first authenticated request.
-              authLog.error({ err }, 'workspace bootstrap failed');
-            }
-          },
-        },
-      },
-      session: {
-        create: {
-          before: async (session) => {
-            // A user the owner has disabled cannot sign in (ADR 0009 §3).
-            if ((await userAccess(dbs.app, session.userId)).disabled) {
-              throw new APIError('FORBIDDEN', { message: ACCOUNT_DISABLED_MESSAGE, code: 'ACCOUNT_DISABLED' });
+              authLog.error({ err }, 'owner workspace bootstrap failed');
             }
           },
         },
@@ -128,12 +102,3 @@ export function createAuth(deps: AuthDeps) {
 }
 
 export type Auth = ReturnType<typeof createAuth>;
-
-/**
- * Hashes a password the way Better Auth does, for the owner's password reset links (ADR 0009
- * §1.5): the new hash is written in the same transaction that uses the link.
- */
-export async function hashPassword(auth: Auth, password: string): Promise<string> {
-  const ctx = await auth.$context;
-  return ctx.password.hash(password);
-}

@@ -8,7 +8,7 @@
  * of the listed `acrossWorkspaces()` exemptions; this test also proves it is recorded as one.
  */
 import { describe, expect, it } from 'vitest';
-import { ensureUserWorkspace, findMembership, hasAnyUser } from '../../src/auth/workspace';
+import { ensureOwnerWorkspace, findMembership, hasAnyUser } from '../../src/auth/workspace';
 import { useTestDatabase } from '../helpers/db';
 import { addMember, createUser, createWorkspace } from '../helpers/rows';
 
@@ -37,16 +37,14 @@ describe('finding a user’s workspace', () => {
     expect(workspaceFilter.allowed.length).toBeGreaterThan(0);
   });
 
-  it('creates a user’s workspace once, also when two requests ask at the same time', async () => {
+  it('creates the owner’s workspace once, also when two requests ask at the same time', async () => {
     const { dbs } = tdb();
     const user = await createUser(dbs.owner, { name: 'Racer' });
-    const results = await Promise.all(Array.from({ length: 4 }, () => ensureUserWorkspace(dbs.app, { id: user, name: 'Racer' }, 'Europe/London', { defaultStorageLimitMb: 5120 })));
+    const results = await Promise.all(Array.from({ length: 4 }, () => ensureOwnerWorkspace(dbs.app, { id: user, name: 'Racer' }, 'Europe/London')));
     expect(new Set(results.map((r) => r.workspaceId)).size).toBe(1);
     const members = await dbs.owner.selectFrom('member').select('workspace_id').where('user_id', '=', user).execute();
     expect(members).toHaveLength(1);
-    const workspace = await dbs.owner.selectFrom('workspace').select(['timezone', 'storage_limit_mb']).where('id', '=', members[0]?.workspace_id ?? '').executeTakeFirstOrThrow();
+    const workspace = await dbs.owner.selectFrom('workspace').select(['timezone']).where('id', '=', members[0]?.workspace_id ?? '').executeTakeFirstOrThrow();
     expect(workspace.timezone).toBe('Europe/London');
-    // Not the install's owner: the user's workspace gets the default storage cap (ADR 0009 §3).
-    expect(workspace.storage_limit_mb).toBe(5120);
   });
 });

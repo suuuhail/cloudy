@@ -10,7 +10,7 @@ import { dirname } from 'node:path';
 import { sql, type Kysely } from 'kysely';
 import type { DoctorCheck, DoctorResponse, DoctorStatus } from '@cloudclipp/shared';
 import { loadConfigOrExit, type Config } from '../config/index';
-import { createDatabases, type Databases } from '../db/index';
+import { acrossWorkspaces, createDatabases, type Databases } from '../db/index';
 import { migrationStatus } from '../db/migrate';
 import { parseDatabaseUrl, SESSION_LOCK_WAIT_SECONDS, SESSION_SQL_MODE } from '../db/pool';
 import { resolveMediaToolPaths } from '../media/bundled-tools';
@@ -18,7 +18,6 @@ import { checkMediaListenerReachable } from '../media/reachability';
 import { SCHEMA_FOREIGN_KEYS, TENANT_TABLES, TENANT_WORKSPACE_KEYS, type DB } from '../db/types';
 import { keyIdFor, decodeKek } from '../vault/index';
 import { isMainModule } from './is-main';
-import { outboundProxyCheck } from './outbound-proxy-check';
 
 const GB = 1024 ** 3;
 
@@ -32,7 +31,7 @@ export interface GuardTrigger {
 }
 
 /**
- * The triggers that enforce what the engine relies on (engine.md §8, ADR 0009): who may become a user,
+ * The triggers that enforce what the engine relies on (engine.md §8, ADR 0004): the single owner,
  * the part and attempt ledger guards, and the append-only logs. With one database user nothing
  * stops a trigger from being dropped or replaced by hand, so the doctor checks each one: that it
  * exists, on its table, at its moment, and that its body is the one the migrations define (a
@@ -42,7 +41,7 @@ export interface GuardTrigger {
  * migration that changes a trigger changes its hash here.
  */
 export const GUARD_TRIGGERS: readonly GuardTrigger[] = [
-  { name: 'user_insert_guard', table: 'user', timing: 'AFTER', event: 'INSERT', body: '0c284c2ccc0b49d08b99213a0ccaa45563da28606959d96da66ef3f8380c9a36' },
+  { name: 'user_first_only', table: 'user', timing: 'AFTER', event: 'INSERT', body: 'afd7100e96ee257dad1c8534511fab06dd46a445a1b29633e8a0fb93650488c6' },
   { name: 'part_guard', table: 'part', timing: 'BEFORE', event: 'UPDATE', body: '0c87770f7bf3206bd3cb9e39d09381a1fb7d993e872713974d435b2e2883b9f9' },
   { name: 'attempt_guard_insert', table: 'attempt', timing: 'BEFORE', event: 'INSERT', body: 'cc73d09f566523b689726f49eafbbfcef97f6b6cfbe71d1bd025bf2f890c3156' },
   { name: 'attempt_guard_update', table: 'attempt', timing: 'BEFORE', event: 'UPDATE', body: 'd7925d40a0f101423c10907b39e28cbd961fdd4846ecd6e622f69b15827281c3' },
@@ -177,8 +176,8 @@ export interface DoctorDeps {
    */
   schemaDb?: Kysely<DB>;
   /**
-   * How many YouTube apps the install has. The default reads `platform_app` (ADR 0009 §2: the
-   * apps belong to the install); a test may pass its own count.
+   * How many YouTube app credentials exist. GET /api/doctor passes a count for the signed-in
+   * workspace; the default (command line only) counts the whole install.
    */
   countYoutubeApps?: () => Promise<number>;
   fetch?: typeof fetch;
@@ -387,13 +386,13 @@ async function runChecks(deps: DoctorDeps, checks: DoctorCheck[], f: typeof fetc
       checks.push(
         check(
           'db_guards',
-          'Ledger and sign-up triggers',
+          'Ledger and single-owner triggers',
           problems.length ? 'fail' : 'pass',
           problems.length ? `${problems.join('. ')}. Run npm run migrate; if they were dropped or changed by hand, restore the database from a backup.` : `${GUARD_TRIGGERS.length} triggers present and unchanged`,
         ),
       );
     } catch (err) {
-      checks.push(check('db_guards', 'Ledger and sign-up triggers', 'fail', err instanceof Error ? err.message : String(err)));
+      checks.push(check('db_guards', 'Ledger and single-owner triggers', 'fail', err instanceof Error ? err.message : String(err)));
     }
 
     // Tenancy keys: there is no row-level security on MariaDB. What keeps a row from pointing into
@@ -516,9 +515,6 @@ async function runChecks(deps: DoctorDeps, checks: DoctorCheck[], f: typeof fetc
     }
   }
 
-  // The outbound proxy (docs/adr/0008-outbound-proxy.md): set or not, working, which country, and does cron use it too.
-  checks.push(await outboundProxyCheck({ config, ...(deps.offline ? { offline: true } : {}) }));
-
   // Disk space in DATA_DIR
   try {
     let dir = config.dataDir;
@@ -554,10 +550,15 @@ async function runChecks(deps: DoctorDeps, checks: DoctorCheck[], f: typeof fetc
   // YouTube app credential
   if (dbOk) {
     try {
-      // The install's platform apps (ADR 0009 §2): one table for every workspace, no workspace_id.
       const n = deps.countYoutubeApps
         ? await deps.countYoutubeApps()
-        : Number((await sql<{ n: number }>`select count(*) as n from platform_app where platform = 'youtube'`.execute(deps.db)).rows[0]?.n ?? 0);
+        : Number(
+            (
+              await acrossWorkspaces({ reason: 'doctor on the command line: counts the YouTube app credentials of the whole install (one owner)', tables: ['app_credential'] }, () =>
+                sql<{ n: number }>`select count(*) as n from app_credential where platform = 'youtube'`.execute(deps.db),
+              )
+            ).rows[0]?.n ?? 0,
+          );
       checks.push(
         check('youtube_app', 'YouTube app credential', n > 0 ? 'pass' : 'warn', n > 0 ? 'saved' : 'not set: add your Google client in Settings → Platform apps to connect YouTube.'),
       );

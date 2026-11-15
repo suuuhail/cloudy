@@ -21,12 +21,11 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { secureHeaders } from 'hono/secure-headers';
-import { INVITE_INVALID_MESSAGE, INVITE_REQUIRED_MESSAGE } from '../auth/index';
-import { inviteIsOpen } from '../auth/users';
+import { OWNER_EXISTS_MESSAGE } from '../auth/index';
 import { hasAnyUser } from '../auth/workspace';
 import { WEB_DIST_DIR } from '../config/paths';
 import { SANDBOX_KEY_HEADER } from '../connectors/sandbox/api';
-import { INVITE_HEADER, SETUP_KEY_HEADER } from '@cloudclipp/shared';
+import { SETUP_KEY_HEADER } from '@cloudclipp/shared';
 import { signedMediaHandler } from '../media/listener';
 import { authAllowList, hostCheck, isPublicApiPath, keyMatches, originCheck, requestContext, requireSession } from './middleware';
 import { ProblemError, problemResponse, problems, toProblem } from './problem';
@@ -102,18 +101,10 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   // Better Auth: only the routes M1 uses (first-run.md §8). Every other Better Auth endpoint
   // (password reset, email verification, social callbacks…) is off: several of them redirect to a
-  // caller-chosen callbackURL. Once the owner exists, sign-up needs an invite (ADR 0009).
+  // caller-chosen callbackURL. Sign-up closes once an owner exists (first-run.md §11).
   app.use('/api/auth/*', authAllowList(deps));
   app.post('/api/auth/sign-up/email', async (_c, next) => {
-    if (await hasAnyUser(deps.dbs.app)) {
-      // After the owner, only an open invite opens sign-up (ADR 0009 §1). The sign-up's own hook
-      // claims it for the new email, and the database trigger is the backstop (auth/index.ts).
-      const code = _c.req.header(INVITE_HEADER)?.trim();
-      if (!code) throw problems.forbidden(INVITE_REQUIRED_MESSAGE, { code: 'invite_required' });
-      if (!(await inviteIsOpen(deps.dbs.app, code))) throw problems.forbidden(INVITE_INVALID_MESSAGE, { code: 'invite_invalid' });
-      await next();
-      return;
-    }
+    if (await hasAnyUser(deps.dbs.app)) throw problems.forbidden(OWNER_EXISTS_MESSAGE, { code: 'owner_exists' });
     // Claiming the install (PLAN §3.5): with SETUP_KEY set, only someone who knows it may create the owner.
     const setupKey = deps.config.SETUP_KEY;
     if (setupKey !== undefined && !keyMatches(_c.req.header(SETUP_KEY_HEADER)?.trim(), setupKey)) {
