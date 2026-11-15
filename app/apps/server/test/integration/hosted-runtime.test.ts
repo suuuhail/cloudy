@@ -100,10 +100,10 @@ describe('claiming the install with the setup key', () => {
     expect((await signUp(SETUP_KEY)).status).toBe(200);
     expect(await tdb().dbs.owner.selectFrom('user').select('id').execute()).toHaveLength(1);
     expect(await install()).toMatchObject({ hasOwner: true, setupKeyRequired: false });
-    // With an owner in place the key opens nothing.
+    // With an owner in place the key opens nothing: a later account needs an invite (ADR 0009).
     const again = await signUp(SETUP_KEY);
     expect(again.status).toBe(403);
-    expect(await again.json()).toMatchObject({ code: 'owner_exists' });
+    expect(await again.json()).toMatchObject({ code: 'invite_required' });
   });
 });
 

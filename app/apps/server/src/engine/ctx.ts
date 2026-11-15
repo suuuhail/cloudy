@@ -23,7 +23,7 @@ export interface EngineCtxOptions {
 
 export async function engineCtx(core: EngineCore, b: DeliveryBundle, deadlineMs: number, log: Logger, opts: EngineCtxOptions = {}): Promise<OpCtx> {
   const channel = b.channel;
-  const app = channel.app_credential_id ? await appCredentialAccess(core.db as unknown as Trx, core.deps.vault, channel.workspace_id, channel.app_credential_id) : undefined;
+  const app = channel.app_credential_id ? await appCredentialAccess(core.db as unknown as Trx, core.deps.vault, channel.app_credential_id) : undefined;
   const minValidity = deadlineMs + core.opts.tokenFreshMarginSeconds * 1000;
   const ctx = createCtx({
     channel: channelRefFromRow(channel),

@@ -1,8 +1,9 @@
 /**
  * Kysely database types, hand-written to match the MariaDB migrations (db/migrations-mariadb:
- * 0001 sign-in tables and the single owner, 0002 core schema, 0003 engine bookkeeping and the
- * connect state). Keep in sync: a migration that adds or changes a column updates this file in the
- * same change (declaration merging is NOT used; add new tables here). Table and column names are
+ * 0001 sign-in tables and the owner, 0002 core schema, 0003 engine bookkeeping and the connect
+ * state, 0006 invites, disabled users, reset links and the install's platform apps). Keep in
+ * sync: a migration that adds or changes a column updates this file in the same change
+ * (declaration merging is NOT used; add new tables here). Table and column names are
  * written in the exact case of the schema: they are case-sensitive on Hostinger.
  *
  * Conventions (the driver settings behind them are in db/pool.ts):
@@ -105,13 +106,71 @@ export interface VerificationTable {
 }
 
 /**
- * One row at most (slot 1): the install's owner (ADR 0004). Written only by the trigger
- * `user_first_only`; the app never inserts here.
+ * One row at most (slot 1): the install's owner, the first user (ADR 0009). Written only by the
+ * trigger `user_insert_guard`; the app never inserts here.
  */
 export interface InstallOwnerTable {
   slot: number;
   user_id: string;
   created_at: CreatedAt;
+}
+
+// ------------------------------------------------------------------ invited users (0006_invited_users.sql)
+
+/** A one-time invite link (ADR 0009 §1). Belongs to the install, not to a workspace. */
+export interface InviteTable {
+  id: Generated<string>;
+  /** sha256 (hex) of the code in the link; the code itself is never stored. */
+  code_hash: string;
+  note: string | null;
+  created_by: string;
+  created_at: CreatedAt;
+  expires_at: Timestamp;
+  /** Set by a sign-up for the email it is about to create; the trigger then accepts that user. */
+  claimed_at: NullableTimestamp;
+  claim_email: string | null;
+  /** Set by the trigger `user_insert_guard` when the account is created. */
+  used_at: NullableTimestamp;
+  used_by: string | null;
+  revoked_at: NullableTimestamp;
+}
+
+/** A user the owner has disabled cannot sign in (ADR 0009 §3). No row: enabled. */
+export interface UserStatusTable {
+  user_id: string;
+  disabled_at: NullableTimestamp;
+  updated_at: UpdatedAt;
+}
+
+/** A one-time password reset link the owner makes for a user (ADR 0009 §1.5). */
+export interface PasswordResetLinkTable {
+  id: Generated<string>;
+  user_id: string;
+  code_hash: string;
+  created_by: string;
+  created_at: CreatedAt;
+  expires_at: Timestamp;
+  used_at: NullableTimestamp;
+}
+
+/**
+ * The owner's app for a platform (ADR 0009 §2): one row per platform, used by every workspace's
+ * channels. The client secret is sealed by the vault with AAD `credential:<secret_id>`; the six
+ * secret columns are all set or all NULL.
+ */
+export interface PlatformAppTable {
+  id: Generated<string>;
+  platform: string;
+  client_id: string;
+  label: string | null;
+  secret_id: string | null;
+  secret_ciphertext: Buffer | null;
+  secret_nonce: Buffer | null;
+  secret_wrapped_dek: Buffer | null;
+  secret_dek_nonce: Buffer | null;
+  secret_key_id: string | null;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
 }
 
 // ------------------------------------------------------------------ core (0002_core.sql)
@@ -121,6 +180,8 @@ export interface WorkspaceTable {
   name: string;
   timezone: WithDefault<string>;
   max_lateness_minutes: WithDefault<number>;
+  /** The most media (MB) the workspace may keep; NULL: no limit (the owner's). ADR 0009 §3. */
+  storage_limit_mb: ColumnType<number | null, number | null | undefined, number | null>;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
 }
@@ -153,18 +214,6 @@ export interface CredentialTable {
   updated_at: UpdatedAt;
 }
 
-export interface AppCredentialTable {
-  id: Generated<string>;
-  workspace_id: string;
-  platform: string;
-  mode: WithDefault<'byo'>;
-  client_id: string;
-  secret_credential_id: string | null;
-  label: string | null;
-  created_at: CreatedAt;
-  updated_at: UpdatedAt;
-}
-
 export interface ChannelTable {
   id: Generated<string>;
   workspace_id: string;
@@ -174,6 +223,7 @@ export interface ChannelTable {
   display_name: string;
   handle: string | null;
   avatar_url: string | null;
+  /** The install's platform app (`platform_app.id`) this channel connected through (ADR 0009 §2). */
   app_credential_id: string | null;
   credential_id: string | null;
   health: WithDefault<ChannelHealth>;
@@ -500,6 +550,7 @@ export interface OAuthStateTable {
   state_hash: string;
   session_id: string;
   user_id: string;
+  /** `platform_app.id` (ADR 0009 §2). */
   app_credential_id: string;
   reconnect_channel_id: string | null;
   redirect_uri: string;
@@ -519,10 +570,13 @@ export interface DB {
   account: AccountTable;
   verification: VerificationTable;
   install_owner: InstallOwnerTable;
+  invite: InviteTable;
+  user_status: UserStatusTable;
+  password_reset_link: PasswordResetLinkTable;
+  platform_app: PlatformAppTable;
   workspace: WorkspaceTable;
   member: MemberTable;
   credential: CredentialTable;
-  app_credential: AppCredentialTable;
   channel: ChannelTable;
   piece: PieceTable;
   campaign: CampaignTable;
@@ -556,7 +610,6 @@ export interface DB {
 export const TENANT_TABLES = [
   'member',
   'credential',
-  'app_credential',
   'channel',
   'campaign',
   'piece',
@@ -591,7 +644,6 @@ export const TENANT_TABLES_MATCH_THE_TYPES: [TablesWithWorkspaceId] extends [Ten
 export const TENANT_WORKSPACE_KEYS: Readonly<Record<TenantTable, { readonly name: string; readonly columns: string }>> = {
   member: { name: 'member_ws_id_uq', columns: 'workspace_id,id' },
   credential: { name: 'credential_ws_id_uq', columns: 'workspace_id,id' },
-  app_credential: { name: 'app_credential_ws_id_uq', columns: 'workspace_id,id' },
   channel: { name: 'channel_ws_id_uq', columns: 'workspace_id,id' },
   campaign: { name: 'campaign_ws_id_uq', columns: 'workspace_id,id' },
   piece: { name: 'piece_ws_id_uq', columns: 'workspace_id,id' },
@@ -628,14 +680,12 @@ export type SchemaForeignKey = readonly [name: string, table: string, columns: s
  */
 export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['account_user_fk', 'account', 'userId', 'user', 'id', 'CASCADE'],
-  ['app_credential_secret_fk', 'app_credential', 'workspace_id,secret_credential_id', 'credential', 'workspace_id,id', 'RESTRICT'],
-  ['app_credential_workspace_fk', 'app_credential', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['asset_workspace_fk', 'asset', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['attempt_part_fk', 'attempt', 'workspace_id,part_id', 'part', 'workspace_id,id', 'RESTRICT'],
   ['attempt_workspace_fk', 'attempt', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['campaign_workspace_fk', 'campaign', 'workspace_id', 'workspace', 'id', 'CASCADE'],
-  ['channel_app_credential_fk', 'channel', 'workspace_id,app_credential_id', 'app_credential', 'workspace_id,id', 'RESTRICT'],
   ['channel_credential_fk', 'channel', 'workspace_id,credential_id', 'credential', 'workspace_id,id', 'RESTRICT'],
+  ['channel_platform_app_fk', 'channel', 'app_credential_id', 'platform_app', 'id', 'RESTRICT'],
   ['channel_workspace_fk', 'channel', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['credential_workspace_fk', 'credential', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['delivery_channel_fk', 'delivery', 'workspace_id,channel_id', 'channel', 'workspace_id,id', 'RESTRICT'],
@@ -649,18 +699,22 @@ export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['engine_timer_workspace_fk', 'engine_timer', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['event_workspace_fk', 'event', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['install_owner_user_fk', 'install_owner', 'user_id', 'user', 'id', 'CASCADE'],
+  ['invite_created_by_fk', 'invite', 'created_by', 'user', 'id', 'CASCADE'],
+  ['invite_used_by_fk', 'invite', 'used_by', 'user', 'id', 'SET NULL'],
   ['member_user_fk', 'member', 'user_id', 'user', 'id', 'CASCADE'],
   ['member_workspace_fk', 'member', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['notification_event_fk', 'notification', 'workspace_id,event_id', 'event', 'workspace_id,id', 'CASCADE'],
   ['notification_user_fk', 'notification', 'user_id', 'user', 'id', 'CASCADE'],
   ['notification_workspace_fk', 'notification', 'workspace_id', 'workspace', 'id', 'CASCADE'],
-  ['oauth_state_app_credential_fk', 'oauth_state', 'workspace_id,app_credential_id', 'app_credential', 'workspace_id,id', 'CASCADE'],
   ['oauth_state_channel_fk', 'oauth_state', 'workspace_id,reconnect_channel_id', 'channel', 'workspace_id,id', 'CASCADE'],
+  ['oauth_state_platform_app_fk', 'oauth_state', 'app_credential_id', 'platform_app', 'id', 'CASCADE'],
   ['oauth_state_session_fk', 'oauth_state', 'session_id', 'session', 'id', 'CASCADE'],
   ['oauth_state_user_fk', 'oauth_state', 'user_id', 'user', 'id', 'CASCADE'],
   ['oauth_state_workspace_fk', 'oauth_state', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['part_delivery_fk', 'part', 'workspace_id,delivery_id', 'delivery', 'workspace_id,id', 'CASCADE'],
   ['part_workspace_fk', 'part', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['password_reset_link_created_by_fk', 'password_reset_link', 'created_by', 'user', 'id', 'CASCADE'],
+  ['password_reset_link_user_fk', 'password_reset_link', 'user_id', 'user', 'id', 'CASCADE'],
   ['part_asset_asset_fk', 'part_asset', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'RESTRICT'],
   ['part_asset_part_fk', 'part_asset', 'workspace_id,part_id', 'part', 'workspace_id,id', 'CASCADE'],
   ['part_asset_rendition_fk', 'part_asset', 'workspace_id,rendition_id', 'rendition', 'workspace_id,id', 'RESTRICT'],
@@ -675,6 +729,7 @@ export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['rendition_asset_fk', 'rendition', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'CASCADE'],
   ['rendition_workspace_fk', 'rendition', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['session_user_fk', 'session', 'userId', 'user', 'id', 'CASCADE'],
+  ['user_status_user_fk', 'user_status', 'user_id', 'user', 'id', 'CASCADE'],
   ['variant_channel_fk', 'variant', 'workspace_id,channel_id', 'channel', 'workspace_id,id', 'RESTRICT'],
   ['variant_piece_fk', 'variant', 'workspace_id,piece_id', 'piece', 'workspace_id,id', 'CASCADE'],
   ['variant_workspace_fk', 'variant', 'workspace_id', 'workspace', 'id', 'CASCADE'],
@@ -688,7 +743,7 @@ export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
  */
 export const KEYLESS_REFERENCES: Readonly<Record<string, string>> = {
   'engine_job.channel_id': 'the channel of the job’s delivery, repeated for the per-channel index; it had no key on Postgres either (adding one is a schema decision)',
-  'credential.owner_id': 'names a channel or an app credential, depending on owner_kind: one foreign key cannot cover both',
+  'credential.owner_id': 'names the channel the secret belongs to (app secrets moved to platform_app in 0006); it had no key before either',
   'event.subject_id': 'names a row of whichever table subject_kind says: one foreign key cannot cover them all',
 };
 
@@ -696,7 +751,8 @@ export type WorkspaceRow = Selectable<WorkspaceTable>;
 export type MemberRow = Selectable<MemberTable>;
 export type CredentialRow = Selectable<CredentialTable>;
 export type NewCredential = Insertable<CredentialTable>;
-export type AppCredentialRow = Selectable<AppCredentialTable>;
+export type PlatformAppRow = Selectable<PlatformAppTable>;
+export type InviteRow = Selectable<InviteTable>;
 export type ChannelRow = Selectable<ChannelTable>;
 export type NewChannel = Insertable<ChannelTable>;
 export type ChannelUpdate = Updateable<ChannelTable>;

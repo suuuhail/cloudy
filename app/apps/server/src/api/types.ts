@@ -3,7 +3,8 @@
  *
  * Route files export `xxxRoutes(deps: AppDeps): Hono<AppEnv>` and use full paths (`/api/...`).
  * Authenticated routes (everything under /api except /api/auth/*, /api/health, /api/healthz,
- * /api/install) run after `requireSession`, which sets `user`, `workspaceId` and `role`.
+ * /api/install, /api/password-reset) run after `requireSession`, which sets `user`, `workspaceId`,
+ * `role` and `isOwner`.
  */
 import type { ConnectorId, MemberRole } from '@cloudclipp/shared';
 import type { Auth } from '../auth/index';
@@ -33,6 +34,11 @@ export type AppEnv = {
     sessionId: string;
     workspaceId: string;
     role: MemberRole;
+    /**
+     * The signed-in user is the install's owner (ADR 0009): the first account. Only the owner
+     * reaches the Users page and Settings → Platform apps; for anyone else those routes do not exist.
+     */
+    isOwner: boolean;
   };
 };
 

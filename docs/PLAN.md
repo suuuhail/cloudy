@@ -1,13 +1,13 @@
 # Cloudy: plan of action
 
-*Working name "Cloudy" (folder `cloudyy`, domain `cloudy.vernatix.com`). Written 2026-11-12; scope changed the same day to a single owner (ADR 0004).*
+*Working name "Cloudy" (folder `cloudyy`, domain `cloudy.vernatix.com`). Written 2026-11-12; scope changed the same day to a single owner (ADR 0004). Opened on 2026-11-15 to people the owner invites, each with their own workspace ([ADR 0009](adr/0009-invited-users.md), proposed).*
 *Inputs: the CloudClipp scheduler code as it stands at milestone M1 (engine, Instagram, YouTube, Sandbox, web app), `docs/spec/engine.md`, official Hostinger documentation (sources at the end) and the Hostinger Business plan limits supplied by the owner.*
 
 ---
 
 ## 0. The short version
 
-**What Cloudy is.** It is the CloudClipp posting scheduler, re-engineered to run on a **Hostinger Business web hosting** plan at `cloudy.vernatix.com`, for **one person: you**. You sign in to a single account and connect as many social accounts as you like under Channels: several YouTube channels, several Instagram accounts, several LinkedIn profiles, and more platforms later. The publishing promise stays the same: every post goes out **once**, on time, and if it can't, you hear about it before it was due.
+**What Cloudy is.** It is the CloudClipp posting scheduler, re-engineered to run on a **Hostinger Business web hosting** plan at `cloudy.vernatix.com`, for **you and the people you invite**. Each person signs in to their own account and connects as many social accounts as they like under Channels: several YouTube channels, several Instagram accounts, several LinkedIn profiles, and more platforms later. The publishing promise stays the same: every post goes out **once**, on time, and if it can't, you hear about it before it was due.
 
 **Why build it.**
 
@@ -35,7 +35,7 @@
 |---|---|---|
 | D1 | Database | ✅ **Decided 2026-11-12: MariaDB on the same Hostinger plan.** Supabase Postgres was rejected: a second vendor, internet latency on every query, free-tier limits |
 | D2 | Repository and deploys | ✅ **Decided 2026-11-12: one private GitHub repository; Hostinger deploys on push.** No Hostinger plugin |
-| D3 | Who uses it | ✅ **Decided 2026-11-12: a single owner.** No friends, invites, admin console or per-user quotas. Many channels per platform |
+| D3 | Who uses it | **Changed 2026-11-15 (proposed): you and the people you invite** ([ADR 0009](adr/0009-invited-users.md)). Invite links, your platform apps shared by everyone, a Users page with storage caps. Each person has their own workspace. Replaces "a single owner" (ADR 0004) |
 | D4 | Video fixing | Open until Phase 0: **check only** (reject a bad file with a clear reason) unless FFmpeg runs on the plan |
 
 **Timeline** (one person with AI coding agents; add a 30–50% buffer):
@@ -48,6 +48,7 @@
 | Weeks 1–2 | **2. MariaDB port** | All existing engine, connector and API tests pass on MariaDB |
 | Weeks 2–3 | **3. Hostinger runtime** | Cron-driven engine publishing to Sandbox, Instagram, YouTube and LinkedIn from `cloudy.vernatix.com` |
 | Weeks 3–4 | **4. Move in** | Your real channels connected on the hosted app, alerts by email, backups, a read-only key for your AI |
+| After 4 | **4b. Invited users** (ADR 0009) | People you invite sign up, connect their channels through your apps and post; the isolation tests pass |
 | Weeks 2–4 (parallel) | **5. Cloudy design** | Rebranded, custom-designed UI |
 | Later, optional | **6. Extras** | Google verification, more platforms |
 
@@ -57,13 +58,13 @@
 
 **Goals**
 
-- Publish to **YouTube, Instagram and LinkedIn** from one owner account with **many channels per platform**, with the engine guarantees from `docs/spec/engine.md` (G1 at-most-once, G2 on time, G3 never silent, G4 no surprise backlog, G5 secrets stay secret).
+- Publish to **YouTube, Instagram and LinkedIn** from your account, and from the accounts of people you invite, with **many channels per platform**, with the engine guarantees from `docs/spec/engine.md` (G1 at-most-once, G2 on time, G3 never silent, G4 no surprise backlog, G5 secrets stay secret).
 - Run entirely on the **existing Hostinger Business plan**: no VPS, no Docker, no Redis, no second paid service.
 - End the 7-day Google reconnects.
 - **Campaign labels** on every post, readable by your AI.
 - A **custom Cloudy look**, not a re-skinned CloudClipp.
 
-**Non-goals:** other users of any kind (friends, teams, clients), billing, approvals, analytics, AI captions, posting adapters, and platforms other than YouTube, Instagram, LinkedIn and Sandbox for now (§8). CloudClipp's business plan (`../docs/PLAN.md`) does **not** apply to Cloudy. Only the engine spec and the code carry over.
+**Non-goals:** open sign-up, teams and clients (people you invite are in scope, each in their own workspace: ADR 0009), billing, approvals, analytics, AI captions, posting adapters, and platforms other than YouTube, Instagram, LinkedIn and Sandbox for now (§8). CloudClipp's business plan (`../docs/PLAN.md`) does **not** apply to Cloudy. Only the engine spec and the code carry over.
 
 ---
 
@@ -160,7 +161,7 @@ The engine's safety comes from **database invariants**, not from Postgres itself
 | pg-boss job queue | A small **`engine_job` table** claimed with `SKIP LOCKED` by the cron workers. Queue retries stay off; the engine owns retries |
 | `LISTEN/NOTIFY` wake-ups | Not needed. The tick polls every 5 s; "publish now" sets a `wake_at` row the tick checks |
 | `pg_advisory_xact_lock` (credential refresh, owner bootstrap, migrations) | `GET_LOCK(name, timeout)` / `RELEASE_LOCK`, plus the existing version compare-and-set |
-| Row-level security plus three roles (owner, app, worker) | **No RLS in MariaDB.** With a single owner there is one workspace, so there is no other tenant to leak to. The `workspace_id` columns, the workspace filter on every query and the composite `(workspace_id, id)` foreign keys stay as they are (removing them would be more work and more risk than keeping them). Use a separate migration user and runtime user if hPanel allows two users on one database |
+| Row-level security plus three roles (owner, app, worker) | **No RLS in MariaDB.** With a single owner there is one workspace, so there is no other tenant to leak to. The `workspace_id` columns, the workspace filter on every query and the composite `(workspace_id, id)` foreign keys stay as they are (removing them would be more work and more risk than keeping them). Use a separate migration user and runtime user if hPanel allows two users on one database. **Since ADR 0009 there are several workspaces:** the workspace condition on every statement, checked under the whole test suite, is what keeps them apart |
 | `uuid`, `timestamptz`, `jsonb` | `CHAR(36)` (or `BINARY(16)`), `DATETIME(3)` stored in UTC with the session time zone forced to `+00:00`, `JSON` |
 | `UPDATE … RETURNING` (19 call sites use `returning`) | `INSERT … RETURNING` works in MariaDB; for UPDATEs, update then re-read inside the same transaction |
 | `ON CONFLICT` (6 call sites) | `ON DUPLICATE KEY UPDATE` or `INSERT IGNORE` |
@@ -168,7 +169,7 @@ The engine's safety comes from **database invariants**, not from Postgres itself
 | `embedded-postgres` for dev and tests | A pinned **portable MariaDB** at the same version as Hostinger, started by `npm run db:start` |
 | Kysely + `pg` | Kysely `MysqlDialect` + `mysql2`; Better Auth on its MySQL adapter |
 
-Scale check: the 3 GB per-database cap holds years of one owner's deliveries and attempts. The daily job prunes old `event` rows and log tables.
+Scale check: the 3 GB per-database cap holds years of one owner's deliveries and attempts. With invited users (ADR 0009) it is shared by everyone, so divide by the number of users. The daily job prunes old `event` rows and log tables.
 
 **Rejected alternative** (record it in ADR 0002): an external Postgres (Supabase) reached over the open outbound ports. RLS and most SQL stay as they are, but pg-boss and LISTEN still have to go, every query crosses the internet, and the free tier's limits and pausing rules become part of your reliability.
 
@@ -192,17 +193,21 @@ Scale check: the 3 GB per-database cap holds years of one owner's deliveries and
   - **If FFmpeg runs**, keep probe plus fixes, with one job at a time, two threads and a timeout.
   - **If it does not**, probe images with `sharp` and videos with a pure-JS MP4 parser (duration, size, codec, aspect). Files that break a platform rule are **blocked at compose time** with a plain reason ("Reels must be 9:16 and under 15 minutes"), never at publish time.
 
-### 3.5 One owner, many channels
+### 3.5 The owner, invited users, many channels
 
-- **One account.** The first account created becomes the owner, and sign-up then closes. That is how the code already works (a database rule refuses a second user).
+Changed on 2026-11-15 by [ADR 0009](adr/0009-invited-users.md) (proposed), which replaces ADR 0004.
+
+- **The owner.** The first account created becomes the owner.
 - **Claiming a public install.** On the open internet, "first to sign up owns it" is a race. The hosted app therefore asks for a one-time **setup key** (an hPanel environment variable) on the sign-up screen. Without it, nobody can create the owner.
+- **Invited users.** After that, an account can only be created with an **invite link** the owner makes on the Users page. Each link works once, for 7 days, and can be revoked. A database rule refuses any other new user. Each person gets their own workspace, and nobody sees anyone else's posts, channels or media.
+- **The Users page** (owner only) lists users and open invites. It can disable, enable or delete a user, set a user's storage cap (5 GB unless changed), and make a one-time password reset link while Cloudy sends no email.
 - **Many channels per platform.** A channel is one connected account. The database allows any number per platform, one row per external account:
   - **YouTube:** press Connect once per channel and pick the Google account or brand channel each time. All channels share your one Google OAuth client, and its daily upload allowance.
   - **Instagram:** add each of your professional accounts as an Instagram Tester on your Meta app (owned by your business portfolio, Unified login setup), generate a token for each, then connect each one (§5, ADR 0006).
   - **LinkedIn:** sign in once per LinkedIn account; each profile becomes its own channel, all through your one LinkedIn app (§5a).
   - The composer's channel picker lists them all, so one post can go to several at once.
-- **Platform apps** stay as they are: your own Google Cloud project and your own Meta app, entered once in Settings and stored in the vault.
-- **Email** goes through a Hostinger mailbox over SMTP 465 or 587, to you only: blocked, missed, needs review, reconnect needed, possible duplicate, with a daily digest instead of a flood.
+- **Platform apps** are yours: your own Google Cloud project and LinkedIn app, entered once in Settings and stored in the vault, and your own Meta app, which stays in Meta's dashboard. **Everyone you invite connects through them.** Only you see and change them. Everyone shares their limits, such as YouTube's 100 uploads a day. Instagram for an invited person needs their account added as an Instagram Tester on your Meta app, and is not self-service until Facebook Login for Business is built (ADR 0009 §2).
+- **Email** goes through a Hostinger mailbox over SMTP 465 or 587, to you only: blocked, missed, needs review, reconnect needed, possible duplicate, with a daily digest instead of a flood. Mail to invited users is not planned yet.
 
 ### 3.6 Security
 
@@ -217,10 +222,10 @@ Scale check: the 3 GB per-database cap holds years of one owner's deliveries and
 
 | # | Open item | Why it waits | Phase |
 |---|---|---|---|
-| H1 | **Setup key** for creating the owner | Until it exists, whoever reaches a fresh public install first owns it. The app must not go public without it | 3 |
+| H1 | **Setup key** for creating the owner | Until it exists, whoever reaches a fresh public install first owns it. The app must not go public without it. Built. Since ADR 0009 it covers the first account only; later accounts need an invite | 3 |
 | H2 | **Sign-in attempt limit** that does not depend on the visitor's address, kept in the database | Needs hosting fact S4 (which header carries the address) and a choice between locking and slowing down | 3 |
-| H3 | **Two-factor sign-in**, "sign out everywhere", change password, and a session life shorter than 30 days | New screens and a spec change | 3–4 |
-| H4 | `workspace_id` in **every** engine query (about 90 places in `engine/actions.ts`, `pieces.ts`, `commit.ts`, `reconcile.ts`, `progress.ts`, `transition.ts`, `load.ts`, `timers.ts`, `jobs.ts`, `events/`). Also: cap the size of a draft's settings and the number of parts made from them | Not exploitable: each uses an id read from a workspace-filtered row, and there is one workspace. Engine code, so it is done and reviewed with the port, which rewrites these queries anyway | 2 |
+| H3 | **Two-factor sign-in**, "sign out everywhere", change password, and a session life shorter than 30 days | New screens and a spec change. **Strongly recommended before you invite anyone** (ADR 0009): your account controls everyone's platform apps | 3–4 |
+| H4 | **Done in the port** (each statement names its workspace; a check under the whole test suite fails any that does not, see `app/apps/server/test/helpers/README.md`). Original item: `workspace_id` in **every** engine query (about 90 places in `engine/actions.ts`, `pieces.ts`, `commit.ts`, `reconcile.ts`, `progress.ts`, `transition.ts`, `load.ts`, `timers.ts`, `jobs.ts`, `events/`). Also: cap the size of a draft's settings and the number of parts made from them | Not exploitable: each uses an id read from a workspace-filtered row, and there is one workspace. Engine code, so it is done and reviewed with the port, which rewrites these queries anyway | 2 |
 | H5 | MariaDB replacements for three Postgres guards: the one-owner trigger, the workspace default on events, the append-only tables | Part of the port | 2 |
 | H6 | **Key change without reconnecting:** accept an old encryption key beside the new one, re-encrypt, and check at start that the key matches the stored data | A mistyped key in hPanel would otherwise only show when a post is due | 3 |
 | H7 | Sandbox off unless switched on, on a public install | The spec says on by default; Phase 3 wants it on for the 7-day test, then off | 3–4 |
@@ -276,7 +281,9 @@ Built 2026-11-12; the rules are in [spec/campaigns.md](spec/campaigns.md).
 
 **When the app moves to `cloudy.vernatix.com`** (Phase 4): add `https://cloudy.vernatix.com/…/youtube/callback` (exact path set in Phase 3) as a redirect URI on the OAuth client, keep the local one for development, and reconnect each YouTube channel once.
 
-**Verification is optional** (Phase 6). It only removes the warning screen. It needs `vernatix.com` verified in Google Search Console, a public homepage and privacy policy on the domain, a logo, scope justifications for `youtube.upload` and `youtube.readonly`, and a demo video. Skip it unless the warning bothers you.
+**With invited users (ADR 0009)** the warning screen appears to every person who connects a YouTube channel, and Google allows an unverified app at most 100 users. Verification is then **recommended before you invite more than a handful of people**.
+
+**Verification is otherwise optional** (Phase 6). It only removes the warning screen. It needs `vernatix.com` verified in Google Search Console, a public homepage and privacy policy on the domain, a logo, scope justifications for `youtube.upload` and `youtube.readonly`, and a demo video. Skip it unless the warning bothers you.
 
 **YouTube quota** is all yours. The CloudClipp research notes 100 uploads per day per project (since 2026-06-01) plus 10,000 units for everything else, and that uploads from unverified projects are no longer forced private (since 2026-11-02). **Confirm both with a real upload in Phase 3.**
 
@@ -363,6 +370,17 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
   - [ ] a week of your real posts published from `cloudy.vernatix.com` with 0 duplicates and nothing silent;
   - [ ] your AI reads a delivery's campaign through the key.
 
+### Phase 4b, after moving in: invited users (ADR 0009)
+- A database rule that accepts a new user only as the first account or with an open invite, plus the invite, disabled-user and storage-cap records.
+- Invite sign-up (`/join#…`), sign-in refused for disabled users, and the owner-only Users page: invite, revoke, disable, enable, delete, storage cap, reset link.
+- Your platform apps shared by every workspace; Settings → Platform apps for you only.
+- Tests: invites (including two sign-ups racing on one invite), owner-only routes, shared apps, disabled users, delete. The existing workspace check and isolation tests stay green.
+- **Before the first invite:** two-factor sign-in on your account (H3). Before more than a handful of people: Google verification (§4).
+- **Exit:**
+  - [ ] an invited test account signs up, connects a Sandbox and a YouTube channel through your apps, and publishes;
+  - [ ] it sees nothing of yours, and you see nothing of its posts;
+  - [ ] disabling it signs it out at once; deleting it leaves your data untouched.
+
 ### Phase 5, weeks 2–4 (in parallel): Cloudy design
 - A new visual identity (name, logo, palette, type, motion) on the existing component library.
 - A redesigned app shell, dashboard, composer and calendar, and a responsive, installable PWA for phones.
@@ -386,7 +404,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 | `packages/shared` (states, schemas, platform rules, caption counting) | ✓ | **Carries over** |
 | Vault (envelope encryption) | ✓ | **Carries over**; the KEK comes from hPanel env vars |
 | Database, migrations, RLS, roles | Postgres 18 | **Rewritten** for MariaDB; one workspace, so no RLS needed |
-| Auth | Better Auth, single owner | Better Auth on MySQL, still a **single owner**, plus a setup key and two-factor sign-in |
+| Auth | Better Auth, single owner | Better Auth on MySQL: the owner (setup key) and **invited users** (ADR 0009), plus two-factor sign-in |
 | Media | Upload, ffprobe, ffmpeg fixes, separate media port | **Chunked uploads**, one port, check-only unless FFmpeg works |
 | Web app | React SPA | **Carries over, then redesigned** (Phase 6) |
 | Campaign labels | none | **New, built** (§3.8) |
@@ -397,7 +415,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 
 ## 8. Do not build (for now)
 
-- Other users: sign-up for anyone else, invites, teams, an admin console, per-user quotas.
+- Open sign-up, teams or shared workspaces, roles beyond owner and user, the owner viewing other users' posts, and per-user YouTube upload shares. Invited users, the Users page and storage caps **are** in scope (ADR 0009).
 - Billing, plans or payments.
 - Agency features: clients, approvals, reports.
 - Analytics or AI features inside Cloudy (your own AI reads Cloudy through the read-only key).
@@ -416,7 +434,9 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 |---|---|---|
 | Cron can't run every minute, or Hostinger delays it | Medium / high | Phase 0 gate; fallback to an external pinger hitting `/internal/tick`, or a Hostinger VPS; YouTube native scheduling keeps video on time regardless |
 | The MariaDB port introduces a concurrency bug | Medium / high | Generated-column unique indexes enforce the ledger in the database; the chaos suite and ledger race test gate the merge; a human reviews engine changes line by line |
-| Someone else claims the public install before you sign up | Low / high | One-time setup key from hPanel; sign-up closes after the owner exists |
+| Someone else claims the public install before you sign up | Low / high | One-time setup key from hPanel; after the owner exists, only an invite opens sign-up |
+| One user reaches another user's posts, channels or tokens (ADR 0009) | Low / high | Every statement names its workspace, checked under the whole test suite; isolation tests per route; owner-only routes answer "not found" to everyone else |
+| Invited users use up the shared YouTube allowance or the database cap | Medium / medium | Invite only people you know; storage cap per user; the Users page shows each user's storage; per-user upload shares stay out of scope |
 | The public sign-in page is attacked | Medium / medium | Rate limits, two-factor sign-in, a strong password, no other accounts to target |
 | Shared plan resources (other sites, 120 processes, 3 GB) | Medium / medium | One media job at a time; no FFmpeg by default; heap caps; process count shown on the dashboard |
 | Instagram can't fetch large videos within 120 s | Medium / medium | Phase 0 test; resumable upload instead of URL pull |
@@ -432,7 +452,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
    - The cost is about 1–2 weeks porting the data layer.
    - Rejected: Supabase Postgres, which would add a second vendor, internet latency on every query, and free-tier limits.
 2. **D2 Repository and deploys.** ✅ **Decided 2026-11-12: one private GitHub repository, deployed by Hostinger on push** (§3.7). The Hostinger plugin is not used.
-3. **D3 Who uses it.** ✅ **Decided 2026-11-12: a single owner with many channels** ([ADR 0004](adr/0004-single-owner.md)). This replaces the earlier idea of opening it to friends.
+3. **D3 Who uses it.** **Changed 2026-11-15 (proposed): the owner and the people the owner invites** ([ADR 0009](adr/0009-invited-users.md)), each with their own workspace, connecting through the owner's platform apps. It replaces "a single owner with many channels" ([ADR 0004](adr/0004-single-owner.md), 2026-11-12).
 4. **D4 Video.** Open until Phase 0. *Recommended:* **check only**, unless the hosting test shows FFmpeg runs safely within the shared plan's limits.
 
 ---

@@ -4,11 +4,12 @@
  * are the places where mysql2 and MariaDB differ quietly from node-postgres and Postgres.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
+import mysql from 'mysql2/promise';
 import { CompiledQuery, sql } from 'kysely';
 import { describe, expect, it } from 'vitest';
 import { constraintOf, dbErrno, ERRNO, isCheckViolation, isDuplicateKey } from '../../src/db/errors';
 import { dbNow, JSON_MAX_NESTING, jsonNesting, JsonNotStorableError, toJson } from '../../src/db/index';
-import { databaseInfoOf, scrubDriverError, SESSION_LOCK_WAIT_SECONDS, SESSION_SQL_MODE, UnsupportedSqlError } from '../../src/db/pool';
+import { databaseInfoOf, parseDatabaseUrl, scrubDriverError, SESSION_LOCK_WAIT_SECONDS, SESSION_SETUP, SESSION_SQL_MODE, UnsupportedSqlError } from '../../src/db/pool';
 import { useTestDatabase } from '../helpers/db';
 import { createWorkspace } from '../helpers/rows';
 
@@ -363,6 +364,21 @@ describe('session', () => {
     // Literals compare like the columns: exact in case and in accents.
     const cmp = await sql<{ same: number; accent: number }>`select 'a' = 'A' as same, ${'é'} = ${'e'} as accent`.execute(db);
     expect(cmp.rows[0]).toEqual({ same: 0, accent: 0 });
+  });
+
+  it('ends on utf8mb4_bin even when the server ignores the collation the handshake asked for (Hostinger)', async () => {
+    // Hostinger starts every connection on utf8mb4_unicode_ci whatever the driver asks for. A
+    // connection that came up that way must still end up exact after the session setup.
+    const conn = await mysql.createConnection({ ...parseDatabaseUrl(tdb().url), charset: 'UTF8MB4_UNICODE_CI' });
+    try {
+      const [before] = await conn.query('select @@collation_connection as coll');
+      expect((before as { coll: string }[])[0]?.coll).toBe('utf8mb4_unicode_ci');
+      for (const statement of SESSION_SETUP) await conn.query(statement);
+      const [after] = await conn.query("select @@collation_connection as coll, @@character_set_client as cs, 'a' = 'A' as same");
+      expect((after as { coll: string; cs: string; same: number }[])[0]).toEqual({ coll: 'utf8mb4_bin', cs: 'utf8mb4', same: 0 });
+    } finally {
+      await conn.end();
+    }
   });
 
   it('text compares exactly in case and accents, but trailing spaces are ignored (finding CONN-6)', async () => {

@@ -14,6 +14,7 @@ import {
   Rocket,
   Settings,
   SquarePen,
+  Users,
   type LucideIcon,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -27,7 +28,7 @@ import { zoneAbbrev } from '../../lib/time';
 import { clearStoredDrafts } from '../compose/draft';
 import { NotificationsBell } from './Notifications';
 
-type NavTo = '/' | '/compose' | '/calendar' | '/deliveries' | '/channels' | '/settings' | '/sandbox';
+type NavTo = '/' | '/compose' | '/calendar' | '/deliveries' | '/channels' | '/settings' | '/users' | '/sandbox';
 
 interface NavItem {
   to: NavTo;
@@ -45,6 +46,8 @@ const NAV: readonly NavItem[] = [
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 const SANDBOX_NAV: NavItem = { to: '/sandbox', label: 'Sandbox feed', icon: FlaskConical };
+/** The owner's Users page (ADR 0009); nobody else sees it. */
+const USERS_NAV: NavItem = { to: '/users', label: 'Users', icon: Users };
 
 const RAIL_KEY = 'cc.rail.collapsed';
 
@@ -232,7 +235,8 @@ function ShortcutSheet({ open, onClose }: { open: boolean; onClose: () => void }
 /** App shell (ui.md §2): rail, top bar with Launch button, timezone chip, notifications; shortcuts. */
 export function AppShell() {
   const sandbox = useSandboxEnabled();
-  const items = sandbox ? [...NAV, SANDBOX_NAV] : NAV;
+  const { isOwner } = useMe();
+  const items = [...NAV, ...(isOwner ? [USERS_NAV] : []), ...(sandbox ? [SANDBOX_NAV] : [])];
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [help, setHelp] = useState(false);
   const navigate = useNavigate();

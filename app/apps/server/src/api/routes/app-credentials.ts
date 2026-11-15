@@ -1,13 +1,14 @@
 /**
- * Owner platform apps (Settings → Platform apps), first-run.md §8.
+ * The install's platform apps (Settings → Platform apps), first-run.md §8 and ADR 0009 §2.
  *
  * GET    /api/app-credentials             -> listAppCredentialsResponseSchema (never the secret: hasSecret only)
  * PUT    /api/app-credentials/:platform   body putAppCredentialBodySchema -> putAppCredentialResponseSchema
  * DELETE /api/app-credentials/:platform   -> 204 (409 while channels use it)
  *
- * The client secret is stored with the vault as a `credential` (owner_kind 'app', kind
- * 'client_secret', AAD credential:<id>); the API never returns it. Every query names the
- * workspace itself (`workspace_id` in its WHERE): nothing in the database does that for it.
+ * **The owner only.** The apps belong to the install and every workspace's channels connect
+ * through them; for any other user these routes do not exist (404, as for an unknown endpoint).
+ * The client secret is sealed by the vault inside the `platform_app` row
+ * (connectors/platform-apps.ts); the API never returns it.
  */
 import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
@@ -21,21 +22,23 @@ import {
   type AppCredentialPlatform,
 } from '@cloudclipp/shared';
 import { oauthCallbackPath } from '@cloudclipp/shared/connectors-extra/index';
-import type { AppCredentialRow } from '../../db/types';
-import { isUuid, retryOnDeadlock, withWorkspaceOn } from '../../db/index';
-import { insertCredential, replaceCredentialSecret } from '../../vault/credentials';
+import { hasClientSecret, sealClientSecret } from '../../connectors/platform-apps';
+import { acrossWorkspaces, retryOnDeadlock } from '../../db/index';
+import { isDuplicateKey } from '../../db/errors';
+import type { PlatformAppRow } from '../../db/types';
+import { requireOwner } from '../middleware';
 import { problems } from '../problem';
 import { parseJson, respond } from '../validate';
 import type { AppDeps, AppEnv } from '../types';
 
-function toDto(row: AppCredentialRow): AppCredential {
+function toDto(row: PlatformAppRow): AppCredential {
   return {
     id: row.id,
     platform: row.platform as AppCredentialPlatform,
-    mode: row.mode,
+    mode: 'byo',
     clientId: row.client_id,
     label: row.label,
-    hasSecret: row.secret_credential_id !== null,
+    hasSecret: hasClientSecret(row),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -61,10 +64,8 @@ export function appCredentialRoutes(deps: AppDeps): Hono<AppEnv> {
   const r = new Hono<AppEnv>();
 
   r.get('/api/app-credentials', async (c) => {
-    const workspaceId = c.var.workspaceId;
-    const rows = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
-      trx.selectFrom('app_credential').selectAll().where('workspace_id', '=', workspaceId).orderBy('platform').execute(),
-    );
+    requireOwner(c);
+    const rows = await deps.dbs.app.selectFrom('platform_app').selectAll().orderBy('platform').execute();
     const redirectUris: Record<string, string[]> = {};
     for (const p of APP_CREDENTIAL_PLATFORMS) redirectUris[p] = redirectUrisFor(deps, p);
     return respond(c, listAppCredentialsResponseSchema, {
@@ -74,70 +75,73 @@ export function appCredentialRoutes(deps: AppDeps): Hono<AppEnv> {
   });
 
   r.put('/api/app-credentials/:platform', async (c) => {
+    requireOwner(c);
     const platform = platformParam(c.req.param('platform'));
     const body = await parseJson(c, putAppCredentialBodySchema);
-    const workspaceId = c.var.workspaceId;
-    if (!isUuid(workspaceId)) throw new Error('workspaceId must be a uuid');
-    // Database work only. Two first-time saves of the same platform at once can meet on the
-    // unique key (workspace_id, platform) as a deadlock: the transaction then runs again and
-    // takes the update path.
-    const row = await retryOnDeadlock(deps.dbs.app, async (trx) => {
-      const existing = await trx.selectFrom('app_credential').selectAll().where('workspace_id', '=', workspaceId).where('platform', '=', platform).forUpdate().executeTakeFirst();
-      if (existing) {
-        let secretId = existing.secret_credential_id;
-        if (body.clientSecret !== undefined) {
-          if (secretId) {
-            await replaceCredentialSecret(trx, deps.vault, { workspaceId, credentialId: secretId, secret: { clientSecret: body.clientSecret } });
-          } else {
-            secretId = await insertCredential(trx, deps.vault, { workspaceId, ownerKind: 'app', ownerId: existing.id, kind: 'client_secret', secret: { clientSecret: body.clientSecret } });
-          }
+    const sealed = body.clientSecret !== undefined ? sealClientSecret(deps.vault, body.clientSecret) : undefined;
+    // Database work only. Two first-time saves of the same platform at once meet on the unique
+    // key (platform): the loser runs again and takes the update path.
+    const save = () =>
+      retryOnDeadlock(deps.dbs.app, async (trx) => {
+        const existing = await trx.selectFrom('platform_app').selectAll().where('platform', '=', platform).forUpdate().executeTakeFirst();
+        if (existing) {
+          // No UPDATE … RETURNING on MariaDB: update, then read back. The row is held FOR UPDATE.
+          await trx
+            .updateTable('platform_app')
+            .set({ client_id: body.clientId, ...(sealed ?? {}), ...(body.label !== undefined ? { label: body.label } : {}) })
+            .where('id', '=', existing.id)
+            .execute();
+          return trx.selectFrom('platform_app').selectAll().where('id', '=', existing.id).executeTakeFirstOrThrow();
         }
-        // No UPDATE … RETURNING on MariaDB: update, then read back. The row is held FOR UPDATE.
+        if (!sealed) {
+          throw problems.badRequest('Paste the client secret too.', { code: 'invalid_request', errors: [{ path: 'clientSecret', message: 'Required for a new app.' }] });
+        }
+        const id = randomUUID();
         await trx
-          .updateTable('app_credential')
-          .set({ client_id: body.clientId, secret_credential_id: secretId, ...(body.label !== undefined ? { label: body.label } : {}) })
-          .where('workspace_id', '=', workspaceId)
-          .where('id', '=', existing.id)
+          .insertInto('platform_app')
+          .values({ id, platform, client_id: body.clientId, label: body.label ?? null, ...sealed })
           .execute();
-        return trx.selectFrom('app_credential').selectAll().where('workspace_id', '=', workspaceId).where('id', '=', existing.id).executeTakeFirstOrThrow();
-      }
-      if (body.clientSecret === undefined) {
-        throw problems.badRequest('Paste the client secret too.', { code: 'invalid_request', errors: [{ path: 'clientSecret', message: 'Required for a new app.' }] });
-      }
-      const id = randomUUID();
-      const secretId = await insertCredential(trx, deps.vault, { workspaceId, ownerKind: 'app', ownerId: id, kind: 'client_secret', secret: { clientSecret: body.clientSecret } });
-      return trx
-        .insertInto('app_credential')
-        .values({ id, workspace_id: workspaceId, platform, mode: 'byo', client_id: body.clientId, secret_credential_id: secretId, label: body.label ?? null })
-        .returningAll()
-        .executeTakeFirstOrThrow();
-    });
+        return trx.selectFrom('platform_app').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+      });
+    let row: PlatformAppRow;
+    try {
+      row = await save();
+    } catch (err) {
+      if (!isDuplicateKey(err)) throw err;
+      row = await save();
+    }
     c.var.log.info({ platform, app_credential_id: row.id }, 'platform app saved');
     return respond(c, putAppCredentialResponseSchema, { appCredential: toDto(row) });
   });
 
   r.delete('/api/app-credentials/:platform', async (c) => {
+    requireOwner(c);
     const platform = platformParam(c.req.param('platform'));
-    const workspaceId = c.var.workspaceId;
-    await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
-      const existing = await trx.selectFrom('app_credential').selectAll().where('workspace_id', '=', workspaceId).where('platform', '=', platform).forUpdate().executeTakeFirst();
+    await retryOnDeadlock(deps.dbs.app, async (trx) => {
+      const existing = await trx.selectFrom('platform_app').selectAll().where('platform', '=', platform).forUpdate().executeTakeFirst();
       if (!existing) throw problems.notFound('Platform app');
-      const users = await trx
-        .selectFrom('channel')
-        .select((eb) => eb.fn.countAll<number>().as('n'))
-        .where('workspace_id', '=', workspaceId)
-        .where('app_credential_id', '=', existing.id)
-        .where('deleted_at', 'is', null)
-        .executeTakeFirst();
+      // Every user's channels connect through this app, so they are counted in every workspace.
+      const users = await acrossWorkspaces({ reason: 'platform apps: counts the live channels of every workspace that use the app the owner removes', tables: ['channel'] }, () =>
+        trx
+          .selectFrom('channel')
+          .select((eb) => eb.fn.countAll<number>().as('n'))
+          .where('app_credential_id', '=', existing.id)
+          .where('deleted_at', 'is', null)
+          .executeTakeFirst(),
+      );
       const n = Number(users?.n ?? 0);
       if (n > 0) {
-        throw problems.conflict(`${n} connected channel${n === 1 ? '' : 's'} use this app. Remove ${n === 1 ? 'it' : 'them'} first.`, { code: 'app_credential_in_use', extra: { channels: n } });
+        throw problems.conflict(`${n} connected channel${n === 1 ? '' : 's'} use this app. ${n === 1 ? 'It has' : 'They have'} to be removed first.`, {
+          code: 'app_credential_in_use',
+          extra: { channels: n },
+        });
       }
       // Removed channels keep their row (ledger) but no longer need the app.
-      await trx.updateTable('channel').set({ app_credential_id: null }).where('workspace_id', '=', workspaceId).where('app_credential_id', '=', existing.id).execute();
-      // The app first, then its secret: the foreign key from the app to its secret is ON DELETE RESTRICT.
-      await trx.deleteFrom('app_credential').where('workspace_id', '=', workspaceId).where('id', '=', existing.id).execute();
-      if (existing.secret_credential_id) await trx.deleteFrom('credential').where('workspace_id', '=', workspaceId).where('id', '=', existing.secret_credential_id).execute();
+      await acrossWorkspaces({ reason: 'platform apps: unlinks the removed channels of every workspace from the app the owner removes', tables: ['channel'] }, () =>
+        trx.updateTable('channel').set({ app_credential_id: null }).where('app_credential_id', '=', existing.id).execute(),
+      );
+      // Open sign-ins through the app go with it (oauth_state_platform_app_fk is ON DELETE CASCADE).
+      await trx.deleteFrom('platform_app').where('id', '=', existing.id).execute();
     });
     return c.body(null, 204);
   });

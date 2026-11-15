@@ -29,7 +29,7 @@ export function safeNext(next: string | undefined): string {
 
 /**
  * Sign up / sign in (ui.md §3.1): a centred glass card over the aurora. Sign-up appears only while
- * the install has no owner.
+ * the install has no owner; after that, accounts come from invite links (/join, ADR 0009).
  */
 export function AuthScreen({ next }: { next?: string }) {
   const install = useQuery(installQuery);
@@ -61,7 +61,7 @@ export function AuthScreen({ next }: { next?: string }) {
     setErrors({});
     setBusy(true);
     try {
-      if (signUp) await authApi.signUp({ name: name.trim(), email: email.trim(), password }, needsSetupKey ? setupKey.trim() : undefined);
+      if (signUp) await authApi.signUp({ name: name.trim(), email: email.trim(), password }, needsSetupKey ? { setupKey: setupKey.trim() } : {});
       else await authApi.signIn({ email: email.trim(), password });
       await qc.invalidateQueries({ queryKey: qk.me });
       await qc.invalidateQueries({ queryKey: qk.install });
@@ -70,7 +70,7 @@ export function AuthScreen({ next }: { next?: string }) {
       if (err instanceof ApiError) {
         setFormError({ title: err.title, ...(err.detail ? { detail: err.detail } : {}) });
         setErrors(zodFieldErrors(err.fieldErrors.map((f) => ({ path: [f.path], message: f.message }))));
-        if (err.code === 'owner_exists') void install.refetch();
+        if (err.code === 'invite_required') void install.refetch();
       } else setFormError({ title: 'Something went wrong' });
     } finally {
       setBusy(false);
@@ -132,6 +132,9 @@ export function AuthScreen({ next }: { next?: string }) {
               {signUp ? 'Create owner account' : 'Sign in'}
             </Button>
           </form>
+          {!signUp && !install.isPending ? (
+            <p className="mt-4 text-center text-xs text-ink-2">New here? Accounts are by invitation: ask the owner of this Cloudy for an invite link.</p>
+          ) : null}
           <p className="mt-5 border-t border-hairline pt-4 text-center text-xs font-semibold text-ink-2">Every post goes out exactly once, on time, or you hear about it first.</p>
         </GlassPanel>
       </motion.div>
