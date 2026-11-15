@@ -196,6 +196,23 @@ describe('Instagram token connect (Unified login, spec v2)', () => {
     installIgAccount();
   });
 
+  it('searches places for an Instagram location through the channel (spec §4a)', async () => {
+    const list = (await (await get('/api/channels')).json()) as { items: { id: string; connectorId: string }[] };
+    const ig = list.items.find((i) => i.connectorId === 'instagram');
+    if (!ig) throw new Error('instagram channel missing');
+    fp.on('GET', `${IG_V}/pages/search`, { json: { data: [{ id: '104023452966123', name: 'Gateway of India', location: { city: 'Mumbai', country: 'India' } }, { id: '7', name: 'No place' }] } });
+    let res = await get(`/api/channels/${ig.id}/places?q=${encodeURIComponent('Gateway')}`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ items: [{ id: '104023452966123', name: 'Gateway of India', address: 'Mumbai, India', checked: true }] });
+    // too short to search
+    expect((await get(`/api/channels/${ig.id}/places?q=G`)).status).toBe(400);
+    // Meta refuses the search: a clear 422 that says what to do instead
+    fp.on('GET', `${IG_V}/pages/search`, { status: 400, json: { error: { message: 'Requires Page Public Metadata Access', type: 'OAuthException', code: 10 } } });
+    res = await get(`/api/channels/${ig.id}/places?q=Gateway`);
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ code: 'permission_missing', detail: expect.stringContaining('Paste the place') });
+  });
+
   it('lists the channel, checks it (live quota), has nothing to refresh, and flags a revoked token', async () => {
     const list = (await (await get('/api/channels')).json()) as { items: { id: string; connectorId: string }[] };
     const ig = list.items.find((i) => i.connectorId === 'instagram');

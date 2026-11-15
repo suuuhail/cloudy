@@ -47,6 +47,9 @@ export const INSTAGRAM_PREPARE_LEAD_SECONDS: Readonly<Record<InstagramPostType, 
   reel: 20 * 60,
 };
 
+/** A Facebook Page ID (spec §4a): the value of `location_id`. */
+export const INSTAGRAM_LOCATION_ID_PATTERN = /^\d{1,30}$/;
+
 const altText = z
   .string()
   .refine((v) => countCodePoints(v) <= INSTAGRAM_LIMITS.altTextMaxChars, `at most ${INSTAGRAM_LIMITS.altTextMaxChars} characters`);
@@ -62,6 +65,14 @@ export const instagramSettingsSchema = z.object({
   thumbOffsetMs: z.number().int().min(0).optional(),
   /** Reels: an image asset used as cover (`cover_url`). Takes precedence over thumbOffsetMs. */
   coverAssetId: z.uuid().optional(),
+  /** Image, reel and carousel: the place to tag (`location_id`, spec §4a). Name and address are for display only. */
+  location: z
+    .object({
+      id: z.string().regex(INSTAGRAM_LOCATION_ID_PATTERN, 'not a Facebook Page ID'),
+      name: z.string().trim().min(1).max(200),
+      address: z.string().max(300).optional(),
+    })
+    .optional(),
 });
 export type InstagramSettings = z.output<typeof instagramSettingsSchema>;
 

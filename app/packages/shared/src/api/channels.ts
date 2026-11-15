@@ -131,6 +131,25 @@ export const channelCheckResponseSchema = z.object({
 });
 export type ChannelCheckResponse = z.infer<typeof channelCheckResponseSchema>;
 
+/** GET /api/channels/:id/places?q=… (platforms/instagram.md §4a): places to tag a post with. */
+export const placeSearchQuerySchema = z.object({
+  q: z.string().trim().min(2, 'Type at least 2 characters').max(300),
+});
+export type PlaceSearchQuery = z.infer<typeof placeSearchQuerySchema>;
+
+export const placeSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  /** City and country (or street), when the platform gives them. */
+  address: z.string().nullable(),
+  /** False when Cloudy could not look the place up; the platform checks it when the post is prepared. */
+  checked: z.boolean(),
+});
+export type Place = z.infer<typeof placeSchema>;
+
+export const placeSearchResponseSchema = z.object({ items: z.array(placeSchema) });
+export type PlaceSearchResponse = z.infer<typeof placeSearchResponseSchema>;
+
 // ---------------------------------------------------------------- connect flows
 
 /**
