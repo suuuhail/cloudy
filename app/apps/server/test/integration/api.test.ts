@@ -60,13 +60,13 @@ describe('API skeleton', () => {
     expect(await (await ta.app.request('/api/install')).json()).toMatchObject({ hasOwner: true });
   });
 
-  it('closes sign-up once an owner exists', async () => {
+  it('once an owner exists, sign-up needs an invite (ADR 0009)', async () => {
     const res = await ta.app.request(
       '/api/auth/sign-up/email',
       jsonInit(ta.deps, 'POST', { name: 'Second', email: 'second@example.com', password: 'password12345' }),
     );
     expect(res.status).toBe(403);
-    expect((await problem(res)).detail).toBe('this install already has an owner');
+    expect(await problem(res)).toMatchObject({ code: 'invite_required', detail: 'Cloudy accounts are by invitation. Ask the owner for an invite link.' });
   });
 
   it('signs in again with the password', async () => {

@@ -4,6 +4,7 @@
 import { Hono } from 'hono';
 import { meResponseSchema, workspacePatchResponseSchema, workspacePatchSchema, type Workspace } from '@cloudclipp/shared';
 import { withWorkspaceOn } from '../../db/index';
+import { storageUsedBytes } from '../../media/storage-cap';
 import type { WorkspaceRow } from '../../db/types';
 import { problems } from '../problem';
 import { parseJson, respond } from '../validate';
@@ -29,7 +30,14 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
       trx.selectFrom('workspace').selectAll().where('id', '=', workspaceId).executeTakeFirst(),
     );
     if (!row) throw problems.notFound('Workspace');
-    return respond(c, meResponseSchema, { user: c.var.user, workspace: toWorkspaceDto(row), role: c.var.role });
+    const usedBytes = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => storageUsedBytes(trx, workspaceId));
+    return respond(c, meResponseSchema, {
+      user: c.var.user,
+      workspace: toWorkspaceDto(row),
+      role: c.var.role,
+      isOwner: c.var.isOwner,
+      storage: { usedBytes, limitMb: row.storage_limit_mb },
+    });
   });
 
   r.patch('/api/workspace', async (c) => {

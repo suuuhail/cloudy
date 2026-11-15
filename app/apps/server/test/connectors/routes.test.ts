@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { sql } from 'kysely';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { openClientSecret } from '../../src/connectors/platform-apps';
 import { CONNECTORS } from '../../src/connectors/registry';
 import type { Connector } from '../../src/connectors/sdk';
 import { pkceChallenge } from '../../src/connectors/youtube/oauth';
@@ -128,17 +129,19 @@ describe('platform apps (app credentials)', () => {
     expect(text).not.toContain(CLIENT_SECRET);
     expect(JSON.parse(text)).toMatchObject({ appCredential: { platform: 'youtube', mode: 'byo', clientId: CLIENT_ID, label: 'My Google app', hasSecret: true } });
 
-    const row = await tdb().dbs.owner.selectFrom('app_credential').selectAll().where('workspace_id', '=', workspaceId).executeTakeFirstOrThrow();
-    const cred = await tdb().dbs.owner.selectFrom('credential').selectAll().where('id', '=', row.secret_credential_id ?? '').executeTakeFirstOrThrow();
-    expect(cred.owner_kind).toBe('app');
-    expect(cred.kind).toBe('client_secret');
-    expect(cred.ciphertext.includes(Buffer.from(CLIENT_SECRET))).toBe(false);
+    // The install's app (ADR 0009 §2): one row per platform, the secret sealed inside it.
+    const row = await tdb().dbs.owner.selectFrom('platform_app').selectAll().where('platform', '=', 'youtube').executeTakeFirstOrThrow();
+    expect(row.secret_id).not.toBeNull();
+    expect(row.secret_ciphertext?.includes(Buffer.from(CLIENT_SECRET))).toBe(false);
+    expect(openClientSecret(ta.deps.vault, row)).toBe(CLIENT_SECRET);
+    // No workspace holds an app secret any more.
+    expect(await tdb().dbs.owner.selectFrom('credential').select('id').where('workspace_id', '=', workspaceId).where('owner_kind', '=', 'app').execute()).toEqual([]);
 
     // keep the secret when only the client id changes
     res = await send('PUT', '/api/app-credentials/youtube', { clientId: CLIENT_ID });
     expect(((await res.json()) as { appCredential: { hasSecret: boolean } }).appCredential.hasSecret).toBe(true);
-    const again = await tdb().dbs.owner.selectFrom('app_credential').selectAll().where('id', '=', row.id).executeTakeFirstOrThrow();
-    expect(again.secret_credential_id).toBe(row.secret_credential_id);
+    const again = await tdb().dbs.owner.selectFrom('platform_app').selectAll().where('id', '=', row.id).executeTakeFirstOrThrow();
+    expect(again.secret_id).toBe(row.secret_id);
 
     const list = await (await get('/api/app-credentials')).text();
     expect(list).not.toContain(CLIENT_SECRET);
@@ -353,7 +356,11 @@ describe('YouTube OAuth connect', () => {
 
   it('without the app credential the start route sends the owner back with a clear error', async () => {
     // The app is in use (delete is refused), so drop its secret to exercise the start-route guard.
-    await tdb().dbs.owner.updateTable('app_credential').set({ secret_credential_id: null }).where('workspace_id', '=', workspaceId).execute();
+    await tdb()
+      .dbs.owner.updateTable('platform_app')
+      .set({ secret_id: null, secret_ciphertext: null, secret_nonce: null, secret_wrapped_dek: null, secret_dek_nonce: null, secret_key_id: null })
+      .where('platform', '=', 'youtube')
+      .execute();
     const res = await get('/api/connect/youtube/start');
     expect(res.status).toBe(302);
     expect(Object.fromEntries(location(res).searchParams)).toMatchObject({ error: 'needs_app_credential' });

@@ -11,6 +11,7 @@
  * Mutating requests need `origin: deps.config.appOrigin` (use `jsonInit()`).
  */
 import { randomBytes } from 'node:crypto';
+import { INVITE_HEADER } from '@cloudclipp/shared';
 import { createApp } from '../../src/api/app';
 import type { AppDeps } from '../../src/api/types';
 import { createAuth } from '../../src/auth/index';
@@ -92,20 +93,30 @@ export function cookieFrom(res: Response): string {
     .join('; ');
 }
 
+/**
+ * The sign-up request itself, answer and all. After the owner, a sign-up needs an invite code
+ * (ADR 0009): pass `invite`, the part of an invite link after `#`.
+ */
+export async function signUpRequest(
+  testApp: TestApp,
+  user: { email?: string; password?: string; name?: string; timezone?: string; invite?: string } = {},
+): Promise<Response> {
+  const init = jsonInit(testApp.deps, 'POST', {
+    name: user.name ?? 'Owner',
+    email: user.email ?? 'owner@example.com',
+    password: user.password ?? 'correct-horse-battery',
+    ...(user.timezone ? { timezone: user.timezone } : {}),
+  });
+  if (user.invite !== undefined) init.headers = { ...(init.headers as Record<string, string>), [INVITE_HEADER]: user.invite };
+  return testApp.app.request('/api/auth/sign-up/email', init);
+}
+
 /** Signs up through Better Auth (the first call makes the owner) and returns the session cookie. */
 export async function signUp(
   testApp: TestApp,
-  user: { email?: string; password?: string; name?: string; timezone?: string } = {},
+  user: { email?: string; password?: string; name?: string; timezone?: string; invite?: string } = {},
 ): Promise<string> {
-  const res = await testApp.app.request(
-    '/api/auth/sign-up/email',
-    jsonInit(testApp.deps, 'POST', {
-      name: user.name ?? 'Owner',
-      email: user.email ?? 'owner@example.com',
-      password: user.password ?? 'correct-horse-battery',
-      ...(user.timezone ? { timezone: user.timezone } : {}),
-    }),
-  );
+  const res = await signUpRequest(testApp, user);
   if (res.status !== 200) throw new Error(`sign-up failed: ${res.status} ${await res.text()}`);
   const cookie = cookieFrom(res);
   if (!cookie) throw new Error('sign-up returned no session cookie');

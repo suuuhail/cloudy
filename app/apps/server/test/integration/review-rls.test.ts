@@ -39,8 +39,13 @@ const tdb = useTestDatabase();
 async function seedTenant(owner: Kysely<DB>, workspaceId: string, userId: string) {
   const bytes = { ciphertext: randomBytes(40), nonce: randomBytes(12), wrapped_dek: randomBytes(48), dek_nonce: randomBytes(12), key_id: 'k1' };
   const cred = await owner.insertInto('credential').values({ workspace_id: workspaceId, owner_kind: 'channel', owner_id: null, kind: 'token', ...bytes }).returning('id').executeTakeFirstOrThrow();
-  const appSecret = await owner.insertInto('credential').values({ workspace_id: workspaceId, owner_kind: 'app', owner_id: null, kind: 'client_secret', ...bytes }).returning('id').executeTakeFirstOrThrow();
-  const app = await owner.insertInto('app_credential').values({ workspace_id: workspaceId, platform: 'youtube', client_id: 'cid', secret_credential_id: appSecret.id }).returning('id').executeTakeFirstOrThrow();
+  // A platform app belongs to the install, not to a workspace (ADR 0009 §2): each seed makes one of
+  // its own under a made-up platform name, so two seeds do not meet on the one-per-platform key.
+  const app = await owner
+    .insertInto('platform_app')
+    .values({ platform: `p${randomBytes(6).toString('hex')}`, client_id: 'cid', secret_id: randomUUID(), secret_ciphertext: bytes.ciphertext, secret_nonce: bytes.nonce, secret_wrapped_dek: bytes.wrapped_dek, secret_dek_nonce: bytes.dek_nonce, secret_key_id: bytes.key_id })
+    .returning('id')
+    .executeTakeFirstOrThrow();
   const channel = await owner
     .insertInto('channel')
     .values({ workspace_id: workspaceId, connector_id: 'sandbox', external_id: randomUUID(), display_name: 'Channel', credential_id: cred.id, app_credential_id: app.id })
@@ -141,13 +146,15 @@ describe('references cannot cross workspaces', () => {
       order by k.table_name, k.constraint_name`.execute(dbs.owner);
     const tenant = new Set<string>(TENANT_TABLES);
     const between = keys.rows.filter((k) => tenant.has(k.child) && tenant.has(k.parent));
-    // There are many of them, and none is a plain single-column reference.
-    expect(between.length).toBeGreaterThanOrEqual(20);
+    // There are many of them, and none is a plain single-column reference. (19 since 0006 moved the
+    // platform apps out of the workspace tables: ADR 0009 §2.)
+    expect(between.length).toBeGreaterThanOrEqual(19);
     const bad = between.filter((k) => !k.child_columns.startsWith('workspace_id,') || !k.parent_columns.startsWith('workspace_id,'));
     expect(bad.map((k) => k.fk)).toEqual([]);
-    // The only references that leave the workspace go to the workspace itself or to the sign-in tables.
+    // The only references that leave the workspace go to the workspace itself, to the sign-in
+    // tables, or to the install's platform apps, which every workspace connects through (ADR 0009 §2).
     const outside = keys.rows.filter((k) => tenant.has(k.child) && !tenant.has(k.parent));
-    expect([...new Set(outside.map((k) => k.parent))].sort()).toEqual(['session', 'user', 'workspace']);
+    expect([...new Set(outside.map((k) => k.parent))].sort()).toEqual(['platform_app', 'session', 'user', 'workspace']);
   });
 
   it('the id columns without any foreign key are exactly the listed ones (finding RLS-1)', async () => {
@@ -217,9 +224,7 @@ describe('references cannot cross workspaces', () => {
 
     // Inserts in workspace A that name a row of workspace B.
     const inserts: [string, () => Promise<unknown>][] = [
-      ['app_credential_secret_fk', () => db.insertInto('app_credential').values({ workspace_id: a, platform: 'linkedin', client_id: 'c', secret_credential_id: theirs.credential }).execute()],
       ['channel_credential_fk', () => db.insertInto('channel').values({ workspace_id: a, connector_id: 'sandbox', external_id: 'x1', display_name: 'x', credential_id: theirs.credential }).execute()],
-      ['channel_app_credential_fk', () => db.insertInto('channel').values({ workspace_id: a, connector_id: 'sandbox', external_id: 'x2', display_name: 'x', app_credential_id: theirs.appCredential }).execute()],
       ['piece_campaign_fk', () => db.insertInto('piece').values({ workspace_id: a, campaign_id: theirs.campaign }).execute()],
       ['variant_piece_fk', () => db.insertInto('variant').values({ workspace_id: a, piece_id: theirs.piece, channel_id: mine.channel }).execute()],
       ['variant_channel_fk', () => db.insertInto('variant').values({ workspace_id: a, piece_id: sparePiece.id, channel_id: theirs.channel }).execute()],
@@ -238,14 +243,6 @@ describe('references cannot cross workspaces', () => {
       ['engine_timer_delivery_fk', () => db.insertInto('engine_timer').values({ workspace_id: a, delivery_id: theirs.delivery, kind: 'reconcile', run_at: now }).execute()],
       ['engine_job_delivery_fk', () => db.insertInto('engine_job').values({ workspace_id: a, delivery_id: theirFreeDelivery.id, channel_id: mine.channel, phase: 'prepare', token: randomUUID(), enqueued_at: now, stale_at: later }).execute()],
       [
-        'oauth_state_app_credential_fk',
-        () =>
-          db
-            .insertInto('oauth_state')
-            .values({ workspace_id: a, connector_id: 'youtube', state_hash: randomBytes(32).toString('hex'), session_id: session, user_id: ua, app_credential_id: theirs.appCredential, redirect_uri: 'https://x/cb', expires_at: later, ...bytes })
-            .execute(),
-      ],
-      [
         'oauth_state_channel_fk',
         () =>
           db
@@ -261,6 +258,10 @@ describe('references cannot cross workspaces', () => {
       if (constraint) named.add(constraint);
     }
     expect(named.size).toBe(inserts.length);
+    // The install's platform apps are shared by every workspace (ADR 0009 §2): a channel and a
+    // sign-in of workspace A may name the app another seed made. That is the one reference that
+    // is not held to a workspace, and it is to a table without workspace_id.
+    await db.insertInto('channel').values({ workspace_id: a, connector_id: 'sandbox', external_id: 'x2', display_name: 'x', app_credential_id: theirs.appCredential }).execute();
     // The same insert with its own workspace's rows goes through: the refusals above were about the workspace.
     await db
       .insertInto('oauth_state')

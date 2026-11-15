@@ -18,9 +18,10 @@ async function rows(conn: Connection, sql: string, params: unknown[] = []): Prom
 }
 
 const EXPECTED_TABLES = [
-  'account', 'app_credential', 'asset', 'attempt', 'campaign', 'channel', 'credential', 'delivery', 'delivery_state_change',
-  'engine_job', 'engine_timer', 'engine_wake', 'event', 'install_owner', 'member', 'notification', 'oauth_state', 'outbox_cursor', 'part',
-  'part_asset', 'piece', 'piece_asset', 'queue_job', 'rate_bucket', 'rate_usage', 'rendition', 'schema_migrations', 'session', 'user', 'variant', 'verification', 'workspace',
+  'account', 'asset', 'attempt', 'campaign', 'channel', 'credential', 'delivery', 'delivery_state_change',
+  'engine_job', 'engine_timer', 'engine_wake', 'event', 'install_owner', 'invite', 'member', 'notification', 'oauth_state', 'outbox_cursor', 'part',
+  'part_asset', 'password_reset_link', 'piece', 'piece_asset', 'platform_app', 'queue_job', 'rate_bucket', 'rate_usage', 'rendition', 'schema_migrations', 'session', 'user',
+  'user_status', 'variant', 'verification', 'workspace',
 ];
 
 /** A workspace with one channel, one piece, one delivery and one part: the smallest ledger fixture. */
@@ -209,7 +210,7 @@ describe('MariaDB schema', () => {
     expect(await refusal(() => m.query('DELETE FROM event WHERE id = ?', [event]))).toBeNull();
   });
 
-  it('one owner: a second user is refused, also when two sign-ups race', async () => {
+  it('the first user is the owner; a second one without an invite is refused, also when two sign-ups race (ADR 0009)', async () => {
     const user = (id: string, email: string): [string, unknown[]] => ['INSERT INTO `user` (id, name, email, emailVerified) VALUES (?, ?, ?, 0)', [id, 'Owner', email]];
     const [x, y] = [await tdb().connect(), await tdb().connect()];
     const results = await Promise.allSettled([x.query(...user(randomUUID(), 'one@example.com')), y.query(...user(randomUUID(), 'two@example.com'))]);
@@ -218,7 +219,7 @@ describe('MariaDB schema', () => {
     expect(Number(n?.n)).toBe(1);
     const again = await refusal(() => a.query(...user(randomUUID(), 'three@example.com')));
     expect(again?.errno).toBe(ER_SIGNAL);
-    expect(again?.message).toContain('already has an owner');
+    expect(again?.message).toContain('a new account needs an invite');
     // Tests that need more users say so on their own connection.
     const t = await tdb().connect();
     await t.query("SET @cloudy_allow_additional_users = 'on'");

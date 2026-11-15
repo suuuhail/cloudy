@@ -8,7 +8,7 @@ const code = (statement: string): string => statement.replace(/^\s*--.*$/gm, '')
 describe('migration files (src/db/migrations-mariadb)', () => {
   it('are the MariaDB schema: uniquely numbered, in order, with a checksum', () => {
     const files = listMigrationFiles();
-    expect(files.map((f) => f.file)).toEqual(['0001_auth.sql', '0002_core.sql', '0003_engine_and_connect.sql', '0004_job_queue.sql', '0005_claim_index_and_post_ids.sql']);
+    expect(files.map((f) => f.file)).toEqual(['0001_auth.sql', '0002_core.sql', '0003_engine_and_connect.sql', '0004_job_queue.sql', '0005_claim_index_and_post_ids.sql', '0006_invited_users.sql']);
     const versions = files.map((f) => Number(f.version));
     expect([...versions].sort((a, b) => a - b)).toEqual(versions);
     expect(new Set(versions).size).toBe(versions.length);
@@ -38,8 +38,10 @@ describe('migration files (src/db/migrations-mariadb)', () => {
         expect(body.replace(/;\s*$/, ''), `${f.file}: two statements without a marker between them?\n${body.slice(0, 200)}`).not.toContain(';');
       }
     }
-    // 31 tables and 9 triggers, then the three ALTER TABLE statements of 0005.
-    expect(total).toBe(43); // 0005 adds one index and widens two columns
+    // 31 tables and 9 triggers, then the three ALTER TABLE statements of 0005, then the 15 of
+    // 0006 (invited users: 4 tables, 6 ALTER TABLE, the copy into platform_app, a DROP TABLE, a
+    // DELETE, and the new sign-up trigger before the old one is dropped).
+    expect(total).toBe(58);
   });
 
   it('never use what MariaDB does not have, and never empty a table', () => {
@@ -80,6 +82,12 @@ describe('migration files (src/db/migrations-mariadb)', () => {
     const inFiles = new Map<string, { table: string; timing: string; event: string; body: string }>();
     for (const f of listMigrationFiles()) {
       for (const s of statementsOf(f.sql)) {
+        // A later file may drop a trigger an earlier one made (0006 drops user_first_only).
+        const dropped = /^DROP TRIGGER (?:IF EXISTS )?`?(\w+)`?;?$/.exec(code(s));
+        if (dropped) {
+          inFiles.delete(dropped[1] as string);
+          continue;
+        }
         const m = /CREATE TRIGGER `?(\w+)`?\s+(BEFORE|AFTER)\s+(INSERT|UPDATE|DELETE)\s+ON\s+`?(\w+)`?\s+FOR EACH ROW\s+([\s\S]+)$/.exec(s);
         if (!m) {
           expect(s, f.file).not.toMatch(/CREATE\s+(OR\s+REPLACE\s+)?TRIGGER/i);

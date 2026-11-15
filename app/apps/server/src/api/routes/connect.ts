@@ -30,6 +30,7 @@ import {
 } from '@cloudclipp/shared';
 import { connectorRuntimeConfig, createConnectCtx } from '../../connectors/context';
 import { linkedinOAuthFlow } from '../../connectors/linkedin/oauth';
+import { findPlatformApp, hasClientSecret } from '../../connectors/platform-apps';
 import { createOAuthState, createPkcePair, hashState, isWellFormedState, OAUTH_STATE_TTL_SECONDS, type OAuthFlow } from '../../connectors/oauth-state';
 import { ConnectorError, type ConnectCtx, type JsonObject } from '../../connectors/sdk';
 import { youtubeOAuthFlow } from '../../connectors/youtube/oauth';
@@ -129,11 +130,13 @@ export function connectRoutes(deps: AppDeps): Hono<AppEnv> {
       const q = parseQuery(c, oauthStartQuerySchema);
       const workspaceId = c.var.workspaceId;
       const now = deps.now();
-      const app = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
-        trx.selectFrom('app_credential').select(['id', 'client_id', 'secret_credential_id']).where('workspace_id', '=', workspaceId).where('platform', '=', connectorId).executeTakeFirst(),
-      );
-      if (!app || !app.secret_credential_id) {
-        return noStoreRedirect(c, channelsUrl(appUrl, { error: 'needs_app_credential', message: `Add your ${platformName} app (client ID and secret) in Settings → Platform apps first.` }));
+      // The install's app for this platform (ADR 0009 §2): the owner's, used by every workspace.
+      const app = await findPlatformApp(deps.dbs.app, connectorId);
+      if (!app || !hasClientSecret(app)) {
+        const message = c.var.isOwner
+          ? `Add your ${platformName} app (client ID and secret) in Settings → Platform apps first.`
+          : `${platformName} is not set up on this Cloudy yet. Ask the owner to add the ${platformName} app.`;
+        return noStoreRedirect(c, channelsUrl(appUrl, { error: 'needs_app_credential', message }));
       }
       if (q.reconnectChannelId) {
         const ch = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
@@ -202,7 +205,7 @@ export function connectRoutes(deps: AppDeps): Hono<AppEnv> {
       const opened = sealedSchema.safeParse(deps.vault.openJson(fromCredentialColumns(row), { aad: oauthStateAad(row.id) }));
       if (!opened.success || (flow.pkce && opened.data.codeVerifier === null)) return invalid();
       try {
-        const app = await appAccessFor(deps, workspaceId, row.app_credential_id);
+        const app = await appAccessFor(deps, row.app_credential_id);
         const result = await deps.connectors[connectorId].connect(connectCtx(deps, c, connectorId, app), {
           kind: 'oauth_code',
           code: q.code,

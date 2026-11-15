@@ -14,6 +14,8 @@
  * | deliveries.ts       | engine builder     |
  * | notifications.ts    | engine builder     |
  * | campaigns.ts        | labels (not engine) |
+ * | users.ts            | invited users (ADR 0009), the owner only |
+ * | password-reset.ts   | invited users (ADR 0009), public |
  */
 import type { Hono } from 'hono';
 import type { AppDeps, AppEnv } from '../types';
@@ -25,9 +27,11 @@ import { deliveryRoutes } from './deliveries';
 import { meRoutes } from './me';
 import { mediaRoutes } from './media';
 import { notificationRoutes } from './notifications';
+import { passwordResetRoutes } from './password-reset';
 import { pieceRoutes } from './pieces';
 import { sandboxRoutes } from './sandbox';
 import { systemRoutes } from './system';
+import { userRoutes } from './users';
 
 export function mountRoutes(app: Hono<AppEnv>, deps: AppDeps): void {
   app.route('/', systemRoutes(deps));
@@ -40,5 +44,7 @@ export function mountRoutes(app: Hono<AppEnv>, deps: AppDeps): void {
   app.route('/', deliveryRoutes(deps));
   app.route('/', notificationRoutes(deps));
   app.route('/', campaignRoutes(deps));
+  app.route('/', userRoutes(deps));
+  app.route('/', passwordResetRoutes(deps));
   if (deps.config.ENABLE_SANDBOX) app.route('/', sandboxRoutes(deps));
 }

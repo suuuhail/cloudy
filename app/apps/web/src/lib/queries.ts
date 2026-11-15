@@ -21,6 +21,7 @@ export const qk = {
   notifications: ['notifications'] as const,
   campaigns: ['campaigns'] as const,
   doctor: ['doctor'] as const,
+  users: ['users'] as const,
   sandboxFeed: (channelId: string | undefined) => ['sandbox-feed', channelId ?? 'all'] as const,
 };
 
@@ -112,6 +113,13 @@ export const notificationsQuery = queryOptions({
   queryKey: qk.notifications,
   queryFn: ({ signal }) => api.listNotifications({ signal, query: { limit: 30 } }),
   refetchInterval: 15_000,
+});
+
+/** GET /api/users: the owner's Users page (ADR 0009). Anyone else gets 404. */
+export const usersQuery = queryOptions({
+  queryKey: qk.users,
+  queryFn: ({ signal }) => api.listUsers({ signal }),
+  refetchInterval: 60_000,
 });
 
 export const doctorQuery = queryOptions({

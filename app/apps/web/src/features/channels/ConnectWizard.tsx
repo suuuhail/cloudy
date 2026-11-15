@@ -26,7 +26,7 @@ import { api, ApiError } from '../../lib/api';
 import { connectorUi, defaultRedirectUris, oauthStartUrl } from '../../lib/connector-ui';
 import { SPRING } from '../../lib/motion';
 import { appCredentialsQuery, connectorsQuery, qk } from '../../lib/queries';
-import { useSandboxEnabled, useTimeZone } from '../../lib/session';
+import { useMe, useSandboxEnabled, useTimeZone } from '../../lib/session';
 import { formatDateTime } from '../../lib/time';
 import { AppCredentialForm } from '../settings/AppCredentialForm';
 
@@ -117,6 +117,7 @@ function TokenPasteFlow({ choice, step, setStep, onDone, reconnect }: { choice: 
   const [expiryError, setExpiryError] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
   const [result, setResult] = useState<ConnectInstagramTokenResponse | null>(null);
+  const { isOwner } = useMe();
 
   const connect = useMutation({
     mutationFn: (body: ConnectInstagramTokenBody) => api.connectInstagramToken({ body }),
@@ -151,6 +152,11 @@ function TokenPasteFlow({ choice, step, setStep, onDone, reconnect }: { choice: 
     <>
       {step === 0 ? (
         <div className="space-y-4">
+          {!isOwner ? (
+            <p className="rounded-control border border-tone-amber/30 bg-white/75 p-3 text-sm text-ink-2" role="note">
+              {choice.name} connects through the Meta app of this Cloudy's owner. Ask the owner to add your {choice.name} account as a tester on their app and to help you generate a token, then paste it on the next step.
+            </p>
+          ) : null}
           <p className="text-sm text-ink-2">{reconnect ? 'Generate a fresh token in your Meta app, then paste it on the next step. The channel keeps its history.' : 'This takes about 20 minutes the first time. Tick off each item:'}</p>
           <ul className="space-y-2">
             {(ui.connect.checklist ?? []).map((item) => (
@@ -269,17 +275,28 @@ function TokenPasteFlow({ choice, step, setStep, onDone, reconnect }: { choice: 
 /** OAuth connectors: app credential first if missing, then the provider's consent screen. */
 function OAuthFlow({ choice, reconnectChannelId }: { choice: ConnectorChoice; reconnectChannelId?: string }) {
   const ui = connectorUi(choice.id);
-  const creds = useQuery(appCredentialsQuery);
+  // The platform apps are the owner's (ADR 0009 §2): only the owner can read or add them. Everyone
+  // else learns from the connector list whether the app is there.
+  const { isOwner } = useMe();
+  const creds = useQuery({ ...appCredentialsQuery, enabled: isOwner });
   const [guide, setGuide] = useState(false);
   const platform = choice.id as AppCredentialPlatform;
   const existing = creds.data?.items.find((a) => a.platform === choice.id);
-  const needsApp = choice.appCredential === 'required' && !existing?.hasSecret;
+  const appMissing = choice.issues.some((i) => i.code === 'needs_app_credential');
+  const needsApp = choice.appCredential === 'required' && (isOwner ? !existing?.hasSecret : appMissing);
   const redirectUris = creds.data?.redirectUris[choice.id] ?? defaultRedirectUris(choice.id);
 
   return (
     <>
-      {creds.isPending ? (
+      {isOwner && creds.isPending ? (
         <Skeleton rounded="card" className="h-40" />
+      ) : needsApp && !isOwner ? (
+        <div className="flex flex-col items-center gap-3 py-4 text-center">
+          <PlatformIcon id={choice.id} size={28} />
+          <p className="max-w-md text-sm text-ink-2">
+            {choice.name} is not set up on this Cloudy yet. Ask the owner to add the {choice.name} app; then you can connect your own account here.
+          </p>
+        </div>
       ) : needsApp ? (
         <div className="space-y-4">
           <p className="text-sm text-ink-2">{ui.connect.appHelp ?? `First, add your own ${choice.name} app and paste its client ID and secret here.`}</p>
@@ -296,7 +313,8 @@ function OAuthFlow({ choice, reconnectChannelId }: { choice: ConnectorChoice; re
           <p className="text-xs text-muted-strong">Scopes: {choice.scopes.join(' ')}</p>
         </div>
       )}
-      {ui.connect.guide ? (
+      {/* The guide walks through creating the developer app: the owner's job (ADR 0009 §2). */}
+      {ui.connect.guide && isOwner ? (
         <div className="mt-4 flex justify-center">
           <Button variant="ghost" size="sm" icon={<BookOpen size={15} />} onClick={() => setGuide(true)}>
             Step-by-step guide
@@ -388,8 +406,11 @@ export function ConnectWizard({ open, onClose, start }: { open: boolean; onClose
   };
   const steps = choice ? STEPS[choice.connect] : [];
   const oauth = choice ? isOAuthConnect(choice.connect) : false;
-  const creds = useQuery({ ...appCredentialsQuery, enabled: oauth });
-  const appReady = choice?.appCredential !== 'required' || Boolean(creds.data?.items.find((a) => a.platform === choice.id)?.hasSecret);
+  const { isOwner } = useMe();
+  const creds = useQuery({ ...appCredentialsQuery, enabled: oauth && isOwner });
+  const appReady =
+    choice?.appCredential !== 'required' ||
+    (isOwner ? Boolean(creds.data?.items.find((a) => a.platform === choice.id)?.hasSecret) : !choice.issues.some((i) => i.code === 'needs_app_credential'));
   const current = oauth ? (appReady ? 1 : 0) : step;
 
   return (
@@ -398,7 +419,15 @@ export function ConnectWizard({ open, onClose, start }: { open: boolean; onClose
       onClose={close}
       size="lg"
       title={choice ? `${start?.reconnectChannelId ? 'Reconnect' : 'Connect'} ${choice.name}` : 'Connect a channel'}
-      description={choice ? connectorUi(choice.id).connect.blurb : 'Pick a platform. Each one connects through your own developer app.'}
+      description={
+        choice
+          ? isOwner || !oauth
+            ? connectorUi(choice.id).connect.blurb
+            : `Sign in with ${choice.name} to connect your own account.`
+          : isOwner
+            ? 'Pick a platform. Each one connects through your own developer app.'
+            : 'Pick a platform. You sign in to your own account; the apps belong to the owner of this Cloudy.'
+      }
       headerExtra={choice && steps.length > 1 ? <StepDots steps={steps} current={current} /> : null}
     >
       <AnimatePresence mode="wait" initial={false}>
@@ -425,7 +454,7 @@ export function ConnectWizard({ open, onClose, start }: { open: boolean; onClose
           <ArrowLeft size={13} aria-hidden="true" /> Choose another platform
         </button>
       ) : null}
-      {choice?.issues.length ? (
+      {choice?.issues.length && (isOwner || !oauth || !choice.issues.every((i) => i.code === 'needs_app_credential')) ? (
         <p className="mt-3 flex items-start gap-2 text-xs text-tone-amber">
           <TriangleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
           {choice.issues.map((i) => i.message).join(' ')}
