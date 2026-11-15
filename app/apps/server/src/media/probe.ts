@@ -156,7 +156,14 @@ export async function probeVideo(paths: MediaToolPaths, file: string, opts: { de
   try {
     out = await runFfprobe(paths, file, [], opts.signal);
   } catch (err) {
-    if (err instanceof ToolError && (err.reason === 'missing' || err.reason === 'aborted')) throw err;
+    if (err instanceof ToolError && err.reason === 'aborted') throw err;
+    // ffprobe is not there or cannot start: a fault of this server, not of the video. Said plainly,
+    // so the owner is not told the file is damaged (and does not get a bare "Internal server error").
+    if (err instanceof ToolError && (err.reason === 'missing' || err.reason === 'spawn')) {
+      throw new MediaError('media_tools_unavailable', 'The video tools (ffmpeg and ffprobe) are not working on this server, so videos cannot be checked yet. See "Video tools" in docs/hostinger-deploy.md.', {
+        cause: err,
+      });
+    }
     throw new MediaError('unreadable_media', 'This video could not be read. It may be damaged or use an unsupported format.', { cause: err });
   }
   const v = out.streams.find((s) => s.codec_type === 'video' && !(s.disposition?.attached_pic === 1));

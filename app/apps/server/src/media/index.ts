@@ -62,6 +62,7 @@ import { holdLock, lockIsHeld, renditionLockPurpose, type HeldLock } from '../en
 import { enqueueTask, QUEUE_DEFINITIONS, QUEUE_NAMES, QueueWorker } from '../engine/queues';
 import type { Logger } from '../log';
 import type { Vault } from '../vault/index';
+import { resolveMediaToolPaths } from './bundled-tools';
 import { MediaError, ToolError } from './errors';
 import { fixImage, fixVideo } from './fixes';
 import { normalizeRange } from './http';
@@ -255,7 +256,7 @@ export class LocalMediaService implements MediaService {
     this.#log = deps.log.child({ component: 'media' });
     this.storage = new MediaStorage(deps.config.mediaDir);
     this.limits = { ...MEDIA_UPLOAD_LIMITS, ...(deps.limits ?? {}) };
-    this.#tools = { ffmpegPath: deps.config.ffmpegPath, ffprobePath: deps.config.ffprobePath };
+    this.#tools = resolveMediaToolPaths(deps.config);
     this.#urlKey = deps.vault.deriveKey('media-url');
     this.#now = deps.now ?? (() => new Date());
   }

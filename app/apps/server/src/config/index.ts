@@ -32,7 +32,11 @@ export interface Config extends Omit<EnvConfig, 'ENABLE_SANDBOX'> {
   readonly mediaDir: string;
   /** `new URL(APP_URL).origin`, used by the Origin check. */
   readonly appOrigin: string;
-  /** ffmpeg / ffprobe command (FFMPEG_PATH / FFPROBE_PATH, else the bare name, found on PATH). */
+  /**
+   * ffmpeg / ffprobe command as configured (FFMPEG_PATH / FFPROBE_PATH, else the bare name). Not
+   * what is run: the media service and the doctor call `resolveMediaToolPaths(config)`
+   * (media/bundled-tools.ts), which puts the programs the npm packages brought before the bare name.
+   */
   readonly ffmpegPath: string;
   readonly ffprobePath: string;
 }

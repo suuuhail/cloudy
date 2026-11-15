@@ -72,10 +72,30 @@ Edit the existing every-minute job: change `cron-tick.js` to `engine-tick.js`. D
    `"dispatcher":{"ok":false}` means the publisher has not run: look at the cron job's output.
 2. Open the site, create your account with the setup key, then connect channels.
 
+## Video tools (ffmpeg and ffprobe)
+
+Hostinger has neither program ([hosting-facts.md](hosting-facts.md), question 5). The build installs
+two npm packages that bring them, both under `optionalDependencies` in the repository's
+`package.json`: `ffmpeg-static` and `@ffprobe-installer/ffprobe` ([ADR 0007](adr/0007-bundled-video-tools.md)).
+Cloudy runs those programs. **Set nothing in hPanel**; `FFMPEG_PATH` and `FFPROBE_PATH` still win if
+you ever set them.
+
+Without them a picture still uploads, but a video is refused with "The video tools (ffmpeg and
+ffprobe) are not working on this server".
+
+After a deploy, check:
+
+1. The last line of the build log, `build-info: {…}`, ends with `"videoTools":{"ffmpeg":"ok","ffprobe":"ok"}`.
+   Anything else names what went wrong (usually a download that failed during the build): deploy again.
+2. Settings → System → Run checks: **ffmpeg** and **ffprobe** both pass.
+3. Upload a short video in the composer. It shows a result per channel (Ready, Fixable or Blocked)
+   and not an error.
+
 ## Known limits of this release
 
 - The Sandbox (the built-in fake platform) is not available on Hostinger.
-- Video fixes need FFmpeg, which the plan does not provide (decision D4 is open). Uploads that
-  already meet a platform's rules publish; others are reported as needing a fix.
+- Video fixes (the Fix button) run in the publisher's cron job, so one starts within about a minute
+  and the fixed copy is ready a little later. Uploads that already meet a platform's rules publish
+  as they are.
 - Sign-in attempt limiting, two-factor sign-in and backups are not built yet (plan items H2, H3
   and Phase 4).

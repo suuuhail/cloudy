@@ -13,6 +13,7 @@ import { loadConfigOrExit, type Config } from '../config/index';
 import { acrossWorkspaces, createDatabases, type Databases } from '../db/index';
 import { migrationStatus } from '../db/migrate';
 import { parseDatabaseUrl, SESSION_LOCK_WAIT_SECONDS, SESSION_SQL_MODE } from '../db/pool';
+import { resolveMediaToolPaths } from '../media/bundled-tools';
 import { checkMediaListenerReachable } from '../media/reachability';
 import { SCHEMA_FOREIGN_KEYS, TENANT_TABLES, TENANT_WORKSPACE_KEYS, type DB } from '../db/types';
 import { keyIdFor, decodeKek } from '../vault/index';
@@ -493,16 +494,24 @@ async function runChecks(deps: DoctorDeps, checks: DoctorCheck[], f: typeof fetc
     checks.push(check('kek', 'Encryption key (CLOUDCLIPP_KEK)', 'fail', 'missing or invalid. Run npm run setup.'));
   }
 
-  // ffmpeg / ffprobe
+  // ffmpeg / ffprobe: the same programs the media service runs (configured, else bundled by npm, else on PATH).
+  const tools = resolveMediaToolPaths(config);
   for (const [id, label, cmd] of [
-    ['ffmpeg', 'ffmpeg', config.ffmpegPath],
-    ['ffprobe', 'ffprobe', config.ffprobePath],
+    ['ffmpeg', 'ffmpeg', tools.ffmpegPath],
+    ['ffprobe', 'ffprobe', tools.ffprobePath],
   ] as const) {
     try {
       const first = await timed(runVersion(cmd), 10_000);
       checks.push(check(id, label, 'pass', first));
     } catch {
-      checks.push(check(id, label, 'fail', `not found (${cmd}). Install it or set ${id === 'ffmpeg' ? 'FFMPEG_PATH' : 'FFPROBE_PATH'}.`));
+      checks.push(
+        check(
+          id,
+          label,
+          'fail',
+          `not found (${cmd}). Run npm install in the repository root (it installs ${id === 'ffmpeg' ? 'ffmpeg-static' : '@ffprobe-installer/ffprobe'}), or set ${id === 'ffmpeg' ? 'FFMPEG_PATH' : 'FFPROBE_PATH'}.`,
+        ),
+      );
     }
   }
 

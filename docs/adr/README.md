@@ -10,5 +10,6 @@ One file per decision: dated, in plain language, written or reviewed by the owne
 | [0004](0004-single-owner.md) | A single owner with many channels | Accepted |
 | [0005](0005-hostinger-runtime.md) | How Cloudy runs on Hostinger | Proposed |
 | [0006](0006-instagram-unified-login.md) | Instagram through Meta's Unified login (changes the Instagram spec to v2) | Accepted |
+| [0007](0007-bundled-video-tools.md) | Bundled ffmpeg and ffprobe for video checks and fixes (closes plan decision D4) | Proposed |
 
 CloudClipp's records 0002 (Postgres only) and 0003 (first-run scope) are not copied: 0002 is replaced here by 0003, and the first-run scope is described in `docs/spec/first-run.md`.
