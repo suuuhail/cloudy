@@ -99,6 +99,19 @@ async function loads(name) {
   }
 }
 
+/**
+ * Did an optional package bring the program it should (the video tools, ADR 0007)? Only "ok" or
+ * what is wrong: the program's path is not written down, because on Hostinger it holds the account name.
+ */
+async function bringsProgram(name, pathOf) {
+  try {
+    const found = pathOf((await import(name)).default);
+    return typeof found === 'string' && existsSync(found) ? 'ok' : 'missing: the package is installed but its program is not there';
+  } catch (err) {
+    return `failed: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`;
+  }
+}
+
 const info = {
   builtAt: new Date().toISOString(),
   node: process.version,
@@ -106,6 +119,11 @@ const info = {
   arch: process.arch,
   migrations: readdirSync('dist/migrations').length,
   modules: { sharp: await loads('sharp'), mysql2: await loads('mysql2/promise') },
+  // Optional: without them videos cannot be checked (the website says so when one is uploaded).
+  videoTools: {
+    ffmpeg: await bringsProgram('ffmpeg-static', (exported) => exported),
+    ffprobe: await bringsProgram('@ffprobe-installer/ffprobe', (exported) => exported?.path),
+  },
 };
 await writeFile('dist/build-info.json', JSON.stringify(info, null, 2));
 console.log('build-info:', JSON.stringify(info));

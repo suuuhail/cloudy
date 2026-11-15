@@ -17,7 +17,8 @@ export type MediaErrorCode =
   | 'nothing_to_fix'
   | 'range_not_satisfiable'
   | 'public_url_not_configured'
-  | 'workers_unavailable';
+  | 'workers_unavailable'
+  | 'media_tools_unavailable';
 
 const STATUS: Readonly<Record<MediaErrorCode, number>> = {
   unsupported_media_type: 415,
@@ -34,6 +35,7 @@ const STATUS: Readonly<Record<MediaErrorCode, number>> = {
   range_not_satisfiable: 416,
   public_url_not_configured: 409,
   workers_unavailable: 503,
+  media_tools_unavailable: 503,
 };
 
 export class MediaError extends Error {
