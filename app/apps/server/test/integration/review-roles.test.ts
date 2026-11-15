@@ -62,18 +62,13 @@ function hits(pattern: RegExp, skip: (rel: string) => boolean = () => false): st
 }
 
 /**
- * The only code that may set @cloudy_maintenance, each path relative to apps/server/src:
- *
- * - the daily maintenance job, to prune old ledger rows (engine.md §13). It does not exist yet;
- *   whoever writes it adds its path here;
- * - auth/remove-user.ts, which deletes the rows of an invited user's workspace when the owner
- *   deletes that user (ADR 0009 §3), after it has made sure nothing of theirs is in flight.
- *
- * Each must set the variable on a connection of its own (`databaseInfoOf(db).openDedicated()`),
- * which is closed afterwards: never on a pooled connection, where one missed reset would leave a
- * session that can delete the ledger.
+ * The module of the daily maintenance job: the only code that may set @cloudy_maintenance (to
+ * prune old ledger rows, engine.md §13). It does not exist yet. Whoever writes it adds its path
+ * here (relative to apps/server/src), and nothing else. It must set the variable on a connection
+ * of its own (`databaseInfoOf(db).openDedicated()`), which is closed afterwards: never on a
+ * pooled connection, where one missed reset would leave a session that can delete the ledger.
  */
-const MAINTENANCE_MODULES: readonly string[] = ['auth/remove-user.ts'];
+const MAINTENANCE_MODULES: readonly string[] = [];
 
 /** A file's text with every run of white space made one blank, so a rule cannot be dodged with a line break. */
 const flat = (text: string): string => text.replace(/\s+/g, ' ');
@@ -163,15 +158,7 @@ describe('what the source must never do', () => {
     // it sends none of its own (checked below).
     const runner = (rel: string): boolean => rel === 'db/migrate.ts';
     // A migration that has to drop something is listed here, by file and statement, after review.
-    const REVIEWED: readonly string[] = [
-      // 0006 (ADR 0009 §2): the platform apps move to the install-wide platform_app (copied first,
-      // sealed secrets as they were); the two references are re-made on it in the next statement.
-      'db/migrations-mariadb/0006_invited_users.sql: ALTER TABLE channel DROP FOREIGN KEY channel_app_credential_fk',
-      'db/migrations-mariadb/0006_invited_users.sql: ALTER TABLE oauth_state DROP FOREIGN KEY oauth_state_app_credential_fk',
-      'db/migrations-mariadb/0006_invited_users.sql: DROP TABLE app_credential',
-      // 0006 (ADR 0009 §1): user_insert_guard replaces the single-owner trigger; it is created first.
-      'db/migrations-mariadb/0006_invited_users.sql: DROP TRIGGER IF EXISTS user_first_only',
-    ];
+    const REVIEWED: readonly string[] = [];
     expect(flatHits(DESTRUCTIVE_DDL, runner)).toEqual(REVIEWED);
     expect(hits(/foreign_key_checks|unique_checks|check_constraint_checks/i)).toEqual([]);
     // sql_mode is set in one place, the pool; nothing else may loosen it for a session.
@@ -304,7 +291,7 @@ describe('what the database still enforces', () => {
       { name: 'event_no_delete', tbl: 'event', timing: 'BEFORE', event: 'DELETE' },
       { name: 'event_no_update', tbl: 'event', timing: 'BEFORE', event: 'UPDATE' },
       { name: 'part_guard', tbl: 'part', timing: 'BEFORE', event: 'UPDATE' },
-      { name: 'user_insert_guard', tbl: 'user', timing: 'AFTER', event: 'INSERT' },
+      { name: 'user_first_only', tbl: 'user', timing: 'AFTER', event: 'INSERT' },
     ]);
     // The doctor looks for the same set, on the same tables and events (and at each body:
     // test/unit/migrations.test.ts and test/mariadb/doctor.test.ts).

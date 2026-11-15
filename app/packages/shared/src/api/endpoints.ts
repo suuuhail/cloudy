@@ -6,14 +6,6 @@
  */
 import { z } from 'zod';
 import {
-  createInviteBodySchema,
-  createInviteResponseSchema,
-  listUsersResponseSchema,
-  passwordResetBodySchema,
-  resetLinkResponseSchema,
-  userStorageLimitBodySchema,
-} from './users';
-import {
   createCampaignBodySchema,
   createCampaignResponseSchema,
   listCampaignsResponseSchema,
@@ -80,18 +72,7 @@ export const endpoints = {
   getMe: { method: 'GET', path: '/api/me', response: meResponseSchema, status: 200 },
   patchWorkspace: { method: 'PATCH', path: '/api/workspace', body: workspacePatchSchema, response: workspacePatchResponseSchema, status: 200 },
 
-  // users.ts (the owner only) and the public password reset
-  listUsers: { method: 'GET', path: '/api/users', response: listUsersResponseSchema, status: 200 },
-  createInvite: { method: 'POST', path: '/api/invites', body: createInviteBodySchema, response: createInviteResponseSchema, status: 201 },
-  revokeInvite: { method: 'DELETE', path: '/api/invites/:id', response: null, status: 204 },
-  disableUser: { method: 'POST', path: '/api/users/:id/disable', response: null, status: 204 },
-  enableUser: { method: 'POST', path: '/api/users/:id/enable', response: null, status: 204 },
-  setUserStorageLimit: { method: 'PUT', path: '/api/users/:id/storage-limit', body: userStorageLimitBodySchema, response: null, status: 204 },
-  createResetLink: { method: 'POST', path: '/api/users/:id/reset-link', response: resetLinkResponseSchema, status: 201 },
-  deleteUser: { method: 'DELETE', path: '/api/users/:id', response: null, status: 204 },
-  resetPassword: { method: 'POST', path: '/api/password-reset', body: passwordResetBodySchema, response: null, status: 204, public: true },
-
-  // app-credentials.ts (the owner only)
+  // app-credentials.ts
   listAppCredentials: { method: 'GET', path: '/api/app-credentials', response: listAppCredentialsResponseSchema, status: 200 },
   putAppCredential: { method: 'PUT', path: '/api/app-credentials/:platform', body: putAppCredentialBodySchema, response: putAppCredentialResponseSchema, status: 200 },
   deleteAppCredential: { method: 'DELETE', path: '/api/app-credentials/:platform', response: null, status: 204 },

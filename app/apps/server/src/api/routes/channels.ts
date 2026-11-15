@@ -38,6 +38,7 @@ import type { ChannelRow, JsonObject, RateBucketRow } from '../../db/types';
 import { emitEvent } from '../../events/index';
 import type { Logger } from '../../log';
 import {
+  clientSecretSchema,
   credentialLockPurpose,
   insertCredential,
   readCredential,
@@ -349,16 +350,23 @@ export async function saveConnectedChannel(trx: Trx, deps: Pick<AppDeps, 'vault'
 // Credentials from a request: app access, single-flight refresh, connector contexts
 // ================================================================================================
 
-/**
- * The install's platform app of a channel (ADR 0009 §2), with the secret decrypted on demand. The
- * app is the same for every workspace; a missing app or secret is a problem the user can act on.
- */
-export async function appAccessFor(deps: Pick<AppDeps, 'dbs' | 'vault'>, appCredentialId: string): Promise<AppCredentialAccess> {
-  return appCredentialAccess(deps.dbs.app, deps.vault, appCredentialId, (what) =>
-    what === 'app'
-      ? problems.conflict('The platform app this channel uses is missing. The owner adds it in Settings → Platform apps.', { code: 'needs_app_credential' })
-      : new ConnectorError('permission_missing', 'The platform app has no client secret saved. The owner adds it in Settings → Platform apps.'),
+/** The owner's app credential with the secret decrypted on demand in its own short transaction. */
+export async function appAccessFor(deps: Pick<AppDeps, 'dbs' | 'vault'>, workspaceId: string, appCredentialId: string): Promise<AppCredentialAccess> {
+  const row = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
+    trx.selectFrom('app_credential').select(['id', 'client_id', 'secret_credential_id']).where('workspace_id', '=', workspaceId).where('id', '=', appCredentialId).executeTakeFirst(),
   );
+  if (!row) throw problems.conflict('The platform app credential is missing. Add it in Settings → Platform apps.', { code: 'needs_app_credential' });
+  const secretId = row.secret_credential_id;
+  return {
+    id: row.id,
+    clientId: row.client_id,
+    async getClientSecret() {
+      if (!secretId) throw new ConnectorError('permission_missing', 'The platform app has no client secret saved. Add it in Settings → Platform apps.');
+      const cred = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => readCredential(trx, deps.vault, workspaceId, secretId, clientSecretSchema));
+      if (!cred) throw new ConnectorError('permission_missing', 'The platform app secret is missing. Add it again in Settings → Platform apps.');
+      return cred.secret.clientSecret;
+    },
+  };
 }
 
 async function setHealth(trx: Trx, row: Pick<ChannelRow, 'id' | 'workspace_id' | 'health' | 'connector_id'>, health: ChannelHealth, reason: string | null): Promise<void> {
@@ -429,7 +437,7 @@ export async function refreshChannelCredential(
         return { ok: true, token: { accessToken: cred.secret.accessToken, refreshed: false, expiresAt: cred.expiresAt } };
       }
       const before = await currentChannel();
-      const app = channel.app_credential_id ? await appCredentialAccess(db, deps.vault, channel.app_credential_id) : undefined;
+      const app = channel.app_credential_id ? await appCredentialAccess(db, deps.vault, workspaceId, channel.app_credential_id) : undefined;
       const rctx = createRefreshCtx({
         channel: channelRefFromRow(before ?? channel),
         http: deps.http,
@@ -481,7 +489,7 @@ export async function refreshChannelCredential(
 
 /** A connector Ctx for a request (check / probe). `getAccessToken` refreshes single-flight when needed. */
 export async function routeCtx(deps: AppDeps, channel: ChannelRow, log: Logger): Promise<Ctx> {
-  const app = channel.app_credential_id ? await appAccessFor(deps, channel.app_credential_id) : undefined;
+  const app = channel.app_credential_id ? await appAccessFor(deps, channel.workspace_id, channel.app_credential_id) : undefined;
   // Same rule as the engine (engine/credentials.ts getAccessToken): a channel of a `connect: 'none'`
   // connector (Sandbox) has no credential and gets an empty token; any other channel needs one.
   const noCredential = !channel.credential_id && connectorFor(deps, channel.connector_id).manifest.connect === 'none';
@@ -511,22 +519,18 @@ async function loadChannel(deps: AppDeps, workspaceId: string, id: string): Prom
 // GET /api/connectors
 // ================================================================================================
 
-async function connectorInfos(deps: AppDeps, isOwner: boolean): Promise<ConnectorInfo[]> {
-  // The install's platform apps (ADR 0009 §2): one per platform, the same for every workspace.
-  const apps = await deps.dbs.app.selectFrom('platform_app').select(['platform', 'secret_id']).execute();
+async function connectorInfos(deps: AppDeps, workspaceId: string): Promise<ConnectorInfo[]> {
+  const apps = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) =>
+    trx.selectFrom('app_credential').select(['platform', 'secret_credential_id']).where('workspace_id', '=', workspaceId).execute(),
+  );
   return listConnectors({ sandboxEnabled: deps.config.ENABLE_SANDBOX })
     .map((c) => deps.connectors[c.manifest.id])
     .map((c) => {
       const m = c.manifest;
       const setup = CONNECTOR_SETUP[m.id];
       const issues: ConnectorInfo['setup']['issues'] = [];
-      if (m.appCredential === 'required' && !apps.some((a) => a.platform === m.id && a.secret_id !== null)) {
-        issues.push({
-          code: 'needs_app_credential',
-          message: isOwner
-            ? `Add your ${m.name} app (client ID and secret) in Settings → Platform apps.`
-            : `${m.name} is not set up on this Cloudy yet. Ask the owner to add the ${m.name} app.`,
-        });
+      if (m.appCredential === 'required' && !apps.some((a) => a.platform === m.id && a.secret_credential_id !== null)) {
+        issues.push({ code: 'needs_app_credential', message: `Add your ${m.name} app (client ID and secret) in Settings → Platform apps.` });
       }
       if (setup.mediaPublicUrl && !deps.config.MEDIA_PUBLIC_URL) {
         issues.push({ code: 'needs_media_public_url', message: `${m.name} downloads media from a public link. Set MEDIA_PUBLIC_URL (see docs/guides/public-media-tunnel.md).` });
@@ -558,7 +562,7 @@ async function connectorInfos(deps: AppDeps, isOwner: boolean): Promise<Connecto
 export function channelRoutes(deps: AppDeps): Hono<AppEnv> {
   const r = new Hono<AppEnv>();
 
-  r.get('/api/connectors', async (c) => respond(c, listConnectorsResponseSchema, { items: await connectorInfos(deps, c.var.isOwner) }));
+  r.get('/api/connectors', async (c) => respond(c, listConnectorsResponseSchema, { items: await connectorInfos(deps, c.var.workspaceId) }));
 
   r.get('/api/channels', async (c) => {
     // Channels of connectors that are not offered (the Sandbox when ENABLE_SANDBOX is off) are hidden.

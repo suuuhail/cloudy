@@ -10,8 +10,6 @@
  *
  * - the owner of workspace A asks for, changes and deletes things by the ids of workspace B, and
  *   gets "not found" or an empty list every time;
- * - the platform apps belong to the install (ADR 0009 §2): the owner sees the one app, and cannot
- *   remove it while a channel of workspace B uses it;
  * - afterwards every row of workspace B is exactly as it was;
  * - and no statement any of those requests made was without its workspace condition (the check
  *   on `dbs.app`, see ../helpers/workspace-filter.ts).
@@ -24,7 +22,6 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { oauthStateAad } from '../../src/api/routes/connect';
 import { createOAuthState } from '../../src/connectors/oauth-state';
 import { toJson } from '../../src/db/index';
-import { sealClientSecret } from '../../src/connectors/platform-apps';
 import { insertCredential } from '../../src/vault/credentials';
 import { toCredentialColumns } from '../../src/vault/index';
 import { useTestDatabase } from '../helpers/db';
@@ -37,7 +34,8 @@ let cookie = '';
 let wsA = '';
 let wsB = '';
 let userB = '';
-let appId = '';
+let appB = '';
+let appSecretB = '';
 let channelB = '';
 let tokenB = '';
 let notificationB = '';
@@ -52,8 +50,7 @@ async function snapshotB() {
   const o = tdb().dbs.owner;
   return {
     channels: await o.selectFrom('channel').select(['id', 'display_name', 'health', 'health_reason', 'deleted_at', 'credential_id', 'app_credential_id', 'settings']).where('workspace_id', '=', wsB).orderBy('id').execute(),
-    // The install's app, which B's channel uses: unchanged by anything A does here.
-    apps: await o.selectFrom('platform_app').select(['id', 'platform', 'client_id', 'secret_id', 'secret_ciphertext', 'label']).orderBy('id').execute(),
+    apps: await o.selectFrom('app_credential').select(['id', 'platform', 'client_id', 'secret_credential_id', 'label']).where('workspace_id', '=', wsB).orderBy('id').execute(),
     credentials: await o.selectFrom('credential').select(['id', 'version', 'ciphertext', 'last_refresh_error', 'expires_at']).where('workspace_id', '=', wsB).orderBy('id').execute(),
     states: await o.selectFrom('oauth_state').select(['id', 'state_hash']).where('workspace_id', '=', wsB).orderBy('id').execute(),
     notifications: await o.selectFrom('notification').select(['id', 'read_at']).where('workspace_id', '=', wsB).orderBy('id').execute(),
@@ -68,15 +65,14 @@ beforeAll(async () => {
   cookie = await signUp(ta, { email: 'owner-a@example.com' });
   wsA = ((await (await get('/api/me')).json()) as { workspace: { id: string } }).workspace.id;
 
-  // The install's YouTube app (ADR 0009 §2): the owner's, used by every workspace's channels.
-  appId = randomUUID();
-  await o.insertInto('platform_app').values({ id: appId, platform: 'youtube', client_id: 'install-client-id', label: 'Install app', ...sealClientSecret(ta.deps.vault, 'install-client-secret') }).execute();
-
-  // Workspace B, written by the test's own handle: an invited user with a channel connected
-  // through the install's app, its token, a sign-in that is under way, and an unread notification.
+  // Workspace B, written by the test's own handle: a second user with a platform app, a
+  // connected channel with a token, a sign-in that is under way, and an unread notification.
   wsB = await createWorkspace(o, { name: 'B' });
   userB = await createUser(o, { email: 'owner-b@example.com' });
   await addMember(o, wsB, userB);
+  appSecretB = await insertCredential(o, ta.deps.vault, { workspaceId: wsB, ownerKind: 'app', ownerId: null, kind: 'client_secret', secret: { clientSecret: 'b-client-secret' } });
+  appB = randomUUID();
+  await o.insertInto('app_credential').values({ id: appB, workspace_id: wsB, platform: 'youtube', mode: 'byo', client_id: 'b-client-id', secret_credential_id: appSecretB, label: 'B app' }).execute();
   channelB = randomUUID();
   tokenB = await insertCredential(o, ta.deps.vault, {
     workspaceId: wsB,
@@ -88,7 +84,7 @@ beforeAll(async () => {
   });
   await o
     .insertInto('channel')
-    .values({ id: channelB, workspace_id: wsB, connector_id: 'youtube', external_id: 'UC-b', display_name: 'B channel', app_credential_id: appId, credential_id: tokenB, capabilities: toJson({}), settings: toJson({ privacy: 'private' }) })
+    .values({ id: channelB, workspace_id: wsB, connector_id: 'youtube', external_id: 'UC-b', display_name: 'B channel', app_credential_id: appB, credential_id: tokenB, capabilities: toJson({}), settings: toJson({ privacy: 'private' }) })
     .execute();
   const sessionB = randomBytes(16).toString('hex');
   await o.insertInto('session').values({ id: sessionB, expiresAt: new Date(Date.now() + 3600_000), token: randomBytes(24).toString('hex'), updatedAt: new Date(), ipAddress: null, userAgent: null, userId: userB }).execute();
@@ -104,7 +100,7 @@ beforeAll(async () => {
       state_hash: s.stateHash,
       session_id: sessionB,
       user_id: userB,
-      app_credential_id: appId,
+      app_credential_id: appB,
       reconnect_channel_id: null,
       redirect_uri: 'http://localhost:5173/api/connect/youtube/callback',
       ...toCredentialColumns(ta.deps.vault.sealJson({ codeVerifier: 'v'.repeat(43) }, { aad: oauthStateAad(stateRowB) })),
@@ -123,23 +119,19 @@ describe('one workspace cannot reach another through the API', () => {
     const before = await snapshotB();
     expect(before.channels).toHaveLength(1);
     expect(before.apps).toHaveLength(1);
-    expect(before.credentials).toHaveLength(1);
+    expect(before.credentials).toHaveLength(2);
     expect(before.states).toHaveLength(1);
     expect(before.notifications).toEqual([{ id: notificationB, read_at: null }]);
     t.workspaceFilter.reset();
 
     // Lists show only the caller's own rows (workspace A has none yet).
     expect(((await (await get('/api/channels')).json()) as { items: unknown[] }).items).toEqual([]);
+    expect(((await (await get('/api/app-credentials')).json()) as { items: unknown[] }).items).toEqual([]);
+    const connectors = (await (await get('/api/connectors')).json()) as { items: { id: string; setup: { issues: { code: string }[] } }[] };
+    // B has a YouTube app; A is still told it needs one.
+    expect(connectors.items.find((k) => k.id === 'youtube')?.setup.issues.map((i) => i.code)).toContain('needs_app_credential');
     const feed = (await (await get('/api/notifications')).json()) as { items: unknown[]; unreadCount: number };
     expect(feed).toEqual({ items: [], unreadCount: 0 });
-
-    // The platform apps belong to the install: the owner sees the one app (never its secret), and
-    // YouTube counts as set up for everyone.
-    const apps = await (await get('/api/app-credentials')).text();
-    expect(apps).not.toContain('install-client-secret');
-    expect(JSON.parse(apps)).toMatchObject({ items: [{ id: appId, platform: 'youtube', clientId: 'install-client-id', hasSecret: true }] });
-    const connectors = (await (await get('/api/connectors')).json()) as { items: { id: string; setup: { issues: { code: string }[] } }[] };
-    expect(connectors.items.find((k) => k.id === 'youtube')?.setup.issues.map((i) => i.code)).not.toContain('needs_app_credential');
 
     // A channel id of the other workspace is "not found" on every route that takes one.
     for (const [method, path] of [
@@ -153,10 +145,19 @@ describe('one workspace cannot reach another through the API', () => {
     expect((await get(`/api/deliveries?channelId=${channelB}`)).status).toBe(200);
     expect(((await (await get(`/api/deliveries?channelId=${channelB}`)).json()) as { items: unknown[] }).items).toEqual([]);
 
-    // The app cannot go while a channel of any workspace uses it: B's does.
-    const del = await send('DELETE', '/api/app-credentials/youtube');
-    expect(del.status).toBe(409);
-    expect(((await del.json()) as { code: string }).code).toBe('app_credential_in_use');
+    // The platform app is found by platform name: A has none, so there is nothing to delete, and
+    // starting a sign-in says so instead of using B's app.
+    expect((await send('DELETE', '/api/app-credentials/youtube')).status).toBe(404);
+    const noApp = await get('/api/connect/youtube/start');
+    expect(new URL(noApp.headers.get('location') ?? '').searchParams.get('error')).toBe('needs_app_credential');
+
+    // Saving A's own app creates A's row and leaves B's as it is.
+    const put = await send('PUT', '/api/app-credentials/youtube', { clientId: 'a-client-id', clientSecret: 'a-client-secret' });
+    expect(put.status).toBe(200);
+    const appsA = await t.dbs.owner.selectFrom('app_credential').select(['id', 'client_id']).where('workspace_id', '=', wsA).execute();
+    expect(appsA).toHaveLength(1);
+    expect(appsA[0]?.client_id).toBe('a-client-id');
+    expect(appsA[0]?.id).not.toBe(appB);
 
     // Reconnecting a channel of the other workspace: "that channel no longer exists", no state row written.
     const reconnect = await get(`/api/connect/youtube/start?reconnectChannelId=${channelB}`);
@@ -173,6 +174,10 @@ describe('one workspace cannot reach another through the API', () => {
     // Marking notifications read, all of them or by B's id, touches none of B's.
     expect(await (await send('POST', '/api/notifications/read', { all: true })).json()).toEqual({ updated: 0 });
     expect(await (await send('POST', '/api/notifications/read', { ids: [notificationB] })).json()).toEqual({ updated: 0 });
+
+    // Removing A's own app again takes A's secret with it, and only A's.
+    expect((await send('DELETE', '/api/app-credentials/youtube')).status).toBe(204);
+    expect(await t.dbs.owner.selectFrom('credential').select('id').where('workspace_id', '=', wsA).execute()).toEqual([]);
 
     expect(await snapshotB()).toEqual(before);
     expect(t.workspaceFilter.violations).toEqual([]);

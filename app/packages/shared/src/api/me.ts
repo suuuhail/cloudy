@@ -28,10 +28,6 @@ export const meResponseSchema = z.object({
   user: userSchema,
   workspace: workspaceSchema,
   role: z.enum(MEMBER_ROLES),
-  /** The install's owner (ADR 0009): sees the Users page and Settings → Platform apps. */
-  isOwner: z.boolean(),
-  /** Media kept in Cloudy against the workspace's cap (null: no cap). */
-  storage: z.object({ usedBytes: z.number(), limitMb: z.number().int().nullable() }),
 });
 export type MeResponse = z.infer<typeof meResponseSchema>;
 

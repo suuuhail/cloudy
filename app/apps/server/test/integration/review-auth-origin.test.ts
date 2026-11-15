@@ -25,12 +25,12 @@ describe('signup, cookies and Origin (first-run.md §11)', () => {
     expect(session).toMatch(/;\s*SameSite=Lax/i);
   });
 
-  it('a second signup without an invite, through path variants, never creates a second user', async () => {
+  it('a second signup through path variants never creates a second user', async () => {
     for (const path of ['/api/auth/sign-up/email', '/api/auth/sign-up/email/', '/api/auth/sign-up/email?x=1']) {
       const res = await ta.app.request(path, jsonInit(ta.deps, 'POST', { name: 'Second', email: `second${path.length}@example.com`, password: 'password12345' }));
       // The exact path gets the 403 problem; Better Auth does not route the trailing-slash variant (404).
       expect([403, 404], path).toContain(res.status);
-      if (res.status === 403) expect(await res.text(), path).toContain('"code":"invite_required"');
+      if (res.status === 403) expect(await res.text(), path).toContain('this install already has an owner');
     }
     const users = await tdb().dbs.owner.selectFrom('user').select('id').execute();
     expect(users).toHaveLength(1);

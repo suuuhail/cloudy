@@ -260,52 +260,17 @@ function SystemSection() {
   );
 }
 
-/**
- * Settings (ui.md §3.7): workspace, platform apps, media publishing, system doctor. The platform
- * apps and the install's checks are the owner's (ADR 0009); everyone else sees their workspace and
- * their storage.
- */
+/** Settings (ui.md §3.7): workspace, platform apps, media publishing, system doctor. */
 export function SettingsScreen() {
-  const me = useMe();
   return (
     <div className="mx-auto max-w-5xl space-y-5">
       <PageHeader eyebrow="Control room" title="Settings" />
       <WorkspaceSection />
-      {me.isOwner ? (
-        <>
-          <PlatformAppsSection />
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <MediaSection />
-            <SystemSection />
-          </div>
-        </>
-      ) : (
-        <StorageSection />
-      )}
+      <PlatformAppsSection />
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <MediaSection />
+        <SystemSection />
+      </div>
     </div>
-  );
-}
-
-/** An invited user's own storage against the cap the owner set (ADR 0009 §3). */
-function StorageSection() {
-  const { storage } = useMe();
-  const MB = 1024 * 1024;
-  const fmt = (b: number) => (b >= 1024 * MB ? `${(b / (1024 * MB)).toFixed(1)} GB` : `${Math.ceil(b / MB)} MB`);
-  const pct = storage.limitMb ? Math.min(100, (storage.usedBytes / (storage.limitMb * MB)) * 100) : storage.limitMb === 0 ? 100 : 0;
-  return (
-    <GlassPanel as="section" aria-labelledby="storage-title">
-      <PanelTitle icon={<CloudCog size={16} strokeWidth={2} className="text-tone-cyan" aria-hidden="true" />}>
-        <span id="storage-title">Storage</span>
-      </PanelTitle>
-      <p className="text-sm text-ink-2">
-        <span className="font-bold text-ink">{fmt(storage.usedBytes)}</span>
-        {storage.limitMb === null ? ' of media kept in Cloudy.' : ` of ${fmt(storage.limitMb * MB)} used by your uploads and their fixed copies. Delete media you no longer need, or ask the owner for more space.`}
-      </p>
-      {storage.limitMb !== null ? (
-        <div className="mt-3 h-2 w-full overflow-hidden rounded-pill bg-slate-200/80" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label="Storage used">
-          <div className={cn('h-full rounded-pill', pct >= 90 ? 'bg-tone-rose' : pct >= 70 ? 'bg-tone-amber' : 'bg-tone-emerald')} style={{ width: `${pct}%` }} />
-        </div>
-      ) : null}
-    </GlassPanel>
   );
 }

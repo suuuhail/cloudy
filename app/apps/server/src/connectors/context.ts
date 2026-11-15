@@ -9,16 +9,16 @@
  *     config: connectorRuntimeConfig(deps.config),
  *     getAccessToken: () => engineRefresh.freshToken(row.credential_id),   // single-flight refresh (engine)
  *     media: deps.media.helpersFor(row.workspace_id),
- *     app: row.app_credential_id ? await appCredentialAccess(db, vault, row.app_credential_id) : undefined,
+ *     app: row.app_credential_id ? await appCredentialAccess(db, vault, row.workspace_id, row.app_credential_id) : undefined,
  *   });
- *
- * A channel's app is the install's platform app (ADR 0009 §2, ./platform-apps.ts), the same for
- * every workspace.
  */
 import { CONNECTOR_IDS, type ConnectorId } from '@cloudclipp/shared';
 import type { Config } from '../config/index';
+import type { Queryable } from '../db/index';
 import type { ChannelRow } from '../db/types';
 import type { Logger } from '../log';
+import { clientSecretSchema, readCredential } from '../vault/credentials';
+import type { Vault } from '../vault/index';
 import type { HttpClient } from './http';
 import { sandboxBaseUrl } from './sandbox/api';
 import type { AppCredentialAccess, ChannelRef, ConnectCtx, ConnectorRuntimeConfig, Ctx, MediaHelpers, PreparedRef, RefreshCtx } from './sdk';
@@ -45,8 +45,27 @@ export function channelRefFromRow(row: Pick<ChannelRow, 'id' | 'workspace_id' | 
   };
 }
 
-/** Platform app access with the client secret decrypted only when asked for (./platform-apps.ts). */
-export { appCredentialAccess } from './platform-apps';
+/** Owner app access with the client secret decrypted only when asked for. */
+export async function appCredentialAccess(db: Queryable, vault: Vault, workspaceId: string, appCredentialId: string): Promise<AppCredentialAccess> {
+  const row = await db
+    .selectFrom('app_credential')
+    .select(['id', 'client_id', 'secret_credential_id'])
+    .where('id', '=', appCredentialId)
+    .where('workspace_id', '=', workspaceId)
+    .executeTakeFirst();
+  if (!row) throw new Error(`app credential ${appCredentialId} not found`);
+  const secretId = row.secret_credential_id;
+  return {
+    id: row.id,
+    clientId: row.client_id,
+    async getClientSecret() {
+      if (!secretId) throw new Error('the app credential has no client secret saved');
+      const cred = await readCredential(db, vault, workspaceId, secretId, clientSecretSchema);
+      if (!cred) throw new Error('the app credential secret is missing');
+      return cred.secret.clientSecret;
+    },
+  };
+}
 
 interface BaseCtxInput {
   http: HttpClient;

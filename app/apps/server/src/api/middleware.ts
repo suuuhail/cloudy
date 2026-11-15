@@ -1,7 +1,6 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import type { Context, MiddlewareHandler } from 'hono';
-import { userAccess } from '../auth/users';
-import { ensureUserWorkspace, findMembership } from '../auth/workspace';
+import type { MiddlewareHandler } from 'hono';
+import { ensureOwnerWorkspace, findMembership } from '../auth/workspace';
 import { problems } from './problem';
 import type { AppDeps, AppEnv } from './types';
 
@@ -146,43 +145,28 @@ export function authAllowList(deps: Pick<AppDeps, 'config'>): MiddlewareHandler<
 }
 
 /** Paths under /api that need no session. */
-export const PUBLIC_API_PATHS: readonly (string | RegExp)[] = ['/api/health', '/api/healthz', '/api/install', '/api/password-reset', /^\/api\/auth(\/|$)/];
+export const PUBLIC_API_PATHS: readonly (string | RegExp)[] = ['/api/health', '/api/healthz', '/api/install', /^\/api\/auth(\/|$)/];
 
 export function isPublicApiPath(path: string): boolean {
   return PUBLIC_API_PATHS.some((p) => (typeof p === 'string' ? p === path : p.test(path)));
 }
 
 /**
- * Resolves the Better Auth session and the user's own workspace; sets `user`, `sessionId`,
- * `workspaceId`, `role` and `isOwner`. 401 problem when not signed in, or when the owner has
- * disabled the user (their sessions are ended when that happens; this covers one still in use).
+ * Resolves the Better Auth session and the owner's workspace; sets `user`, `sessionId`,
+ * `workspaceId`, `role`. 401 problem when not signed in.
  */
-export function requireSession(deps: Pick<AppDeps, 'auth' | 'dbs' | 'config'>): MiddlewareHandler<AppEnv> {
+export function requireSession(deps: Pick<AppDeps, 'auth' | 'dbs'>): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const session = await deps.auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) throw problems.unauthorized();
     const { user } = session;
-    const access = await userAccess(deps.dbs.app, user.id);
-    if (access.disabled) {
-      await deps.dbs.app.deleteFrom('session').where('userId', '=', user.id).execute();
-      throw problems.unauthorized();
-    }
     let membership = await findMembership(deps.dbs.app, user.id);
-    // Fallback for a failed after-signup bootstrap.
-    membership ??= await ensureUserWorkspace(deps.dbs.app, { id: user.id, name: user.name }, 'UTC', { defaultStorageLimitMb: deps.config.USER_STORAGE_LIMIT_MB });
+    // Fallback for a failed after-signup bootstrap (M1: the only user is the owner).
+    membership ??= await ensureOwnerWorkspace(deps.dbs.app, { id: user.id, name: user.name }, 'UTC');
     c.set('user', { id: user.id, email: user.email, name: user.name, image: user.image ?? null });
     c.set('sessionId', session.session.id);
     c.set('workspaceId', membership.workspaceId);
     c.set('role', membership.role);
-    c.set('isOwner', access.isOwner);
     await next();
   };
-}
-
-/**
- * For routes that only the install's owner may use (ADR 0009): the Users page and the platform
- * apps. Anyone else gets the same 404 as for an endpoint that does not exist.
- */
-export function requireOwner(c: Context<AppEnv>): void {
-  if (!c.var.isOwner) throw problems.notFound('Endpoint');
 }

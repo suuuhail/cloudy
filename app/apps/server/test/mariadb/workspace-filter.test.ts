@@ -787,7 +787,7 @@ describe('the allow-list and the switch', () => {
       expect(e.message).toContain('not listed with these tables in test/helpers/cross-workspace-allowed.ts');
     });
     // A listed reason with other tables than the listed ones is refused too.
-    await acrossWorkspaces({ reason: 'users page: finds the workspace of each user, by their user ids', tables: ['member', 'credential'] }, async () => {
+    await acrossWorkspaces({ reason: 'doctor on the command line: counts the YouTube app credentials of the whole install (one owner)', tables: ['app_credential', 'credential'] }, async () => {
       await refused(db.selectFrom('credential').select('id'), 'credential');
     });
     workspaceFilter.reset();

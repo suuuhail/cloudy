@@ -1,6 +1,6 @@
 # 0004: A single owner with many channels
 
-- Status: Accepted. [ADR 0009](0009-invited-users.md) (proposed 2026-11-15) replaces it once the owner accepts it.
+- Status: Accepted
 - Date: 2026-11-12
 - Deciders: owner. Drafted with Claude for the owner's review.
 

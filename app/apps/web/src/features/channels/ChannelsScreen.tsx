@@ -14,7 +14,7 @@ import { connectorUi, oauthStartUrl } from '../../lib/connector-ui';
 import { riseIn, stagger } from '../../lib/motion';
 import { channelsQuery, qk } from '../../lib/queries';
 import type { ChannelsSearch } from '../../lib/search';
-import { useMe, useTimeZone } from '../../lib/session';
+import { useTimeZone } from '../../lib/session';
 import { HEALTH_LOOK, toneColor } from '../../lib/states';
 import { formatCountdown, formatDateTime } from '../../lib/time';
 import { useNow } from '../../lib/use-now';
@@ -181,9 +181,7 @@ const CONNECT_ERROR_TEXT: Readonly<Record<string, string>> = {
   connect_failed: 'Connecting the channel failed. Check the server log and try again.',
 };
 
-export function connectErrorText(code: string | undefined, opts: { isOwner?: boolean } = {}): string {
-  // Only the owner adds platform apps (ADR 0009 §2); anyone else has to ask them.
-  if (code === 'needs_app_credential' && opts.isOwner === false) return 'This platform is not set up on this Cloudy yet. Ask the owner to add its app, then connect again.';
+export function connectErrorText(code: string | undefined): string {
   if (code && Object.hasOwn(CONNECT_ERROR_TEXT, code)) return CONNECT_ERROR_TEXT[code] as string;
   const safe = code && /^[a-z0-9_]{1,40}$/.test(code) ? ` (${code})` : '';
   return `Connecting the channel failed${safe}. Try again, or check the server log.`;
@@ -192,7 +190,6 @@ export function connectErrorText(code: string | undefined, opts: { isOwner?: boo
 /** Channels (ui.md §3.6): channel cards plus the connect wizard. */
 export function ChannelsScreen({ search }: { search: ChannelsSearch }) {
   const channels = useSuspenseQuery(channelsQuery).data.items;
-  const { isOwner } = useMe();
   const navigate = useNavigate();
   const toast = useToast();
   const qc = useQueryClient();
@@ -213,10 +210,10 @@ export function ChannelsScreen({ search }: { search: ChannelsSearch }) {
     } else {
       // Only our own codes are trusted from the URL; free-form text in it is ignored (a crafted link
       // must not show attacker-chosen words inside the app).
-      toast.error('Connection failed', connectErrorText(search.error, { isOwner }));
+      toast.error('Connection failed', connectErrorText(search.error));
     }
     void navigate({ to: '/channels', search: {}, replace: true });
-  }, [search, navigate, toast, qc, isOwner]);
+  }, [search, navigate, toast, qc]);
 
   const reconnect = (c: Channel) => {
     if (isOAuthConnect(PLATFORMS[c.connectorId].connect)) {
@@ -262,9 +259,7 @@ export function ChannelsScreen({ search }: { search: ChannelsSearch }) {
               </Button>
             }
           >
-            {isOwner
-              ? 'Connect Instagram with a token, YouTube with your own Google app, LinkedIn with your own LinkedIn app, or try a Sandbox channel first.'
-              : 'Connect your YouTube, Instagram or LinkedIn account. You sign in to your own account; the apps belong to the owner of this Cloudy.'}
+            Connect Instagram with a token, YouTube with your own Google app, LinkedIn with your own LinkedIn app, or try a Sandbox channel first.
           </EmptyState>
         </GlassPanel>
       ) : (

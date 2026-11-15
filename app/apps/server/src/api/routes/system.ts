@@ -5,17 +5,17 @@
  * GET /api/healthz  deep health (public): fails (503) if the dispatcher has not ticked for 30 s (on
  *                   Hostinger: if the cron publisher's heartbeat is older than 90 s), any
  *                   delivery has been due and unclaimed for more than 60 s, or the database is down
- * GET /api/doctor   the `npm run doctor` checks (signed in, the owner only)
+ * GET /api/doctor   the `npm run doctor` checks (signed in)
  * GET /api/install  { hasOwner } so the auth screen shows sign-up only on a fresh install (public)
  */
 import { Hono } from 'hono';
 import { sql } from 'kysely';
 import { doctorResponseSchema, healthResponseSchema, healthzResponseSchema, installStatusResponseSchema, type HealthzResponse } from '@cloudclipp/shared';
 import { hasAnyUser } from '../../auth/workspace';
+import { withWorkspaceOn } from '../../db/index';
 import { runDoctor } from '../../cli/doctor';
 import { getEngineHealth, unclaimedDueCount } from '../../engine/index';
 import { PUBLISHER_HEARTBEAT, readHeartbeat } from '../../runtime/heartbeat';
-import { requireOwner } from '../middleware';
 import { respond } from '../validate';
 import type { AppDeps, AppEnv } from '../types';
 
@@ -100,12 +100,19 @@ export function systemRoutes(deps: AppDeps): Hono<AppEnv> {
   });
 
   r.get('/api/doctor', async (c) => {
-    // The install's checks are the owner's business (ADR 0009): for anyone else this route does
-    // not exist. Runs on the app's own pool like every request handler. When a second, restricted
-    // login is configured (APP_DATABASE_URL) the doctor opens the owning login itself for its
-    // schema checks.
-    requireOwner(c);
-    const res = await runDoctor({ config: deps.config, db: deps.dbs.app });
+    // Runs on the app's own pool like every request handler; the app-credential count is read
+    // inside the owner's workspace. When a second, restricted login is configured
+    // (APP_DATABASE_URL) the doctor opens the owning login itself for its schema checks.
+    const workspaceId = c.var.workspaceId;
+    const res = await runDoctor({
+      config: deps.config,
+      db: deps.dbs.app,
+      countYoutubeApps: () =>
+        withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+          const r = await trx.selectFrom('app_credential').select((eb) => eb.fn.countAll<number>().as('n')).where('workspace_id', '=', workspaceId).where('platform', '=', 'youtube').executeTakeFirst();
+          return Number(r?.n ?? 0);
+        }),
+    });
     return respond(c, doctorResponseSchema, res);
   });
 

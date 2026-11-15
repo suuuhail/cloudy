@@ -107,7 +107,7 @@ async function refreshUnderLock(core: EngineCore, channel: ChannelRow, connector
   if (opts.expectedVersion !== undefined && cred.version !== opts.expectedVersion) {
     return { ok: true, token: { accessToken: cred.secret.accessToken, version: cred.version, expiresAt: cred.expiresAt } };
   }
-  const app = channel.app_credential_id ? await appCredentialAccess(db, vault, channel.app_credential_id) : undefined;
+  const app = channel.app_credential_id ? await appCredentialAccess(db, vault, channel.workspace_id, channel.app_credential_id) : undefined;
   const ctx = createRefreshCtx({
     channel: channelRefFromRow(channel),
     http: core.deps.http,
