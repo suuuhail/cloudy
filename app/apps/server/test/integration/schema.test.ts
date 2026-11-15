@@ -1,6 +1,6 @@
 /**
  * Schema guarantees, through the app's own pool and types: composite foreign keys, the attempt
- * ledger rules (engine.md §8 I1-I6, I10), the append-only logs, the single owner (ADR 0004), and
+ * ledger rules (engine.md §8 I1-I6, I10), the append-only logs, who may become a user (ADR 0009), and
  * the columns the database computes. On Postgres some of these were role privileges or row-level
  * security; on MariaDB they are triggers, keys and constraints, and each refusal is recognised by
  * its error number (src/db/errors.ts).
@@ -227,8 +227,8 @@ describe('append-only logs', () => {
   });
 });
 
-describe('single owner (ADR 0004)', () => {
-  it('refuses a second user unless the test override is set, and the override does not stay switched on', async () => {
+describe('the owner and invited users (ADR 0009)', () => {
+  it('refuses a second user without an invite unless the test override is set, and the override does not stay switched on', async () => {
     const { dbs } = tdb();
     const plain = () =>
       dbs.app
@@ -241,7 +241,7 @@ describe('single owner (ADR 0004)', () => {
     expect(slot[0]?.slot).toBe(1);
 
     const second = await refused(plain());
-    expect(second.message).toMatch(/already has an owner/);
+    expect(second.message).toMatch(/needs an invite/);
     expect(isSignal(second)).toBe(true);
 
     // The test helper adds a user past the rule, on one connection, for one insert.
@@ -251,8 +251,64 @@ describe('single owner (ADR 0004)', () => {
     expect(user.createdAt).toBeInstanceOf(Date);
     // Every pooled connection still enforces the rule afterwards.
     const after = await Promise.all(Array.from({ length: 8 }, () => refused(plain())));
-    for (const err of after) expect(err.message).toMatch(/already has an owner/);
+    for (const err of after) expect(err.message).toMatch(/needs an invite/);
     expect(await dbs.owner.selectFrom('install_owner').select('slot').execute()).toHaveLength(1);
+  });
+
+  it('accepts a new user only with an open invite claimed for that email, and records the use', async () => {
+    const { dbs } = tdb();
+    // The owner (another test of this file may have made one already).
+    await dbs.app
+      .insertInto('user')
+      .values({ id: randomUUID().replace(/-/g, ''), name: 'owner', email: `${randomUUID()}@example.com`, emailVerified: false, image: null })
+      .execute()
+      .catch(() => undefined);
+    const ownerRow = await dbs.owner.selectFrom('install_owner').select('user_id').executeTakeFirstOrThrow();
+    const now = Date.now();
+    const invite = async (o: { claimEmail: string | null; claimedAgoMs?: number; expiresInMs?: number; revoked?: boolean; used?: boolean }) => {
+      const row = await dbs.owner
+        .insertInto('invite')
+        .values({
+          code_hash: randomUUID().replace(/-/g, '').repeat(2),
+          created_by: ownerRow.user_id,
+          expires_at: new Date(now + (o.expiresInMs ?? 7 * 86_400_000)),
+          claimed_at: o.claimEmail === null ? null : new Date(now - (o.claimedAgoMs ?? 1000)),
+          claim_email: o.claimEmail,
+          used_at: o.used ? new Date(now - 1000) : null,
+          revoked_at: o.revoked ? new Date(now - 1000) : null,
+        })
+        .returning('id')
+        .executeTakeFirstOrThrow();
+      return row.id;
+    };
+    const insert = (email: string) =>
+      dbs.app.insertInto('user').values({ id: randomUUID().replace(/-/g, ''), name: 'guest', email, emailVerified: false, image: null }).execute();
+
+    // Not one of these lets an account in: unclaimed, claimed for another email, claimed too long
+    // ago, expired, revoked, already used.
+    const email = `${randomUUID()}@example.com`;
+    await invite({ claimEmail: null });
+    await invite({ claimEmail: `${randomUUID()}@example.com` });
+    await invite({ claimEmail: email, claimedAgoMs: 11 * 60_000 });
+    await invite({ claimEmail: email, expiresInMs: -1000 });
+    await invite({ claimEmail: email, revoked: true });
+    await invite({ claimEmail: email, used: true });
+    const err = await refused(insert(email));
+    expect(isSignal(err)).toBe(true);
+    expect(err.message).toMatch(/needs an invite/);
+
+    // An open invite claimed for this email a moment ago: the account is created and the invite used.
+    const good = await invite({ claimEmail: email });
+    await insert(email);
+    const user = await dbs.owner.selectFrom('user').select('id').where('email', '=', email).executeTakeFirstOrThrow();
+    const used = await dbs.owner.selectFrom('invite').select(['used_at', 'used_by']).where('id', '=', good).executeTakeFirstOrThrow();
+    expect(used.used_by).toBe(user.id);
+    expect(used.used_at).toBeInstanceOf(Date);
+    // The owner did not change, and the used invite cannot let in another account with this email.
+    expect((await dbs.owner.selectFrom('install_owner').select('user_id').executeTakeFirstOrThrow()).user_id).toBe(ownerRow.user_id);
+    await dbs.owner.deleteFrom('user').where('id', '=', user.id).execute();
+    const again = await refused(insert(email));
+    expect(again.message).toMatch(/needs an invite/);
   });
 });
 
@@ -552,7 +608,7 @@ describe('the ledger rules, case by case (finding TEST-1)', () => {
     }
   });
 
-  it('the single-owner override is switched on by the value on, and by nothing else', async () => {
+  it('the additional-users override is switched on by the value on, and by nothing else', async () => {
     const { dbs } = tdb();
     // Make sure the install has its owner (another test of this file may have made one already).
     await dbs.app
@@ -568,7 +624,7 @@ describe('the ledger rules, case by case (finding TEST-1)', () => {
         await conn.run('SET @cloudy_allow_additional_users = ?', [value]);
         const err = await refused(insert(conn));
         expect(isSignal(err), `${String(value)}: ${err.message}`).toBe(true);
-        expect(err.message).toMatch(/already has an owner/);
+        expect(err.message).toMatch(/needs an invite/);
       } finally {
         await conn.close();
       }

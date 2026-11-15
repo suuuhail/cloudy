@@ -23,7 +23,7 @@ describe('YouTube refresh through the API', () => {
     const ws = me.workspace.id;
     const put = await ta.app.request('/api/app-credentials/youtube', jsonInit(ta.deps, 'PUT', { clientId: 'cid.apps.googleusercontent.com', clientSecret: 'GOCSPX-review' }, cookie));
     expect(put.status).toBe(200);
-    const app = await t.dbs.owner.selectFrom('app_credential').select('id').where('workspace_id', '=', ws).executeTakeFirstOrThrow();
+    const app = await t.dbs.owner.selectFrom('platform_app').select('id').where('platform', '=', 'youtube').executeTakeFirstOrThrow();
     const credId = await insertCredential(t.dbs.owner, ta.deps.vault, {
       workspaceId: ws,
       ownerKind: 'channel',

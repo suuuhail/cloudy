@@ -80,8 +80,14 @@ export const SESSION_LOCK_WAIT_SECONDS = 10;
 /**
  * Run on every connection before its first use. The isolation level has its own statement
  * because the variable was renamed in MariaDB 11.1; this form works on every version.
+ *
+ * SET NAMES repeats what the driver's `charset: 'UTF8MB4_BIN'` asks for in the handshake.
+ * Hostinger's server ignores the handshake's collation and starts every connection on its own
+ * default (utf8mb4_unicode_ci, seen by the doctor on 2026-11-15), so literals and parameters
+ * compared with each other would not be exact. A statement after connecting always takes effect.
  */
 export const SESSION_SETUP: readonly string[] = [
+  'SET NAMES utf8mb4 COLLATE utf8mb4_bin',
   `SET SESSION time_zone = '+00:00', SESSION sql_mode = '${SESSION_SQL_MODE}', SESSION innodb_lock_wait_timeout = ${SESSION_LOCK_WAIT_SECONDS}`,
   'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED',
 ];

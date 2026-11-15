@@ -39,7 +39,7 @@ describe('doctor: database checks', () => {
     expect(checks.db?.detail).toContain(`@127.0.0.1:`);
     expect(checks.db?.detail).toContain(`/${t.name}`);
     expect(JSON.stringify(res)).not.toContain(decodeURIComponent(new URL(t.url).password));
-    expect(checks.migrations?.detail).toBe('5 applied');
+    expect(checks.migrations?.detail).toBe('6 applied');
     expect(checks.db_session?.detail).toMatch(/UTC, READ COMMITTED, strict sql_mode, 10 s lock wait; the server closes idle connections after 20 s/);
     expect(checks.db_guards?.detail).toBe(`${REQUIRED_TRIGGERS.length} triggers present and unchanged`);
     expect(checks.db_tenancy?.detail).toBe(`${TENANT_TABLES.length} tenant tables keyed by workspace, ${SCHEMA_FOREIGN_KEYS.length} foreign keys in place`);
@@ -49,15 +49,14 @@ describe('doctor: database checks', () => {
     expect(res.summary.pass + res.summary.warn + res.summary.fail).toBe(res.checks.length);
   });
 
-  it('the command-line count of YouTube apps looks across workspaces on purpose, and is let through as such', async () => {
+  it('counts the install’s YouTube apps without looking into any workspace (ADR 0009 §2)', async () => {
     const t = tdb();
     t.workspaceFilter.reset();
     const res = await runDoctor({ config: configFor(t.url), db: t.dbs.app, offline: true });
     expect(byId(res.checks).youtube_app).toMatchObject({ status: 'warn' });
+    // platform_app belongs to the install: no workspace condition is needed, and none is waived.
     expect(t.workspaceFilter.violations).toEqual([]);
-    expect(t.workspaceFilter.allowed).toHaveLength(1);
-    expect(t.workspaceFilter.allowed[0]).toMatchObject({ table: 'app_credential', statement: 'select', problem: 'no-filter' });
-    expect(t.workspaceFilter.allowed[0]?.reason).toMatch(/^doctor on the command line/);
+    expect(t.workspaceFilter.allowed).toEqual([]);
   });
 
   it('fail by name when a trigger, a workspace key or a migration is not as it must be', async () => {
