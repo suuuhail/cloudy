@@ -180,6 +180,16 @@ export function isNotProfessionalAccount(res: Pick<HttpResponse, 'status' | 'jso
 }
 
 /**
+ * Meta refused `location_id` (platforms/instagram.md §4a): "Attempting to create a container using a
+ * Page that has no location data will fail with coded exception INSTAGRAM_PLATFORM_API__INVALID_LOCATION_ID."
+ * Meta gives the exception name, not its number, so this is the documented text match.
+ */
+export function isInvalidLocation(res: Pick<HttpResponse, 'status' | 'json'>): boolean {
+  if (res.status < 400) return false;
+  return /INVALID_LOCATION_ID/.test(JSON.stringify(res.json ?? null));
+}
+
+/**
  * The container is gone (expired or never existed): Graph answers code 24 / 2207008, or code 100 /
  * sub-code 33 for an unknown id.
  */

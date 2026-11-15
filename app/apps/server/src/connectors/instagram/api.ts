@@ -176,3 +176,45 @@ export function getPublishingLimit(http: HttpClient, o: CallOpts & { igUserId: s
     ...sig(o.signal),
   });
 }
+
+// ------------------------------------------------------------------ places (§4a)
+
+const pageLocationSchema = z
+  .object({
+    city: z.string().optional(),
+    country: z.string().optional(),
+    street: z.string().optional(),
+    state: z.string().optional(),
+  })
+  .passthrough();
+
+export const pageSchema = z.object({
+  id: idSchema,
+  name: z.string().default(''),
+  location: pageLocationSchema.optional(),
+});
+export type PageResult = z.infer<typeof pageSchema>;
+
+export const pageSearchSchema = z.object({ data: z.array(pageSchema).default([]) });
+
+const PAGE_FIELDS = 'id,name,location,link';
+
+/** `GET /pages/search?q=…&fields=id,name,location,link` (Pages Search API). The query is not logged. */
+export function searchPages(http: HttpClient, o: CallOpts & { q: string }): Promise<HttpResponse> {
+  return http.get(`${graphBase(o.version)}/pages/search`, {
+    query: { q: o.q, fields: PAGE_FIELDS, limit: 10, access_token: o.token },
+    deadlineMs: DEADLINES.read,
+    op: 'ig.page_search',
+    ...sig(o.signal),
+  });
+}
+
+/** `GET /{page_id_or_name}?fields=id,name,location,link`: a pasted Page. */
+export function getPage(http: HttpClient, o: CallOpts & { page: string }): Promise<HttpResponse> {
+  return http.get(`${graphBase(o.version)}/${encodeURIComponent(o.page)}`, {
+    query: { fields: PAGE_FIELDS, access_token: o.token },
+    deadlineMs: DEADLINES.read,
+    op: 'ig.page',
+    ...sig(o.signal),
+  });
+}

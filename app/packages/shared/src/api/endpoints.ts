@@ -22,6 +22,8 @@ import {
 } from './campaigns';
 import {
   channelCheckResponseSchema,
+  placeSearchQuerySchema,
+  placeSearchResponseSchema,
   channelResponseSchema,
   connectInstagramTokenBodySchema,
   connectInstagramTokenResponseSchema,
@@ -102,6 +104,7 @@ export const endpoints = {
   deleteChannel: { method: 'DELETE', path: '/api/channels/:id', response: null, status: 204 },
   refreshChannel: { method: 'POST', path: '/api/channels/:id/refresh', response: channelResponseSchema, status: 200 },
   checkChannel: { method: 'POST', path: '/api/channels/:id/check', response: channelCheckResponseSchema, status: 200 },
+  searchPlaces: { method: 'GET', path: '/api/channels/:id/places', query: placeSearchQuerySchema, response: placeSearchResponseSchema, status: 200 },
 
   // connect.ts
   connectInstagramToken: {

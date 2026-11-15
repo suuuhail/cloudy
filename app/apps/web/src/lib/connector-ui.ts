@@ -15,7 +15,7 @@ import {
   type YoutubePrivacy,
 } from '@cloudclipp/shared';
 
-export type FieldWidget = 'radio-cards' | 'switch' | 'text' | 'textarea' | 'tags' | 'select' | 'yes-no' | 'per-image-text' | 'image-picker' | 'milliseconds' | 'multi-chips' | 'hidden';
+export type FieldWidget = 'radio-cards' | 'switch' | 'text' | 'textarea' | 'tags' | 'select' | 'yes-no' | 'per-image-text' | 'image-picker' | 'milliseconds' | 'multi-chips' | 'place-search' | 'hidden';
 
 export interface FieldOption {
   value: string;
@@ -165,6 +165,11 @@ export const CONNECTOR_UI: Readonly<Record<ConnectorId, ConnectorUi>> = {
         label: 'Cover frame (seconds into the video)',
         widget: 'milliseconds',
         showWhen: { key: 'postType', equals: ['reel'] },
+      },
+      location: {
+        label: 'Location',
+        widget: 'place-search',
+        help: 'Optional. Search a place by name, or paste its Facebook Page link or ID.',
       },
     },
     connect: {

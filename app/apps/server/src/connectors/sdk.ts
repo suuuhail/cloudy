@@ -480,6 +480,20 @@ export interface Connector<S = unknown> {
    * the signed public URL and block while it is unreachable. Default: false.
    */
   needsPublicMediaUrl?: boolean | ((postTypeId: string) => boolean);
+  /**
+   * Places to tag a post with (platforms/instagram.md §4a), by name or by a pasted page link or id.
+   * Only for connectors whose settings have a `location`. Called from a request; never touches the
+   * database and never logs the query.
+   */
+  searchPlaces?(ctx: Ctx, query: string): Promise<PlaceResult[]>;
+}
+
+/** A place a post can be tagged with. `checked` is false when the platform would not let Cloudy look it up. */
+export interface PlaceResult {
+  id: string;
+  name: string;
+  address: string | null;
+  checked: boolean;
 }
 
 /** The strategy the engine uses for a channel. */

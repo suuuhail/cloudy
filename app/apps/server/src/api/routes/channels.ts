@@ -7,6 +7,7 @@
  * DELETE /api/channels/:id            -> 204, soft delete; 409 while deliveries are active or in flight
  * POST   /api/channels/:id/refresh    -> channelResponseSchema (force a token refresh)
  * POST   /api/channels/:id/check      -> channelCheckResponseSchema (connector.probe())
+ * GET    /api/channels/:id/places?q=  -> placeSearchResponseSchema (connector.searchPlaces(), platforms/instagram.md §4a)
  *
  * Platform-agnostic: everything platform-specific comes from the connector manifest, the connector
  * operations and the CONNECTOR_SETUP data. Every query names the workspace itself (`workspace_id`
@@ -21,6 +22,8 @@ import {
   isConnectorId,
   listChannelsResponseSchema,
   listConnectorsResponseSchema,
+  placeSearchQuerySchema,
+  placeSearchResponseSchema,
   settingsJsonSchema,
   type Channel,
   type ChannelHealth,
@@ -46,7 +49,7 @@ import {
   type TokenSecret,
 } from '../../vault/credentials';
 import { problems, ProblemError } from '../problem';
-import { respond, uuidParam } from '../validate';
+import { parseQuery, respond, uuidParam } from '../validate';
 import type { AppDeps, AppEnv } from '../types';
 
 const MINUTE = 60_000;
@@ -655,6 +658,18 @@ export function channelRoutes(deps: AppDeps): Hono<AppEnv> {
       return { channel: { ...view, ...(probe.quota ? { quota } : {}) }, probe: { health: probe.health, reason: probe.reason ?? null, quota } };
     });
     return respond(c, channelCheckResponseSchema, result);
+  });
+
+  r.get('/api/channels/:id/places', async (c) => {
+    const id = uuidParam(c, 'id');
+    const { q } = parseQuery(c, placeSearchQuerySchema);
+    const row = await loadChannel(deps, c.var.workspaceId, id);
+    const connector = connectorFor(deps, row.connector_id);
+    if (!connector.searchPlaces) throw problems.notFound('Place search for this channel');
+    // The search text is not logged (spec §4a): only the channel id goes into the log context.
+    const ctx = await routeCtx(deps, row, c.var.log.child({ channel_id: id }));
+    const items = await connector.searchPlaces(ctx, q);
+    return respond(c, placeSearchResponseSchema, { items });
   });
 
   return r;

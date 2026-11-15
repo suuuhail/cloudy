@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { MediaThumb } from '../../components/MediaThumb';
 import { Field, Input, RadioCards, Select, Switch, Textarea, ToggleChip } from '../../components/ui';
 import { cn } from '../../lib/cn';
+import { PlaceSearch } from './PlaceSearch';
 import { isFieldVisible, settingsFieldId, settingsFields, type FieldSpec } from './schema-form';
 import { TagInput } from './TagInput';
 
@@ -21,7 +22,23 @@ interface Props {
   assets: readonly FormAsset[];
 }
 
-function FieldControl({ f, value, onChange, error, fieldId, assets }: { f: FieldSpec; value: unknown; onChange: (v: unknown) => void; error: string | undefined; fieldId: string; assets: readonly FormAsset[] }) {
+function FieldControl({
+  f,
+  value,
+  onChange,
+  error,
+  fieldId,
+  channelId,
+  assets,
+}: {
+  f: FieldSpec;
+  value: unknown;
+  onChange: (v: unknown) => void;
+  error: string | undefined;
+  fieldId: string;
+  channelId: string;
+  assets: readonly FormAsset[];
+}) {
   const labelId = `${fieldId}-label`;
   const errId = `${fieldId}-error`;
   const helpId = `${fieldId}-help`;
@@ -186,6 +203,8 @@ function FieldControl({ f, value, onChange, error, fieldId, assets }: { f: Field
         />,
       );
     }
+    case 'place-search':
+      return group(<PlaceSearch fieldId={fieldId} channelId={channelId} value={value} onChange={onChange} labelledBy={labelId} describedBy={describedBy} />);
     case 'text':
     default:
       return (
@@ -203,7 +222,7 @@ export function SettingsForm({ connectorId, channelId, settings, onChange, error
   return (
     <div className={cn('space-y-4')}>
       {fields.map((f) => (
-        <FieldControl key={f.key} f={f} value={settings[f.key]} onChange={(v) => onChange(f.key, v)} error={errors[f.key]} fieldId={settingsFieldId(channelId, f.key)} assets={assets} />
+        <FieldControl key={f.key} f={f} value={settings[f.key]} onChange={(v) => onChange(f.key, v)} error={errors[f.key]} fieldId={settingsFieldId(channelId, f.key)} channelId={channelId} assets={assets} />
       ))}
     </div>
   );

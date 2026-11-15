@@ -13,6 +13,7 @@
  * | reconcile | container status: PUBLISHED found (id by recent-media lookup), FINISHED/IN_PROGRESS     |
  * |           | absent, EXPIRED absent + re-prepare, ERROR rejected; container gone: lookup only         |
  * | verify    | GET /{media_id}?fields=id,permalink (404 / "does not exist" = missing)                  |
+ * | places    | GET /pages/search, or GET /{page} for a pasted link or id (spec §4a)                    |
  *
  * Operations never touch the database; they return data for the engine to persist.
  * `reconcile` throws `ConnectorError('transient', …, { retryAt })` when it cannot decide yet
@@ -44,6 +45,7 @@ import {
   type Outcome,
   type PartInput,
   type PartMedia,
+  type PlaceResult,
   type PrepareOutcome,
   type PreparedRef,
   type ProbeResult,
@@ -52,7 +54,7 @@ import {
   type VerifyResult,
 } from '../sdk';
 import * as api from './api';
-import { classifyInstagramError, instagramUserMessage, isMissingContainer, isMissingObject, isNotProfessionalAccount, type InstagramErrorClass } from './errors';
+import { classifyInstagramError, instagramUserMessage, isInvalidLocation, isMissingContainer, isMissingObject, isNotProfessionalAccount, type InstagramErrorClass } from './errors';
 import { manifest } from './manifest';
 
 const SECOND = 1000;
@@ -146,6 +148,8 @@ function fingerprintOf(ctx: Ctx, part: PartInput, settings: InstagramSettings): 
     shareToFeed: settings.shareToFeed,
     thumbOffsetMs: settings.thumbOffsetMs ?? null,
     coverAssetId: settings.coverAssetId ?? null,
+    // Only when set, so posts without a location keep the fingerprint they had before §4a.
+    ...(settings.location ? { location: settings.location.id } : {}),
   };
   return createHash('sha256').update(JSON.stringify(material)).digest('hex');
 }
@@ -168,7 +172,10 @@ function errorFromClass(c: InstagramErrorClass): ConnectorError {
   });
 }
 
+const INVALID_LOCATION = 'Instagram refused this location. Choose another place.';
+
 function errorFromResponse(res: HttpResponse, now: Date): ConnectorError {
+  if (isInvalidLocation(res)) return new ConnectorError('validation', INVALID_LOCATION, { status: res.status, field: 'location', rule: 'location' });
   if (isNotProfessionalAccount(res)) return new ConnectorError('validation', NOT_PROFESSIONAL, { status: res.status, field: 'accessToken', rule: 'account_type' });
   return errorFromClass(classifyInstagramError(res, now));
 }
@@ -200,6 +207,57 @@ function prepareFailure(err: ConnectorError): PrepareOutcome {
 
 async function accessToken(ctx: Ctx): Promise<string> {
   return ctx.getAccessToken();
+}
+
+// ================================================================================================
+// location (spec §4a)
+// ================================================================================================
+
+function locationParam(settings: InstagramSettings): { location_id?: string } {
+  return settings.location ? { location_id: settings.location.id } : {};
+}
+
+/** What the place box holds: a Page id, a Page name from a facebook.com link, or search text. */
+export type PlaceInput = { kind: 'id'; value: string } | { kind: 'name'; value: string } | { kind: 'search'; value: string };
+
+const FACEBOOK_HOSTS = /(^|\.)(facebook\.com|fb\.com)$/i;
+const NOT_A_PAGE_NAME = new Set(['pages', 'profile.php', 'people', 'groups', 'events', 'watch', 'places', 'p', 'pg', 'share']);
+
+export function parsePlaceInput(raw: string): PlaceInput {
+  const q = raw.trim();
+  if (/^\d{1,30}$/.test(q)) return { kind: 'id', value: q };
+  if (!/\s/.test(q)) {
+    let url: URL | null = null;
+    try {
+      url = new URL(/^[a-z]+:\/\//i.test(q) ? q : `https://${q}`);
+    } catch {
+      url = null;
+    }
+    if (url && FACEBOOK_HOSTS.test(url.hostname)) {
+      const id = url.searchParams.get('id');
+      if (id && /^\d{1,30}$/.test(id)) return { kind: 'id', value: id };
+      const parts = url.pathname.split('/').filter(Boolean);
+      // facebook.com/pages/Name/123 or facebook.com/Name-123: a trailing number is the Page id.
+      for (const part of [...parts].reverse()) {
+        const m = /(?:^|-)(\d{5,30})$/.exec(part);
+        if (m?.[1]) return { kind: 'id', value: m[1] };
+      }
+      const first = parts[0];
+      if (first && !NOT_A_PAGE_NAME.has(first.toLowerCase()) && /^[A-Za-z0-9.-]{1,100}$/.test(first)) return { kind: 'name', value: first };
+    }
+  }
+  return { kind: 'search', value: q };
+}
+
+function addressOf(p: api.PageResult): string | null {
+  const l = p.location;
+  if (!l) return null;
+  const parts = [l.street, l.city, l.state, l.country].filter((x): x is string => typeof x === 'string' && x.trim() !== '');
+  return parts.length ? parts.join(', ') : null;
+}
+
+function hasLocation(p: api.PageResult): boolean {
+  return p.location !== undefined && Object.keys(p.location).length > 0;
 }
 
 // ================================================================================================
@@ -281,6 +339,7 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
         image_url: publicUrl(ctx, m.assetId, m.renditionId),
         caption,
         ...(alt ? { alt_text: alt } : {}),
+        ...locationParam(settings),
       });
       await waitUntilFinished(ctx, token, containerId, maxImageWaitMs);
       return { containerId, childIds: [] };
@@ -293,6 +352,7 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
         video_url: publicUrl(ctx, m.assetId, m.renditionId),
         caption,
         share_to_feed: settings.shareToFeed ? 'true' : 'false',
+        ...locationParam(settings),
       };
       if (settings.coverAssetId) params.cover_url = publicUrl(ctx, settings.coverAssetId, null);
       else if (settings.thumbOffsetMs !== undefined) params.thumb_offset = String(settings.thumbOffsetMs);
@@ -318,7 +378,8 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
       if (childId === undefined || m === undefined) continue;
       await waitUntilFinished(ctx, token, childId, m.kind === 'video' ? maxVideoWaitMs : maxImageWaitMs);
     }
-    const containerId = await createContainer(ctx, token, { media_type: 'CAROUSEL', children: childIds.join(','), caption });
+    // Meta: location is "Not supported on images or videos in carousels": the parent only (spec §4a).
+    const containerId = await createContainer(ctx, token, { media_type: 'CAROUSEL', children: childIds.join(','), caption, ...locationParam(settings) });
     await waitUntilFinished(ctx, token, containerId, part.media.some((m) => m.kind === 'video') ? maxVideoWaitMs : maxImageWaitMs);
     return { containerId, childIds };
   }
@@ -633,6 +694,44 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
       }
       if (isMissingObject(res)) return { status: 'missing', reason: 'The post no longer exists on Instagram.' };
       throw errorFromResponse(res, ctx.now());
+    },
+
+    // --------------------------------------------------------------------------------- places (§4a)
+    async searchPlaces(ctx, query): Promise<PlaceResult[]> {
+      const token = await accessToken(ctx);
+      const input = parsePlaceInput(query);
+      const v = version(ctx);
+      if (input.kind !== 'search') {
+        const res = await call(() => api.getPage(ctx.http, { version: v, token, page: input.value, signal: ctx.signal }));
+        if (res.ok) {
+          const parsed = api.pageSchema.safeParse(res.json);
+          if (!parsed.success) throw new ConnectorError('transient', 'Meta returned an unreadable Page; try again.');
+          if (!hasLocation(parsed.data)) {
+            throw new ConnectorError('validation', 'That Facebook Page has no location, so Instagram cannot use it. Choose the Page of a place.', { field: 'location' });
+          }
+          return [{ id: parsed.data.id, name: parsed.data.name || `Facebook Page ${parsed.data.id}`, address: addressOf(parsed.data), checked: true }];
+        }
+        const failure = errorFromResponse(res, ctx.now());
+        if (failure.kind !== 'validation' && failure.kind !== 'permission_missing') throw failure;
+        // Meta would not let this token read the Page. A numeric id is still usable: Instagram checks it at prepare.
+        if (input.kind === 'id') return [{ id: input.value, name: `Facebook Page ${input.value}`, address: null, checked: false }];
+        throw new ConnectorError('validation', "Cloudy could not open that Page link. Paste the Page's numeric ID instead (on the Page: About → Page transparency).", { field: 'location' });
+      }
+      const res = await call(() => api.searchPages(ctx.http, { version: v, token, q: input.value, signal: ctx.signal }));
+      if (!res.ok) {
+        const failure = errorFromResponse(res, ctx.now());
+        if (failure.kind === 'validation' || failure.kind === 'permission_missing') {
+          throw new ConnectorError('permission_missing', "Meta does not let this Instagram connection search places. Paste the place's Facebook Page link or ID instead.", {
+            status: res.status,
+            rule: 'place_search',
+            ...(failure.platformCode ? { platformCode: failure.platformCode } : {}),
+          });
+        }
+        throw failure;
+      }
+      const parsed = api.pageSearchSchema.safeParse(res.json);
+      if (!parsed.success) throw new ConnectorError('transient', 'Meta returned unreadable search results; try again.');
+      return parsed.data.data.filter(hasLocation).map((p) => ({ id: p.id, name: p.name || `Facebook Page ${p.id}`, address: addressOf(p), checked: true }));
     },
   };
 

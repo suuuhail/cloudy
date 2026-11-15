@@ -1,6 +1,6 @@
 # Platform rules: Instagram (Instagram API with Unified login)
 
-*Status: **v2, 2026-11-14**, accepted by the owner with [ADR 0006](../../adr/0006-instagram-unified-login.md). It replaces v1 (2026-11-11), which used the Instagram API with Instagram Login on `graph.instagram.com`. Sources: Meta's Instagram Platform documentation, read 2026-11-14 (listed at the end). Items marked **(verify)** are not stated on Meta's pages or need a real token to confirm; if the docs or a real call differ, they win and this file gets updated. §8 lists what changes from v1.*
+*Status: **v2, 2026-11-14**, accepted by the owner with [ADR 0006](../../adr/0006-instagram-unified-login.md). **§4a (location) added 2026-11-16 at the owner's request; proposed until the owner accepts it.** It replaces v1 (2026-11-11), which used the Instagram API with Instagram Login on `graph.instagram.com`. Sources: Meta's Instagram Platform documentation, read 2026-11-14 (listed at the end). Items marked **(verify)** are not stated on Meta's pages or need a real token to confirm; if the docs or a real call differ, they win and this file gets updated. §8 lists what changes from v1.*
 
 ## 1. What M1 supports
 
@@ -10,7 +10,8 @@
   - `image`: a single JPEG;
   - `carousel`: 2 to 10 items, images and/or videos (**verify**: Meta's page lists up to 20 items; use the number the docs state);
   - `reel`: one video, with the optional `share_to_feed` and cover.
-- **Not in M1:** stories, user tags, location, collaborators, product tags, first comment, music, partnership-ad labels.
+- **Location** on image, reel and carousel posts (§4a, added 2026-11-16).
+- **Not in M1:** stories, user tags, collaborators, product tags, first comment, music, partnership-ad labels.
 
 ## 2. Connection: pasted token (owner's own Meta app, owned by a business portfolio)
 
@@ -60,6 +61,28 @@ The parameter names are the same as in v1 (`image_url`, `video_url`, `media_type
 **Prepare lead:** image 5 min; carousel 10 min; reel 20 min. Containers must be published within 24 h.
 
 **Not used:** resumable video upload (`upload_type=resumable`, `rupload.facebook.com`). Cloudy's files are Shorts and Reels under about 70 MB, which Meta downloads from the signed link.
+
+## 4a. Location (added 2026-11-16, proposed)
+
+The owner asked for a location option on Instagram posts and chose **search by name** as the way to pick one.
+
+**What Meta documents** (IG User media reference, read 2026-11-16):
+- `POST /{ig_id}/media` takes `location_id`: "The ID of a Page associated with a location that you want to tag the image or video with."
+- It appears in the image, reel and carousel examples. Meta: "Not supported on images or videos in carousels", so it goes on the carousel container only, never on its items. Stories are out of scope anyway.
+- "Attempting to create a container using a Page that has no location data will fail with coded exception INSTAGRAM_PLATFORM_API__INVALID_LOCATION_ID." The numeric code is not stated (**verify**).
+- Finding the ID: "Use the Pages Search API to search for Pages whose names match a search string", and keep the Pages that have location data.
+
+**Setting.** Each Instagram variant has an optional `location`: `{ id, name, address? }`. `id` is the numeric Facebook Page ID; `name` and `address` are only for showing. It is allowed on all three post types. It is sent as `location_id` on the image container, the reel container, or the carousel container (not the items). It is part of the container fingerprint, so changing it prepares a new container. A post without a location is prepared exactly as before.
+
+**Picking a place** (one box in the post editor: "Search a place, or paste its Facebook Page link"):
+- Text: `GET /pages/search?q={text}&fields=id,name,location,link` (Pages Search API). Keep only results with a `location` object; show name and city/country.
+- A numeric Page ID or a `facebook.com` link: `GET /{page_id_or_name}?fields=id,name,location,link`. A Page without location data is refused: "That Facebook Page has no location, so Instagram cannot use it."
+- Both calls use the channel's own token. Meta's search page names a user token with the app secret, or an app token with the "Page Public Metadata Access" feature. Whether the Unified-login system-user token (§3) may search is not stated (**verify** with the first real search). When Meta refuses the search, the box says so and asks for the Page link or ID instead.
+- When Meta also refuses to read the Page, a pasted **numeric** ID is accepted unchecked, and the box says so. Instagram then checks it when the post is prepared, which is before it is due.
+
+**Errors.** INVALID_LOCATION_ID during prepare: `validation`, field `location`, "Instagram refused this location. Choose another place." The text match is the documented one; a numeric code row replaces it once seen (**verify**).
+
+**Privacy.** The search text and results are not logged or stored; only the chosen `{ id, name, address }` is saved with the post.
 
 ## 5. Limits (manifest data)
 
@@ -129,6 +152,7 @@ Also to update with the code: the error messages naming the old permission, the 
 7. The field names for the channel card on `graph.facebook.com`, and whether `alt_text` is accepted.
 8. The publishing error codes and sub-codes on this host.
 9. That the pinned version works, or which version to pin.
+10. Whether this token may use Pages Search and read a Page (§4a), and the numeric code of INVALID_LOCATION_ID.
 
 ## Sources (read 2026-11-14)
 
@@ -139,6 +163,7 @@ Also to update with the code: the error messages naming the old permission, the 
 - Unified login, permissions: https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/permissions
 - Unified login, eligibility and troubleshooting: https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/eligibility-and-troubleshooting
 - Content publishing: https://developers.facebook.com/documentation/instagram-platform/content-publishing
-- IG User media reference: https://developers.facebook.com/documentation/instagram-platform/instagram-graph-api/reference/ig-user/media
+- IG User media reference: https://developers.facebook.com/documentation/instagram-platform/instagram-graph-api/reference/ig-user/media (read again 2026-11-16 for §4a)
+- Pages Search API (read 2026-11-16): https://developers.facebook.com/docs/pages-api/search-pages
 - Business verification: https://developers.facebook.com/documentation/development/release/business-verification
 - Changelog: https://developers.facebook.com/documentation/instagram-platform/changelog
