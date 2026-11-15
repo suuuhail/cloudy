@@ -18,6 +18,7 @@ import {
   mediaAssetResponseSchema,
   PROBLEM_CONTENT_TYPE,
   problemDetailsSchema,
+  INVITE_HEADER,
   SETUP_KEY_HEADER,
   TIMEZONE_HEADER,
   type EndpointName,
@@ -246,10 +247,17 @@ async function authPost(path: string, body: unknown, extraHeaders: Record<string
 }
 
 export const authApi = {
-  /** First user only; sends the browser time zone for the new workspace. */
-  signUp(body: Omit<SignUpBody, 'timezone'>, setupKey?: string) {
+  /**
+   * Creates an account and sends the browser time zone for the new workspace. The first account
+   * (the owner) needs the setup key on a hosted install; every later one an invite code (ADR 0009).
+   */
+  signUp(body: Omit<SignUpBody, 'timezone'>, keys: { setupKey?: string; invite?: string } = {}) {
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return authPost('sign-up/email', { ...body, timezone }, { [TIMEZONE_HEADER]: timezone, ...(setupKey ? { [SETUP_KEY_HEADER]: setupKey } : {}) });
+    return authPost(
+      'sign-up/email',
+      { ...body, timezone },
+      { [TIMEZONE_HEADER]: timezone, ...(keys.setupKey ? { [SETUP_KEY_HEADER]: keys.setupKey } : {}), ...(keys.invite ? { [INVITE_HEADER]: keys.invite } : {}) },
+    );
   },
   signIn(body: SignInBody) {
     return authPost('sign-in/email', body);

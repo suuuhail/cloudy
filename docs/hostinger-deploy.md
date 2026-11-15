@@ -91,6 +91,53 @@ After a deploy, check:
 3. Upload a short video in the composer. It shows a result per channel (Ready, Fixable or Blocked)
    and not an error.
 
+## Sending posts through a proxy (optional)
+
+The server for this site is in Mumbai ([hosting-facts.md](hosting-facts.md)), so by default every
+request Cloudy sends to YouTube, Instagram and LinkedIn leaves from an Indian address. To make it
+leave from another country, as your phone's VPN does, set one proxy
+([ADR 0008](adr/0008-outbound-proxy.md)).
+
+**What to get.** An HTTP or HTTPS proxy (it must accept CONNECT; a SOCKS-only proxy does not work)
+with a fixed address in the country you want, not a rotating pool, and a user name and password
+(not an allow-list of the server's address, which this hosting does not promise to keep). If it is
+billed by data: each YouTube upload sends the whole video through it. Instagram downloads its video
+from Cloudy's own address, which no proxy changes.
+
+**Try it on your PC first.** This tests the login and the country, not whether Hostinger can reach
+the proxy's port (Settings → System tests that, below). It should print the country code, for
+example `US`:
+
+```
+curl.exe -x "http://USER:PASSWORD@HOST:PORT" https://ipinfo.io/country
+```
+
+**Set** these where you set `DATABASE_URL` (hPanel → the website → Environment variables):
+
+| Name | Value |
+|---|---|
+| `OUTBOUND_PROXY_URL` | `http://USER:PASSWORD@HOST:PORT`. In the user name and password, write `#` as `%23`, `@` as `%40`, `/` as `%2F`, `:` as `%3A`, `%` as `%25` |
+| `OUTBOUND_PROXY_COUNTRY` | Optional, for example `US`: Settings → System then fails if the proxy exits anywhere else |
+
+The cron publisher is a second program: it reads its settings from the file its command names with
+`--env-file`. If that is not the file hPanel writes, add the same two lines there. Then redeploy.
+The publisher is the one that sends your posts, so this is the part that matters.
+
+**Check** in Settings → System → Run checks, line "Outbound proxy". Good looks like: *Working through
+HOST:PORT. Requests leave from … in United States (US). … The publisher (cron) uses it too.* The
+publisher part appears after its next run, within a minute.
+
+| What it says | What to do |
+|---|---|
+| The proxy could not be reached | Check host and port. Some hosting plans block outgoing connections on unusual ports: ask the provider for an address on port 443 or 80 |
+| The proxy refused the user name or password (407) | Check the login in `OUTBOUND_PROXY_URL`, and the percent-encoding |
+| The proxy would not open a connection to the destination | The provider's rules do not allow it: ask them |
+| It must exit in United States (US), not … | The provider gave an address in another country: ask for another |
+| The publisher (cron) is NOT using the proxy | The file the cron command names does not have the two lines |
+
+While the proxy is down, posts wait and are tried again on the usual schedule; they are never sent
+from this server's own address. To stop using the proxy, delete both variables and redeploy.
+
 ## Known limits of this release
 
 - The Sandbox (the built-in fake platform) is not available on Hostinger.
@@ -99,3 +146,36 @@ After a deploy, check:
   as they are.
 - Sign-in attempt limiting, two-factor sign-in and backups are not built yet (plan items H2, H3
   and Phase 4).
+
+## Invited users (ADR 0009, migration 0006)
+
+This release lets people you invite have their own Cloudy account. It changes the database, so:
+
+1. **Back up the database first** (hPanel → Databases → backups, or a `mysqldump`). Migration 0006
+   moves your Google and LinkedIn apps to an install-wide table. It copies the stored secret as it
+   is, so you do not re-enter anything, and your channels keep working.
+2. Push, then **run `migrate.js` once** (section 3). The website and the publisher refuse to start
+   until it has run.
+3. Optional variable: `USER_STORAGE_LIMIT_MB`, how much media a newly invited person may keep
+   (default `5120`, that is 5 GB). You can change it per person on the Users page.
+
+**Before you invite anyone.** Your account now controls everyone's platform apps. Use a long,
+unique password. Two-factor sign-in is planned (plan item H3) and not built yet.
+
+**Inviting someone.** Users → **Invite someone** → copy the link and send it yourself. It works
+once, for 7 days, and you can revoke it. The person picks their own name, email and password.
+
+**What they need per platform:**
+
+| Platform | What happens |
+|---|---|
+| YouTube | They press Connect and sign in with their Google account through your Google app. Google shows them the "Google hasn't verified this app" screen (Advanced → continue). An unverified app is limited to 100 users, and everyone shares your 100 uploads a day |
+| Instagram | Your Meta app is in Development mode, so only accounts with a role on it work. Add their Instagram account as an **Instagram Tester**, have them accept on instagram.com, then generate a token for it in your Meta app and give it to them to paste. Self-service connecting comes with Facebook Login for Business (Phase 4) |
+| LinkedIn | They press Connect and sign in through your LinkedIn app. Whether LinkedIn lets members other than you do that without review is to be confirmed with the first person who tries |
+
+**Forgotten passwords.** Cloudy sends no email yet. On the Users page, **Reset link** makes a
+one-time link (good for an hour) that you send them.
+
+**Sign-in limits are shared.** Until plan item H2 is built, the sign-in library counts attempts
+for the whole site together: 10 sign-ins and 5 sign-ups a minute. With a handful of people that
+is not reached; if someone sees "Too many requests", they wait a minute.

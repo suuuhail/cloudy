@@ -5,4 +5,5 @@ export * from './media';
 export * from './campaigns';
 export * from './deliveries';
 export * from './system';
+export * from './users';
 export * from './endpoints';

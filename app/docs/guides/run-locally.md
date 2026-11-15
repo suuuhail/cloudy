@@ -85,7 +85,7 @@ npm run dev
 - the media listener on port 8788 (serves only signed media links, for Instagram);
 - the web app on <http://localhost:5173>.
 
-**Open <http://localhost:5173>.** The first time, you see **Sign up**. The first account becomes the owner of the workspace, and sign-up then closes for good: a second sign-up gets "this install already has an owner". After that you see **Sign in**.
+**Open <http://localhost:5173>.** The first time, you see **Sign up**. The first account becomes the owner. After that you see **Sign in**, and a new account needs an invite link: the owner makes one under **Users → Invite someone** and the person opens it (`/join#…`). Each person gets a workspace of their own.
 
 Code changes reload by themselves. Stop everything with **Ctrl+C**.
 
