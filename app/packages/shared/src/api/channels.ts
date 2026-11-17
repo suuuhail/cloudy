@@ -131,23 +131,43 @@ export const channelCheckResponseSchema = z.object({
 });
 export type ChannelCheckResponse = z.infer<typeof channelCheckResponseSchema>;
 
-/** GET /api/channels/:id/places?q=… (platforms/instagram.md §4a): places to tag a post with. */
+/**
+ * GET /api/channels/:id/places?q=… (platforms/instagram.md §4a): places to tag a post with. With no
+ * `q` (or an empty one): the presets and the places used on earlier posts, without a platform call.
+ */
 export const placeSearchQuerySchema = z.object({
-  q: z.string().trim().min(2, 'Type at least 2 characters').max(300),
+  q: z
+    .string()
+    .trim()
+    .max(300)
+    .refine((v) => v === '' || v.length >= 2, 'Type at least 2 characters')
+    .default(''),
 });
 export type PlaceSearchQuery = z.infer<typeof placeSearchQuerySchema>;
 
+/** preset; recent: used on an earlier post; search: the platform's name search; link: a pasted link or ID. */
+export const PLACE_SOURCES = ['preset', 'recent', 'search', 'link'] as const;
+export type PlaceSource = (typeof PLACE_SOURCES)[number];
+
 export const placeSchema = z.object({
   id: z.string(),
+  /** Empty when Cloudy could not learn the name; the user names the place before using it. */
   name: z.string(),
-  /** City and country (or street), when the platform gives them. */
+  /** City and country (or street), when known. */
   address: z.string().nullable(),
-  /** False when Cloudy could not look the place up; the platform checks it when the post is prepared. */
+  /** True when Cloudy or the platform confirmed this is a place the platform can use. */
   checked: z.boolean(),
+  source: z.enum(PLACE_SOURCES),
+  /** The name is Cloudy's guess (from the pasted link) or empty: the user confirms it or types one. */
+  nameIsGuess: z.boolean(),
 });
 export type Place = z.infer<typeof placeSchema>;
 
-export const placeSearchResponseSchema = z.object({ items: z.array(placeSchema) });
+export const placeSearchResponseSchema = z.object({
+  items: z.array(placeSchema),
+  /** Why the platform's name search added nothing, when it could not run (for example, Meta refused it). */
+  note: z.string().nullable(),
+});
 export type PlaceSearchResponse = z.infer<typeof placeSearchResponseSchema>;
 
 // ---------------------------------------------------------------- connect flows

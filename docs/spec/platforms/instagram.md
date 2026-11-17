@@ -1,6 +1,6 @@
 # Platform rules: Instagram (Instagram API with Unified login)
 
-*Status: **v2, 2026-11-14**, accepted by the owner with [ADR 0006](../../adr/0006-instagram-unified-login.md). **§4a (location) added 2026-11-16 at the owner's request; proposed until the owner accepts it.** It replaces v1 (2026-11-11), which used the Instagram API with Instagram Login on `graph.instagram.com`. Sources: Meta's Instagram Platform documentation, read 2026-11-14 (listed at the end). Items marked **(verify)** are not stated on Meta's pages or need a real token to confirm; if the docs or a real call differ, they win and this file gets updated. §8 lists what changes from v1.*
+*Status: **v2, 2026-11-14**, accepted by the owner with [ADR 0006](../../adr/0006-instagram-unified-login.md). **§4a (location) added 2026-11-16 at the owner's request, and revised the same day (presets with Houston, Texas, places by name, Instagram location links); proposed until the owner accepts it.** It replaces v1 (2026-11-11), which used the Instagram API with Instagram Login on `graph.instagram.com`. Sources: Meta's Instagram Platform documentation, read 2026-11-14 (listed at the end). Items marked **(verify)** are not stated on Meta's pages or need a real token to confirm; if the docs or a real call differ, they win and this file gets updated. §8 lists what changes from v1.*
 
 ## 1. What M1 supports
 
@@ -62,23 +62,40 @@ The parameter names are the same as in v1 (`image_url`, `video_url`, `media_type
 
 **Not used:** resumable video upload (`upload_type=resumable`, `rupload.facebook.com`). Cloudy's files are Shorts and Reels under about 70 MB, which Meta downloads from the signed link.
 
-## 4a. Location (added 2026-11-16, proposed)
+## 4a. Location (added 2026-11-16, proposed; picking revised the same day)
 
-The owner asked for a location option on Instagram posts and chose **search by name** as the way to pick one.
+The owner asked for a location option on Instagram posts and chose **search by name** as the way to pick one. In use, typing a name did not work and a pasted location number was not understood, so the owner asked that the box accept the place itself, with **Houston, Texas** (where the owner posts from) as a preset.
 
-**What Meta documents** (IG User media reference, read 2026-11-16):
+**What Meta documents** (IG User media reference, Pages Search, the Page reference and the two Page features, read 2026-11-16):
 - `POST /{ig_id}/media` takes `location_id`: "The ID of a Page associated with a location that you want to tag the image or video with."
 - It appears in the image, reel and carousel examples. Meta: "Not supported on images or videos in carousels", so it goes on the carousel container only, never on its items. Stories are out of scope anyway.
-- "Attempting to create a container using a Page that has no location data will fail with coded exception INSTAGRAM_PLATFORM_API__INVALID_LOCATION_ID." The numeric code is not stated (**verify**).
+- "Attempting to create a container using a Page that has no location data will fail with coded exception INSTAGRAM_PLATFORM_API__INVALID_LOCATION_ID." The numeric code is not stated, and Meta's error-codes page does not list it (**verify**).
 - Finding the ID: "Use the Pages Search API to search for Pages whose names match a search string", and keep the Pages that have location data.
+- Pages Search takes a user token with the app secret, or an app token with the **Page Public Metadata Access** or **Page Public Content Access** feature. Both features need App Review and business verification. System-user tokens (§3) are not mentioned. Reading a published Page the app does not manage (`GET /{page-id}`) needs one of the two features as well. So for Cloudy's development-mode app, **expect Meta to refuse both**, and the box must work without them.
+- `GET /search?type=place` is deprecated (Meta: in all versions since Nov. 2, 2020).
+- No documented call turns a place's name, or Instagram's page of a place, into a Page ID without those features. Meta does not say whether the number in `instagram.com/explore/locations/{number}/` is the Page ID. Seen 2026-11-16 for Houston, Texas: Facebook's place page "Things to do in Houston, Texas" and Instagram's "Houston, Texas" location page carry the same number, 115963528414384.
+- No IG Media field reads a published post's location back.
 
 **Setting.** Each Instagram variant has an optional `location`: `{ id, name, address? }`. `id` is the numeric Facebook Page ID; `name` and `address` are only for showing. It is allowed on all three post types. It is sent as `location_id` on the image container, the reel container, or the carousel container (not the items). It is part of the container fingerprint, so changing it prepares a new container. A post without a location is prepared exactly as before.
 
-**Picking a place** (one box in the post editor: "Search a place, or paste its Facebook Page link"):
-- Text: `GET /pages/search?q={text}&fields=id,name,location,link` (Pages Search API). Keep only results with a `location` object; show name and city/country.
-- A numeric Page ID or a `facebook.com` link: `GET /{page_id_or_name}?fields=id,name,location,link`. A Page without location data is refused: "That Facebook Page has no location, so Instagram cannot use it."
-- Both calls use the channel's own token. Meta's search page names a user token with the app secret, or an app token with the "Page Public Metadata Access" feature. Whether the Unified-login system-user token (§3) may search is not stated (**verify** with the first real search). When Meta refuses the search, the box says so and asks for the Page link or ID instead.
-- When Meta also refuses to read the Page, a pasted **numeric** ID is accepted unchecked, and the box says so. Instagram then checks it when the post is prepared, which is before it is due.
+**Presets.** Places the box offers without typing (`INSTAGRAM_PLACE_PRESETS` in `packages/shared`). Adding one is a code change: the owner names the place and gives its Instagram location link.
+
+| Name | Page ID | Checked |
+|---|---|---|
+| Houston, Texas (also found as "Houston TX", "HTX") | 115963528414384 | 2026-11-16: Facebook's place page and Instagram's location page, same number. That Instagram accepts it as `location_id` is confirmed by the first real post (**verify**) |
+
+**Places used before.** The places on the workspace's own earlier Instagram posts (the `location` of their variants: the newest 50 posts with a location, each place once), newest first. Nothing else stores them, so deleting the posts forgets them. Each user sees only their own workspace's places.
+
+**Picking a place** (one box in the post editor: "Type a place, or paste its Instagram location link"). `GET /api/channels/:id/places?q=`; every Meta call uses the channel's own token.
+- **Before typing:** quick picks, the presets then the places used before (at most 8). One click sets the location. No Meta call.
+- **Typing a name:** presets and places used before match at once (each typed word starts a word of the name, the address or another spelling: "hou tx", "HTX"). After a pause the server adds Meta's Pages Search (`GET /pages/search?q={text}&fields=id,name,location,link`, only results with a `location`). When Meta refuses or fails, that is a note under the box, never an error, and the presets still answer: "Meta doesn't let Cloudy search new places by name for this account. Open the place on Instagram, copy its link, and paste it here." Enter picks the first place.
+- **Pasting** a Page ID, a facebook.com Page link (`profile.php?id=…`, `/Name-123`, `/p/Name-123`, `/pages/Name/123`, `/places/Things-to-do-in-Name/123`, or a username), or Instagram's page of a place (`instagram.com/explore/locations/{number}/{words}/`):
+  - a preset or a place used before is recognised by its number and keeps its name, with no Meta call;
+  - otherwise `GET /{page_id_or_name}?fields=id,name,location,link`. A Page without location data is refused: "That Facebook Page has no location, so Instagram cannot use it.";
+  - when Meta will not show the Page (or does not answer), a number is accepted **unchecked**, and the user names the place before it is used. The words of the link ("houston-texas" → "Houston Texas") are offered as the name to check;
+  - a Page username Meta will not show is refused, asking for the Instagram location link or the number. A revoked token is an error;
+  - links that cannot be a place (an Instagram post, a Facebook share link, a group or a person) say what to paste instead.
+- An unchecked place is checked by Instagram when the post is prepared (§4 prepare lead: 5 to 20 minutes before it is due).
 
 **Errors.** INVALID_LOCATION_ID during prepare: `validation`, field `location`, "Instagram refused this location. Choose another place." The text match is the documented one; a numeric code row replaces it once seen (**verify**).
 
@@ -152,7 +169,7 @@ Also to update with the code: the error messages naming the old permission, the 
 7. The field names for the channel card on `graph.facebook.com`, and whether `alt_text` is accepted.
 8. The publishing error codes and sub-codes on this host.
 9. That the pinned version works, or which version to pin.
-10. Whether this token may use Pages Search and read a Page (§4a), and the numeric code of INVALID_LOCATION_ID.
+10. Whether this token may use Pages Search and read a Page (§4a; Meta's pages, read 2026-11-16, point to no), the numeric code of INVALID_LOCATION_ID, and that the Houston, Texas preset (115963528414384) is accepted as `location_id`.
 
 ## Sources (read 2026-11-14)
 
@@ -165,5 +182,8 @@ Also to update with the code: the error messages naming the old permission, the 
 - Content publishing: https://developers.facebook.com/documentation/instagram-platform/content-publishing
 - IG User media reference: https://developers.facebook.com/documentation/instagram-platform/instagram-graph-api/reference/ig-user/media (read again 2026-11-16 for §4a)
 - Pages Search API (read 2026-11-16): https://developers.facebook.com/docs/pages-api/search-pages
+- Page Public Metadata Access and Page Public Content Access (read 2026-11-16): https://developers.facebook.com/docs/features-reference/page-public-metadata-access and https://developers.facebook.com/docs/features-reference/page-public-content-access
+- Page reference (read 2026-11-16): https://developers.facebook.com/docs/graph-api/reference/page
+- Instagram Platform error codes (read 2026-11-16): https://developers.facebook.com/documentation/instagram-platform/instagram-graph-api/reference/error-codes
 - Business verification: https://developers.facebook.com/documentation/development/release/business-verification
 - Changelog: https://developers.facebook.com/documentation/instagram-platform/changelog

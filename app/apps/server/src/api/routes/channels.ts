@@ -7,7 +7,8 @@
  * DELETE /api/channels/:id            -> 204, soft delete; 409 while deliveries are active or in flight
  * POST   /api/channels/:id/refresh    -> channelResponseSchema (force a token refresh)
  * POST   /api/channels/:id/check      -> channelCheckResponseSchema (connector.probe())
- * GET    /api/channels/:id/places?q=  -> placeSearchResponseSchema (connector.searchPlaces(), platforms/instagram.md §4a)
+ * GET    /api/channels/:id/places?q=  -> placeSearchResponseSchema (connector.searchPlaces() with the places used
+ *                                       before, platforms/instagram.md §4a; no `q`: suggestions only)
  *
  * Platform-agnostic: everything platform-specific comes from the connector manifest, the connector
  * operations and the CONNECTOR_SETUP data. Every query names the workspace itself (`workspace_id`
@@ -35,7 +36,7 @@ import {
 import { CONNECTOR_SETUP, nextMidnightInZone, startOfDayInZone } from '@cloudclipp/shared/connectors-extra/index';
 import { appCredentialAccess, channelRefFromRow, connectorRuntimeConfig, createCtx, createRefreshCtx } from '../../connectors/context';
 import { listConnectors } from '../../connectors/registry';
-import { ConnectorError, type AppCredentialAccess, type ConnectResult, type Connector, type CredentialSecret, type Ctx } from '../../connectors/sdk';
+import { ConnectorError, type AppCredentialAccess, type ConnectResult, type Connector, type CredentialSecret, type Ctx, type KnownPlace } from '../../connectors/sdk';
 import { retryOnDeadlock, toJson, withNamedLock, withWorkspaceOn, type Trx } from '../../db/index';
 import type { ChannelRow, JsonObject, RateBucketRow } from '../../db/types';
 import { emitEvent } from '../../events/index';
@@ -662,15 +663,62 @@ export function channelRoutes(deps: AppDeps): Hono<AppEnv> {
 
   r.get('/api/channels/:id/places', async (c) => {
     const id = uuidParam(c, 'id');
+    const workspaceId = c.var.workspaceId;
     const { q } = parseQuery(c, placeSearchQuerySchema);
-    const row = await loadChannel(deps, c.var.workspaceId, id);
+    const row = await loadChannel(deps, workspaceId, id);
     const connector = connectorFor(deps, row.connector_id);
     if (!connector.searchPlaces) throw problems.notFound('Place search for this channel');
+    const known = await placesUsedBefore(deps, workspaceId, row.connector_id);
     // The search text is not logged (spec §4a): only the channel id goes into the log context.
     const ctx = await routeCtx(deps, row, c.var.log.child({ channel_id: id }));
-    const items = await connector.searchPlaces(ctx, q);
-    return respond(c, placeSearchResponseSchema, { items });
+    const result = await connector.searchPlaces(ctx, { query: q, known });
+    return respond(c, placeSearchResponseSchema, result);
   });
 
   return r;
+}
+
+// ================================================================================================
+// places used before (platforms/instagram.md §4a)
+// ================================================================================================
+
+/** How many of the newest posts with a location are read for the places used before. */
+const KNOWN_PLACES_SCAN = 50;
+
+/**
+ * The places of the workspace's earlier posts on one platform (the `location` setting of their
+ * variants), newest first, each place once. Nothing else stores them.
+ */
+async function placesUsedBefore(deps: AppDeps, workspaceId: string, connectorId: string): Promise<KnownPlace[]> {
+  const rows = await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+    const channels = await trx.selectFrom('channel').select('id').where('workspace_id', '=', workspaceId).where('connector_id', '=', connectorId).execute();
+    if (channels.length === 0) return [];
+    return trx
+      .selectFrom('variant')
+      .select('settings')
+      .where('workspace_id', '=', workspaceId)
+      .where('channel_id', 'in', channels.map((ch) => ch.id))
+      .where(sql<boolean>`JSON_CONTAINS_PATH(settings, 'one', '$.location')`)
+      .orderBy('updated_at', 'desc')
+      .limit(KNOWN_PLACES_SCAN)
+      .execute();
+  });
+  const out: KnownPlace[] = [];
+  const seen = new Set<string>();
+  for (const r of rows) {
+    const place = knownPlaceOf(r.settings);
+    if (!place || seen.has(place.id)) continue;
+    seen.add(place.id);
+    out.push(place);
+  }
+  return out;
+}
+
+function knownPlaceOf(settings: unknown): KnownPlace | null {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null;
+  const location = (settings as Record<string, unknown>).location;
+  if (!location || typeof location !== 'object' || Array.isArray(location)) return null;
+  const { id, name, address } = location as Record<string, unknown>;
+  if (typeof id !== 'string' || typeof name !== 'string') return null;
+  return { id, name, address: typeof address === 'string' && address !== '' ? address : null };
 }

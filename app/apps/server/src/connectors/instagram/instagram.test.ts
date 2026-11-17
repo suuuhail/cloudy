@@ -9,7 +9,8 @@ import { captureLogger, FakeMedia, FakePlatform, formOf, testConnectCtx, testCtx
 import { matchErrorTable } from '../error-table';
 import { ConnectorError, validateManifest, type AttemptInput, type PartInput, type PartMedia, type PreparedRef } from '../sdk';
 import { classifyInstagramError, errorTable, isMissingObject, isNotProfessionalAccount } from './errors';
-import { createInstagramConnector, instagramConnector, parsePlaceInput } from './index';
+import { createInstagramConnector, instagramConnector } from './index';
+import { parsePlaceInput } from './places';
 
 const IG = '17841400000000001';
 const TOKEN = 'EAAG-secret-system-user-token-value-0123456789';
@@ -601,64 +602,148 @@ describe('instagram location (spec §4a)', () => {
     expect(instagramSettingsSchema.safeParse({ postType: 'image', location: { id: '123', name: '' } }).success).toBe(false);
   });
 
-  it('reads what the place box holds: text, a Page id, or a facebook.com link', () => {
+  it('reads what the place box holds: text, an ID, a facebook.com link or an instagram.com location link', () => {
     expect(parsePlaceInput('Gateway of India')).toEqual({ kind: 'search', value: 'Gateway of India' });
-    expect(parsePlaceInput(' 104023452966123 ')).toEqual({ kind: 'id', value: '104023452966123' });
-    expect(parsePlaceInput('https://www.facebook.com/profile.php?id=104023452966123')).toEqual({ kind: 'id', value: '104023452966123' });
-    expect(parsePlaceInput('facebook.com/pages/Gateway-of-India/104023452966123')).toEqual({ kind: 'id', value: '104023452966123' });
-    expect(parsePlaceInput('https://m.facebook.com/Gateway-of-India-104023452966123/')).toEqual({ kind: 'id', value: '104023452966123' });
+    expect(parsePlaceInput('Houston, Texas')).toEqual({ kind: 'search', value: 'Houston, Texas' });
+    expect(parsePlaceInput(' 104023452966123 ')).toEqual({ kind: 'id', value: '104023452966123', nameHint: null });
+    expect(parsePlaceInput('https://www.facebook.com/profile.php?id=104023452966123')).toEqual({ kind: 'id', value: '104023452966123', nameHint: null });
+    expect(parsePlaceInput('facebook.com/pages/Gateway-of-India/104023452966123')).toEqual({ kind: 'id', value: '104023452966123', nameHint: 'Gateway of India' });
+    expect(parsePlaceInput('https://m.facebook.com/Gateway-of-India-104023452966123/')).toEqual({ kind: 'id', value: '104023452966123', nameHint: 'Gateway of India' });
+    expect(parsePlaceInput('https://www.facebook.com/p/Gateway-of-India-100064123456789/')).toEqual({ kind: 'id', value: '100064123456789', nameHint: 'Gateway of India' });
+    expect(parsePlaceInput('https://www.facebook.com/places/Things-to-do-in-Houston-Texas/115963528414384/')).toEqual({ kind: 'id', value: '115963528414384', nameHint: 'Houston Texas' });
     expect(parsePlaceInput('https://www.facebook.com/GatewayOfIndia')).toEqual({ kind: 'name', value: 'GatewayOfIndia' });
+    // A number further along a Page's link is a post, not the Page.
+    expect(parsePlaceInput('https://www.facebook.com/GatewayOfIndia/posts/1234567890123')).toEqual({ kind: 'name', value: 'GatewayOfIndia' });
     expect(parsePlaceInput('https://example.com/GatewayOfIndia')).toEqual({ kind: 'search', value: 'https://example.com/GatewayOfIndia' });
+    // Instagram's own page of a place: its number, and its words as a name for the user to check.
+    expect(parsePlaceInput('https://www.instagram.com/explore/locations/115963528414384/houston-texas/')).toEqual({ kind: 'id', value: '115963528414384', nameHint: 'Houston Texas' });
+    expect(parsePlaceInput('instagram.com/explore/locations/213385402/gateway-of-india?igsh=abc123')).toEqual({ kind: 'id', value: '213385402', nameHint: 'Gateway of India' });
+    expect(parsePlaceInput('https://www.instagram.com/explore/locations/104023452966123/')).toEqual({ kind: 'id', value: '104023452966123', nameHint: null });
+    expect(parsePlaceInput('https://www.instagram.com/explore/locations/108101929211416/s%C3%A3o-paulo-brazil/')).toEqual({ kind: 'id', value: '108101929211416', nameHint: 'São Paulo Brazil' });
+    // Links that cannot lead to a place say what to paste instead.
+    expect(parsePlaceInput('https://www.instagram.com/p/C0abcdEFG/')).toMatchObject({ kind: 'unusable', reason: expect.stringContaining('explore/locations') });
+    expect(parsePlaceInput('https://www.facebook.com/share/1AbCdEf/')).toMatchObject({ kind: 'unusable', reason: expect.stringContaining('share link') });
+    expect(parsePlaceInput('https://www.facebook.com/groups/123456789')).toMatchObject({ kind: 'unusable', reason: expect.stringContaining('could not find a Page') });
   });
 
-  it('search: keeps only Pages with location data, and sends the text to Pages Search', async () => {
-    const fp = new FakePlatform();
-    fp.on('GET', `${V}/pages/search`, {
-      json: {
-        data: [
-          { id: '1', name: 'Gateway of India', location: { city: 'Mumbai', country: 'India', latitude: 18.92 } },
-          { id: '2', name: 'Gateway Fan Club' },
-          { id: '3', name: 'Gateway Cafe', location: { street: '1 Apollo Bunder', city: 'Mumbai' } },
-        ],
-      },
+  describe('picking a place', () => {
+    const HOUSTON = { id: '115963528414384', name: 'Houston, Texas', address: 'Texas, United States', checked: true, source: 'preset', nameIsGuess: false };
+    const GATEWAY_USED = { id: '213385402', name: 'Gateway of India', address: 'Mumbai, India' };
+    const search = (fp: FakePlatform, query: string, known: { id: string; name: string; address: string | null }[] = []) => instagramConnector.searchPlaces!(ctxFor(fp), { query, known });
+
+    it('offers the Houston preset, then the places used before, without asking Meta', async () => {
+      const fp = new FakePlatform();
+      const out = await search(fp, '', [GATEWAY_USED, { id: '115963528414384', name: 'Houston TX', address: null }]);
+      expect(out).toEqual({ items: [HOUSTON, { ...GATEWAY_USED, checked: false, source: 'recent', nameIsGuess: false }], note: null });
+      expect(fp.calls).toHaveLength(0);
     });
-    const out = await instagramConnector.searchPlaces!(ctxFor(fp), 'Gateway');
-    expect(out).toEqual([
-      { id: '1', name: 'Gateway of India', address: 'Mumbai, India', checked: true },
-      { id: '3', name: 'Gateway Cafe', address: '1 Apollo Bunder, Mumbai', checked: true },
-    ]);
-    const call = fp.callsTo('GET', `${V}/pages/search`)[0]!;
-    expect(call.url.searchParams.get('q')).toBe('Gateway');
-    expect(call.url.searchParams.get('fields')).toBe('id,name,location,link');
-  });
 
-  it('search refused by Meta: says to paste the Page link instead', async () => {
-    const fp = new FakePlatform();
-    fp.on('GET', `${V}/pages/search`, graphError(400, 10, undefined, 'This endpoint requires the Page Public Metadata Access feature'));
-    await expect(instagramConnector.searchPlaces!(ctxFor(fp), 'Gateway')).rejects.toMatchObject({ kind: 'permission_missing', rule: 'place_search', userMessage: expect.stringContaining('Paste the place') });
-  });
+    it('finds the preset by name at once; when Meta refuses the search that is a note, never an error', async () => {
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/pages/search`, graphError(400, 10, undefined, 'This endpoint requires the Page Public Metadata Access feature'));
+      for (const q of ['Houston', 'houston, texas', 'Hou TX', 'HTX', 'Houston, Texas']) {
+        expect(await search(fp, q), q).toEqual({ items: [HOUSTON], note: null });
+      }
+      expect(await search(fp, 'Dallas')).toEqual({ items: [], note: expect.stringContaining('copy its link') });
+    });
 
-  it('a pasted Page: used when it has a location, refused when it has none', async () => {
-    const fp = new FakePlatform();
-    fp.on('GET', `${V}/104023452966123`, { json: { id: '104023452966123', name: 'Gateway of India', location: { city: 'Mumbai', country: 'India' } } });
-    fp.on('GET', `${V}/SomeBrand`, { json: { id: '555', name: 'Some Brand' } });
-    await expect(instagramConnector.searchPlaces!(ctxFor(fp), 'https://www.facebook.com/profile.php?id=104023452966123')).resolves.toEqual([
-      { id: '104023452966123', name: 'Gateway of India', address: 'Mumbai, India', checked: true },
-    ]);
-    await expect(instagramConnector.searchPlaces!(ctxFor(fp), 'facebook.com/SomeBrand')).rejects.toMatchObject({ kind: 'validation', field: 'location' });
-  });
+    it('text: presets and places used before first, then Pages from Meta that have location data', async () => {
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/pages/search`, {
+        json: {
+          data: [
+            { id: '1', name: 'Gateway of India', location: { city: 'Mumbai', country: 'India', latitude: 18.92 } },
+            { id: '2', name: 'Gateway Fan Club' },
+            { id: '3', name: 'Gateway Cafe', location: { street: '1 Apollo Bunder', city: 'Mumbai' } },
+            { id: '213385402', name: 'Gateway Of India Mumbai', location: { city: 'Mumbai' } },
+          ],
+        },
+      });
+      const out = await search(fp, 'Gateway', [GATEWAY_USED]);
+      expect(out).toEqual({
+        items: [
+          { ...GATEWAY_USED, checked: false, source: 'recent', nameIsGuess: false },
+          { id: '1', name: 'Gateway of India', address: 'Mumbai, India', checked: true, source: 'search', nameIsGuess: false },
+          { id: '3', name: 'Gateway Cafe', address: '1 Apollo Bunder, Mumbai', checked: true, source: 'search', nameIsGuess: false },
+        ],
+        note: null,
+      });
+      const call = fp.callsTo('GET', `${V}/pages/search`)[0]!;
+      expect(call.url.searchParams.get('q')).toBe('Gateway');
+      expect(call.url.searchParams.get('fields')).toBe('id,name,location,link');
+    });
 
-  it('a pasted numeric id Meta will not let Cloudy read is kept unchecked; a Page name is not', async () => {
-    const fp = new FakePlatform();
-    fp.on('GET', `${V}/104023452966123`, graphError(400, 10, undefined, 'Requires Page Public Metadata Access'));
-    fp.on('GET', `${V}/GatewayOfIndia`, graphError(400, 10, undefined, 'Requires Page Public Metadata Access'));
-    await expect(instagramConnector.searchPlaces!(ctxFor(fp), '104023452966123')).resolves.toEqual([
-      { id: '104023452966123', name: 'Facebook Page 104023452966123', address: null, checked: false },
-    ]);
-    await expect(instagramConnector.searchPlaces!(ctxFor(fp), 'https://www.facebook.com/GatewayOfIndia')).rejects.toMatchObject({ kind: 'validation', userMessage: expect.stringContaining('numeric ID') });
-    // A revoked token is still a revoked token.
-    const revoked = new FakePlatform();
-    revoked.on('GET', `${V}/104023452966123`, graphError(400, 190, 463, 'Session has expired.'));
-    await expect(instagramConnector.searchPlaces!(ctxFor(revoked), '104023452966123')).rejects.toMatchObject({ kind: 'auth_revoked' });
+    it('search notes: Meta busy, a revoked token, unreadable results', async () => {
+      const busy = new FakePlatform();
+      busy.on('GET', `${V}/pages/search`, () => {
+        throw transportError('ECONNRESET');
+      });
+      expect(await search(busy, 'Dallas')).toEqual({ items: [], note: expect.stringContaining('Try again in a moment') });
+      const revoked = new FakePlatform();
+      revoked.on('GET', `${V}/pages/search`, graphError(400, 190, 463, 'Session has expired.'));
+      expect(await search(revoked, 'Dallas')).toEqual({ items: [], note: 'Instagram access expired or was revoked. Paste a new token.' });
+      expect(await search(revoked, 'Houston')).toEqual({ items: [HOUSTON], note: null });
+      const odd = new FakePlatform();
+      odd.on('GET', `${V}/pages/search`, { json: { data: 'nope' } });
+      expect(await search(odd, 'Dallas')).toEqual({ items: [], note: expect.stringContaining('unreadable') });
+    });
+
+    it('a pasted ID or link of a preset or a place used before keeps its name, and Meta is not asked', async () => {
+      const fp = new FakePlatform();
+      for (const q of ['115963528414384', 'https://www.instagram.com/explore/locations/115963528414384/houston-texas/', 'https://www.facebook.com/places/Things-to-do-in-Houston-Texas/115963528414384/']) {
+        expect(await search(fp, q), q).toEqual({ items: [HOUSTON], note: null });
+      }
+      expect(await search(fp, 'https://www.instagram.com/explore/locations/213385402/gateway-of-india/', [GATEWAY_USED])).toEqual({
+        items: [{ ...GATEWAY_USED, checked: false, source: 'recent', nameIsGuess: false }],
+        note: null,
+      });
+      expect(fp.calls).toHaveLength(0);
+    });
+
+    it('a pasted Page: used when it has a location, refused when it has none', async () => {
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/104023452966123`, { json: { id: '104023452966123', name: 'Gateway of India', location: { city: 'Mumbai', country: 'India' } } });
+      fp.on('GET', `${V}/SomeBrand`, { json: { id: '555', name: 'Some Brand' } });
+      expect(await search(fp, 'https://www.facebook.com/profile.php?id=104023452966123')).toEqual({
+        items: [{ id: '104023452966123', name: 'Gateway of India', address: 'Mumbai, India', checked: true, source: 'link', nameIsGuess: false }],
+        note: null,
+      });
+      await expect(search(fp, 'facebook.com/SomeBrand')).rejects.toMatchObject({ kind: 'validation', field: 'location', userMessage: expect.stringContaining('has no location') });
+    });
+
+    it('a pasted ID Meta will not show is kept unchecked for the user to name; a Page username is not', async () => {
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/213385402`, graphError(400, 10, undefined, 'Requires Page Public Metadata Access'));
+      fp.on('GET', `${V}/104023452966123`, graphError(400, 100, 33, "Unsupported get request. Object with ID '104023452966123' does not exist"));
+      fp.on('GET', `${V}/GatewayOfIndia`, graphError(400, 10, undefined, 'Requires Page Public Metadata Access'));
+      expect(await search(fp, 'https://www.instagram.com/explore/locations/213385402/gateway-of-india/')).toEqual({
+        items: [{ id: '213385402', name: 'Gateway of India', address: null, checked: false, source: 'link', nameIsGuess: true }],
+        note: null,
+      });
+      expect(await search(fp, '104023452966123')).toEqual({ items: [{ id: '104023452966123', name: '', address: null, checked: false, source: 'link', nameIsGuess: true }], note: null });
+      await expect(search(fp, 'https://www.facebook.com/GatewayOfIndia')).rejects.toMatchObject({ kind: 'validation', userMessage: expect.stringContaining('Instagram location link') });
+      // Meta not answering does not stop an ID either.
+      const down = new FakePlatform();
+      down.on('GET', `${V}/104023452966123`, { status: 500, text: 'oops' });
+      expect(await search(down, '104023452966123')).toMatchObject({ items: [{ id: '104023452966123', checked: false, nameIsGuess: true }] });
+      // A revoked token is still a revoked token.
+      const revoked = new FakePlatform();
+      revoked.on('GET', `${V}/104023452966123`, graphError(400, 190, 463, 'Session has expired.'));
+      await expect(search(revoked, '104023452966123')).rejects.toMatchObject({ kind: 'auth_revoked' });
+    });
+
+    it('a link that cannot be a place says what to paste instead', async () => {
+      const fp = new FakePlatform();
+      expect(await search(fp, 'https://www.instagram.com/reel/C0abcdEFG/')).toEqual({ items: [], note: expect.stringContaining('explore/locations') });
+      expect(fp.calls).toHaveLength(0);
+    });
+
+    it('never logs the search text', async () => {
+      const cap = captureLogger();
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/pages/search`, { json: { data: [] } });
+      await instagramConnector.searchPlaces!(ctxFor(fp, { log: cap.log }), { query: 'Secret Garden Cafe', known: [] });
+      expect(cap.text()).not.toContain('Secret Garden');
+    });
   });
 });
