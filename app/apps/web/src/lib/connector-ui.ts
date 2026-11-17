@@ -169,7 +169,7 @@ export const CONNECTOR_UI: Readonly<Record<ConnectorId, ConnectorUi>> = {
       location: {
         label: 'Location',
         widget: 'place-search',
-        help: 'Optional. Search a place by name, or paste its Facebook Page link or ID.',
+        help: "Optional. Choose a quick pick, type the place's name, or paste its Instagram location link (or its Facebook Page link).",
       },
     },
     connect: {

@@ -13,7 +13,8 @@
  * | reconcile | container status: PUBLISHED found (id by recent-media lookup), FINISHED/IN_PROGRESS     |
  * |           | absent, EXPIRED absent + re-prepare, ERROR rejected; container gone: lookup only         |
  * | verify    | GET /{media_id}?fields=id,permalink (404 / "does not exist" = missing)                  |
- * | places    | GET /pages/search, or GET /{page} for a pasted link or id (spec §4a)                    |
+ * | places    | presets and places used before (no call); GET /pages/search for text, GET /{page} for  |
+ * |           | a pasted link or id; a refused search is a note, not an error (spec §4a, places.ts)     |
  *
  * Operations never touch the database; they return data for the engine to persist.
  * `reconcile` throws `ConnectorError('transient', …, { retryAt })` when it cannot decide yet
@@ -46,6 +47,7 @@ import {
   type PartInput,
   type PartMedia,
   type PlaceResult,
+  type PlaceSearchResult,
   type PrepareOutcome,
   type PreparedRef,
   type ProbeResult,
@@ -56,6 +58,7 @@ import {
 import * as api from './api';
 import { classifyInstagramError, instagramUserMessage, isInvalidLocation, isMissingContainer, isMissingObject, isNotProfessionalAccount, type InstagramErrorClass } from './errors';
 import { manifest } from './manifest';
+import { hasLocation, localPlaces, matchesName, mergePlaces, pagePlace, parsePlaceInput, PLACE_TEXT, SUGGESTION_LIMIT, uncheckedPlace, type PlaceInput } from './places';
 
 const SECOND = 1000;
 const HOUR = 3600 * SECOND;
@@ -217,47 +220,11 @@ function locationParam(settings: InstagramSettings): { location_id?: string } {
   return settings.location ? { location_id: settings.location.id } : {};
 }
 
-/** What the place box holds: a Page id, a Page name from a facebook.com link, or search text. */
-export type PlaceInput = { kind: 'id'; value: string } | { kind: 'name'; value: string } | { kind: 'search'; value: string };
-
-const FACEBOOK_HOSTS = /(^|\.)(facebook\.com|fb\.com)$/i;
-const NOT_A_PAGE_NAME = new Set(['pages', 'profile.php', 'people', 'groups', 'events', 'watch', 'places', 'p', 'pg', 'share']);
-
-export function parsePlaceInput(raw: string): PlaceInput {
-  const q = raw.trim();
-  if (/^\d{1,30}$/.test(q)) return { kind: 'id', value: q };
-  if (!/\s/.test(q)) {
-    let url: URL | null = null;
-    try {
-      url = new URL(/^[a-z]+:\/\//i.test(q) ? q : `https://${q}`);
-    } catch {
-      url = null;
-    }
-    if (url && FACEBOOK_HOSTS.test(url.hostname)) {
-      const id = url.searchParams.get('id');
-      if (id && /^\d{1,30}$/.test(id)) return { kind: 'id', value: id };
-      const parts = url.pathname.split('/').filter(Boolean);
-      // facebook.com/pages/Name/123 or facebook.com/Name-123: a trailing number is the Page id.
-      for (const part of [...parts].reverse()) {
-        const m = /(?:^|-)(\d{5,30})$/.exec(part);
-        if (m?.[1]) return { kind: 'id', value: m[1] };
-      }
-      const first = parts[0];
-      if (first && !NOT_A_PAGE_NAME.has(first.toLowerCase()) && /^[A-Za-z0-9.-]{1,100}$/.test(first)) return { kind: 'name', value: first };
-    }
-  }
-  return { kind: 'search', value: q };
-}
-
-function addressOf(p: api.PageResult): string | null {
-  const l = p.location;
-  if (!l) return null;
-  const parts = [l.street, l.city, l.state, l.country].filter((x): x is string => typeof x === 'string' && x.trim() !== '');
-  return parts.length ? parts.join(', ') : null;
-}
-
-function hasLocation(p: api.PageResult): boolean {
-  return p.location !== undefined && Object.keys(p.location).length > 0;
+/** The note shown when Meta's name search could not run (spec §4a): never an error, the box keeps working. */
+function searchNote(err: ConnectorError): string {
+  if (err.kind === 'auth_revoked') return err.userMessage;
+  if (err.kind === 'transient' || err.kind === 'rate_limited') return PLACE_TEXT.searchBusy;
+  return PLACE_TEXT.searchRefused;
 }
 
 // ================================================================================================
@@ -697,43 +664,81 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
     },
 
     // --------------------------------------------------------------------------------- places (§4a)
-    async searchPlaces(ctx, query): Promise<PlaceResult[]> {
-      const token = await accessToken(ctx);
-      const input = parsePlaceInput(query);
-      const v = version(ctx);
-      if (input.kind !== 'search') {
-        const res = await call(() => api.getPage(ctx.http, { version: v, token, page: input.value, signal: ctx.signal }));
-        if (res.ok) {
-          const parsed = api.pageSchema.safeParse(res.json);
-          if (!parsed.success) throw new ConnectorError('transient', 'Meta returned an unreadable Page; try again.');
-          if (!hasLocation(parsed.data)) {
-            throw new ConnectorError('validation', 'That Facebook Page has no location, so Instagram cannot use it. Choose the Page of a place.', { field: 'location' });
-          }
-          return [{ id: parsed.data.id, name: parsed.data.name || `Facebook Page ${parsed.data.id}`, address: addressOf(parsed.data), checked: true }];
+    async searchPlaces(ctx, { query, known }): Promise<PlaceSearchResult> {
+      const local = localPlaces(known);
+      const q = query.trim();
+      if (q === '') return { items: local.slice(0, SUGGESTION_LIMIT).map((l) => l.place), note: null };
+      const input = parsePlaceInput(q);
+      switch (input.kind) {
+        case 'unusable':
+          return { items: [], note: input.reason };
+        case 'search': {
+          // Presets and places used before match at once; Meta's search adds to them when it may run.
+          const matches = local.filter((l) => matchesName(input.value, l.texts)).map((l) => l.place);
+          const found = await searchByName(ctx, input.value);
+          const items = mergePlaces(matches, found.items);
+          return { items, note: items.length > 0 ? null : found.note };
         }
-        const failure = errorFromResponse(res, ctx.now());
-        if (failure.kind !== 'validation' && failure.kind !== 'permission_missing') throw failure;
-        // Meta would not let this token read the Page. A numeric id is still usable: Instagram checks it at prepare.
-        if (input.kind === 'id') return [{ id: input.value, name: `Facebook Page ${input.value}`, address: null, checked: false }];
-        throw new ConnectorError('validation', "Cloudy could not open that Page link. Paste the Page's numeric ID instead (on the Page: About → Page transparency).", { field: 'location' });
-      }
-      const res = await call(() => api.searchPages(ctx.http, { version: v, token, q: input.value, signal: ctx.signal }));
-      if (!res.ok) {
-        const failure = errorFromResponse(res, ctx.now());
-        if (failure.kind === 'validation' || failure.kind === 'permission_missing') {
-          throw new ConnectorError('permission_missing', "Meta does not let this Instagram connection search places. Paste the place's Facebook Page link or ID instead.", {
-            status: res.status,
-            rule: 'place_search',
-            ...(failure.platformCode ? { platformCode: failure.platformCode } : {}),
-          });
+        case 'id': {
+          // A preset or a place used before keeps its name, and Meta is not asked.
+          const same = local.find((l) => l.place.id === input.value);
+          return { items: [same ? same.place : await pastedPlace(ctx, input)], note: null };
         }
-        throw failure;
+        case 'name':
+          return { items: [await pastedPlace(ctx, input)], note: null };
       }
-      const parsed = api.pageSearchSchema.safeParse(res.json);
-      if (!parsed.success) throw new ConnectorError('transient', 'Meta returned unreadable search results; try again.');
-      return parsed.data.data.filter(hasLocation).map((p) => ({ id: p.id, name: p.name || `Facebook Page ${p.id}`, address: addressOf(p), checked: true }));
     },
   };
+
+  /** Meta's Pages Search (spec §4a). Any refusal becomes the note; the presets still answer. */
+  async function searchByName(ctx: Ctx, text: string): Promise<{ items: PlaceResult[]; note: string | null }> {
+    let res: HttpResponse;
+    try {
+      const token = await accessToken(ctx);
+      res = await call(() => api.searchPages(ctx.http, { version: version(ctx), token, q: text, signal: ctx.signal }));
+    } catch (err) {
+      if (err instanceof ConnectorError) return { items: [], note: searchNote(err) };
+      throw err;
+    }
+    if (!res.ok) return { items: [], note: searchNote(errorFromResponse(res, ctx.now())) };
+    const parsed = api.pageSearchSchema.safeParse(res.json);
+    if (!parsed.success) return { items: [], note: PLACE_TEXT.searchUnreadable };
+    return { items: parsed.data.data.filter(hasLocation).map((p) => pagePlace(p, 'search')), note: null };
+  }
+
+  /**
+   * A pasted Page ID or link (spec §4a). A Page Meta shows without location data is refused. When
+   * Meta will not show the Page, an ID is still usable (unchecked: Instagram checks it when the
+   * post is prepared) and the user names it; a Page username is not. A revoked token is an error.
+   */
+  async function pastedPlace(ctx: Ctx, input: Extract<PlaceInput, { kind: 'id' } | { kind: 'name' }>): Promise<PlaceResult> {
+    let res: HttpResponse | null = null;
+    let failure: ConnectorError | null = null;
+    try {
+      const token = await accessToken(ctx);
+      res = await call(() => api.getPage(ctx.http, { version: version(ctx), token, page: input.value, signal: ctx.signal }));
+    } catch (err) {
+      if (!(err instanceof ConnectorError)) throw err;
+      failure = err;
+    }
+    if (res?.ok) {
+      const parsed = api.pageSchema.safeParse(res.json);
+      if (parsed.success) {
+        if (!hasLocation(parsed.data)) throw new ConnectorError('validation', PLACE_TEXT.noLocation, { field: 'location' });
+        return pagePlace(parsed.data, 'link');
+      }
+      failure = new ConnectorError('transient', 'Meta returned an unreadable Page; try again.');
+    } else if (res) {
+      failure = errorFromResponse(res, ctx.now());
+    }
+    failure ??= new ConnectorError('transient', 'Meta did not answer; try again.');
+    if (failure.kind === 'auth_revoked') throw failure;
+    if (input.kind === 'id') return uncheckedPlace(input.value, input.nameHint);
+    if (failure.kind === 'validation' || failure.kind === 'permission_missing') {
+      throw new ConnectorError('validation', PLACE_TEXT.cannotOpenLink, { field: 'location', ...(failure.platformCode ? { platformCode: failure.platformCode } : {}) });
+    }
+    throw failure;
+  }
 
   /** Status of a previously prepared container: usable (waited until FINISHED) or gone (create a new one). */
   async function reuseStatus(ctx: Ctx, token: string, containerId: string, maxWaitMs: number): Promise<'FINISHED' | 'PUBLISHED' | 'gone'> {

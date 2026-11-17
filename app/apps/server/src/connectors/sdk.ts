@@ -481,19 +481,44 @@ export interface Connector<S = unknown> {
    */
   needsPublicMediaUrl?: boolean | ((postTypeId: string) => boolean);
   /**
-   * Places to tag a post with (platforms/instagram.md §4a), by name or by a pasted page link or id.
-   * Only for connectors whose settings have a `location`. Called from a request; never touches the
-   * database and never logs the query.
+   * Places to tag a post with (platforms/instagram.md §4a). An empty query gives the presets and the
+   * `known` places, with no platform call. Text matches those by name and adds the platform's name
+   * search; a pasted page link or id gives that place. A platform refusal of the name search is a
+   * `note`, not an error. Only for connectors whose settings have a `location` (`{ id, name,
+   * address? }`). Called from a request; never touches the database and never logs the query.
    */
-  searchPlaces?(ctx: Ctx, query: string): Promise<PlaceResult[]>;
+  searchPlaces?(ctx: Ctx, input: PlaceSearchInput): Promise<PlaceSearchResult>;
 }
 
-/** A place a post can be tagged with. `checked` is false when the platform would not let Cloudy look it up. */
-export interface PlaceResult {
+/** A place already used in the workspace (the `location` setting of an earlier post). */
+export interface KnownPlace {
   id: string;
   name: string;
   address: string | null;
+}
+
+export interface PlaceSearchInput {
+  /** What the user typed or pasted (trimmed); empty for the suggestions alone. */
+  query: string;
+  /** Places used on the workspace's earlier posts on this platform, newest first. */
+  known: readonly KnownPlace[];
+}
+
+/** A place a post can be tagged with (shared `Place`). `checked` is false when nobody could confirm it. */
+export interface PlaceResult {
+  id: string;
+  /** Empty when the name is unknown (the user names the place). */
+  name: string;
+  address: string | null;
   checked: boolean;
+  source: 'preset' | 'recent' | 'search' | 'link';
+  nameIsGuess: boolean;
+}
+
+export interface PlaceSearchResult {
+  items: PlaceResult[];
+  /** Why the platform's name search added nothing, when it could not run. */
+  note: string | null;
 }
 
 /** The strategy the engine uses for a channel. */

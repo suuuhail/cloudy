@@ -11,9 +11,10 @@ import { openClientSecret } from '../../src/connectors/platform-apps';
 import { CONNECTORS } from '../../src/connectors/registry';
 import type { Connector } from '../../src/connectors/sdk';
 import { pkceChallenge } from '../../src/connectors/youtube/oauth';
+import { toJson } from '../../src/db/index';
 import { readCredential, tokenSecretSchema } from '../../src/vault/credentials';
 import { useTestDatabase } from '../helpers/db';
-import { cookieFrom, createTestApp, jsonInit, signUp, type TestApp } from '../helpers/fixtures';
+import { cookieFrom, createTestApp, createWorkspace, jsonInit, signUp, type TestApp } from '../helpers/fixtures';
 import { captureLogger, FakePlatform, formOf } from './fake-platform';
 
 const tdb = useTestDatabase();
@@ -200,17 +201,67 @@ describe('Instagram token connect (Unified login, spec v2)', () => {
     const list = (await (await get('/api/channels')).json()) as { items: { id: string; connectorId: string }[] };
     const ig = list.items.find((i) => i.connectorId === 'instagram');
     if (!ig) throw new Error('instagram channel missing');
-    fp.on('GET', `${IG_V}/pages/search`, { json: { data: [{ id: '104023452966123', name: 'Gateway of India', location: { city: 'Mumbai', country: 'India' } }, { id: '7', name: 'No place' }] } });
-    let res = await get(`/api/channels/${ig.id}/places?q=${encodeURIComponent('Gateway')}`);
+    const HOUSTON = { id: '115963528414384', name: 'Houston, Texas', address: 'Texas, United States', checked: true, source: 'preset', nameIsGuess: false };
+    const calls = fp.calls.length;
+    // Before anything is typed: the presets, and no call to Meta.
+    let res = await get(`/api/channels/${ig.id}/places`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ items: [{ id: '104023452966123', name: 'Gateway of India', address: 'Mumbai, India', checked: true }] });
+    expect(await res.json()).toEqual({ items: [HOUSTON], note: null });
+    expect(fp.calls.length).toBe(calls);
+
+    fp.on('GET', `${IG_V}/pages/search`, { json: { data: [{ id: '104023452966123', name: 'Gateway of India', location: { city: 'Mumbai', country: 'India' } }, { id: '7', name: 'No place' }] } });
+    res = await get(`/api/channels/${ig.id}/places?q=${encodeURIComponent('Gateway')}`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ items: [{ id: '104023452966123', name: 'Gateway of India', address: 'Mumbai, India', checked: true, source: 'search', nameIsGuess: false }], note: null });
     // too short to search
     expect((await get(`/api/channels/${ig.id}/places?q=G`)).status).toBe(400);
-    // Meta refuses the search: a clear 422 that says what to do instead
+
+    // Meta refuses the search: the presets still answer, and otherwise a note says how to add a place.
     fp.on('GET', `${IG_V}/pages/search`, { status: 400, json: { error: { message: 'Requires Page Public Metadata Access', type: 'OAuthException', code: 10 } } });
+    res = await get(`/api/channels/${ig.id}/places?q=${encodeURIComponent('Houston, Texas')}`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ items: [HOUSTON], note: null });
     res = await get(`/api/channels/${ig.id}/places?q=Gateway`);
-    expect(res.status).toBe(422);
-    expect(await res.json()).toMatchObject({ code: 'permission_missing', detail: expect.stringContaining('Paste the place') });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ items: [], note: expect.stringContaining('copy its link') });
+
+    // A place used on an earlier post comes back by name, newest first, each place once.
+    const owner = tdb().dbs.owner;
+    const used: [string, Record<string, unknown> | null][] = [
+      ['2026-11-10T10:00:00.000Z', { id: '213385402', name: 'Gateway' }],
+      ['2026-11-11T10:00:00.000Z', { id: '213385402', name: 'Gateway of India', address: 'Mumbai, India' }],
+      ['2026-11-12T10:00:00.000Z', null],
+    ];
+    for (const [at, location] of used) {
+      const piece = await owner.insertInto('piece').values({ workspace_id: workspaceId, base_text: at }).returning('id').executeTakeFirstOrThrow();
+      const settings = { postType: 'reel', shareToFeed: true, ...(location ? { location } : {}) };
+      await owner.insertInto('variant').values({ workspace_id: workspaceId, piece_id: piece.id, channel_id: ig.id, settings: toJson(settings), updated_at: new Date(at) }).execute();
+    }
+    res = await get(`/api/channels/${ig.id}/places`);
+    expect(await res.json()).toEqual({ items: [HOUSTON, { id: '213385402', name: 'Gateway of India', address: 'Mumbai, India', checked: false, source: 'recent', nameIsGuess: false }], note: null });
+    res = await get(`/api/channels/${ig.id}/places?q=gateway`);
+    expect(await res.json()).toMatchObject({ items: [{ id: '213385402', name: 'Gateway of India', source: 'recent' }], note: null });
+
+    // Another workspace's places stay its own.
+    const otherWs = await createWorkspace(owner);
+    const otherChannel = await owner
+      .insertInto('channel')
+      .values({ workspace_id: otherWs, connector_id: 'instagram', external_id: '17841400000000777', display_name: 'Other' })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    const otherPiece = await owner.insertInto('piece').values({ workspace_id: otherWs, base_text: 'theirs' }).returning('id').executeTakeFirstOrThrow();
+    await owner
+      .insertInto('variant')
+      .values({ workspace_id: otherWs, piece_id: otherPiece.id, channel_id: otherChannel.id, settings: toJson({ postType: 'image', location: { id: '999999999', name: 'Their Secret Spot' } }) })
+      .execute();
+    const mine = await (await get(`/api/channels/${ig.id}/places`)).text();
+    expect(mine).not.toContain('Their Secret Spot');
+    expect((await get(`/api/channels/${otherChannel.id}/places`)).status).toBe(404);
+    // Later tests look for "the" Instagram channel: leave only this workspace's.
+    await owner.deleteFrom('variant').where('workspace_id', '=', otherWs).execute();
+    await owner.deleteFrom('piece').where('workspace_id', '=', otherWs).execute();
+    await owner.deleteFrom('channel').where('workspace_id', '=', otherWs).execute();
+    await owner.deleteFrom('workspace').where('id', '=', otherWs).execute();
   });
 
   it('lists the channel, checks it (live quota), has nothing to refresh, and flags a revoked token', async () => {

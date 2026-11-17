@@ -50,6 +50,24 @@ export const INSTAGRAM_PREPARE_LEAD_SECONDS: Readonly<Record<InstagramPostType, 
 /** A Facebook Page ID (spec §4a): the value of `location_id`. */
 export const INSTAGRAM_LOCATION_ID_PATTERN = /^\d{1,30}$/;
 
+/** A place the location box offers without a search (spec §4a "Presets"). */
+export interface InstagramPlacePreset {
+  readonly id: string;
+  readonly name: string;
+  readonly address: string;
+  /** More ways of writing it that find it by name ("Houston TX"). */
+  readonly alsoMatches: readonly string[];
+}
+
+/**
+ * Spec §4a presets. Houston, Texas is 115963528414384: Facebook's place page "Things to do in
+ * Houston, Texas" and Instagram's "Houston, Texas" location page carry that number (both seen
+ * 2026-11-16).
+ */
+export const INSTAGRAM_PLACE_PRESETS: readonly InstagramPlacePreset[] = [
+  { id: '115963528414384', name: 'Houston, Texas', address: 'Texas, United States', alsoMatches: ['Houston TX', 'HTX'] },
+];
+
 const altText = z
   .string()
   .refine((v) => countCodePoints(v) <= INSTAGRAM_LIMITS.altTextMaxChars, `at most ${INSTAGRAM_LIMITS.altTextMaxChars} characters`);
