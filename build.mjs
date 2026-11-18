@@ -5,6 +5,7 @@
  *   dist/server.js        the website: API, web app and signed media (the site's entry file)
  *   dist/engine-tick.js   the publisher, started every minute by cron
  *   dist/migrate.js       creates or updates the database tables (run by hand, once per change)
+ *   dist/browser-check.js the hosting test for Chrome inside Cloudy (run by hand, docs/browser-test.md)
  *   dist/web/             the built web app
  *   dist/migrations/      the SQL files dist/migrate.js applies
  *   dist/build-info.json  what was built, and whether the two modules left outside load
@@ -13,8 +14,9 @@
  * 1. install the app's own packages in `app/` (only when they are not there yet: on Hostinger
  *    every build, on a developer's PC never);
  * 2. build the web app with Vite;
- * 3. bundle the server with esbuild. Everything is bundled except `mysql2` and `sharp`, which
- *    load from the root `node_modules` at run time (sharp has a compiled part);
+ * 3. bundle the server with esbuild. Everything is bundled except `mysql2` and `sharp` (sharp has
+ *    a compiled part), and Chrome's `playwright-core` and `@sparticuz/chromium`, which load from
+ *    the root `node_modules` at run time;
  * 4. copy the web app and the migrations next to the bundles.
  *
  * No secret, host name or folder path is written into `dist/` (the folder path on Hostinger
@@ -24,6 +26,8 @@ import { build } from 'esbuild';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 
 const APP = 'app';
 const SERVER = `${APP}/apps/server`;
@@ -57,13 +61,17 @@ await build({
     server: `${SERVER}/src/main.ts`,
     'engine-tick': `${SERVER}/src/cron/publisher.ts`,
     migrate: `${SERVER}/src/cli/migrate.ts`,
+    // The hosting test for Chrome inside Cloudy (docs/browser-test.md): run once from cron.
+    'browser-check': `${SERVER}/src/cli/browser-check.ts`,
   },
   outdir: 'dist',
   bundle: true,
   platform: 'node',
   format: 'esm',
   target: 'node22',
-  external: ['mysql2', 'mysql2/promise', 'sharp', 'pino-pretty'],
+  // Chrome's two packages load from the root node_modules too: the Chromium one finds its packed
+  // Chrome next to its own code, and Playwright reads files of its own at run time.
+  external: ['mysql2', 'mysql2/promise', 'sharp', 'pino-pretty', 'playwright-core', '@sparticuz/chromium'],
   // Tells the code it runs as a bundle: paths.ts then finds dist/web and dist/migrations, and a
   // command-line module knows it is the entry point only in its own file (cli/is-main.ts).
   define: { __CLOUDY_BUNDLE__: 'true' },
@@ -112,6 +120,16 @@ async function bringsProgram(name, pathOf) {
   }
 }
 
+/** Did `@sparticuz/chromium` bring its packed Chrome? Only its files are looked at; nothing is unpacked. */
+function packedChrome() {
+  try {
+    const entry = createRequire(import.meta.url).resolve('@sparticuz/chromium');
+    return existsSync(join(dirname(entry), '..', 'bin', 'chromium.br')) ? 'ok' : 'missing: the package is installed but its packed Chrome is not there';
+  } catch (err) {
+    return `failed: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`;
+  }
+}
+
 const info = {
   builtAt: new Date().toISOString(),
   node: process.version,
@@ -123,6 +141,12 @@ const info = {
   videoTools: {
     ffmpeg: await bringsProgram('ffmpeg-static', (exported) => exported),
     ffprobe: await bringsProgram('@ffprobe-installer/ffprobe', (exported) => exported?.path),
+  },
+  // Optional: Chrome for browser work on the server (docs/browser-test.md). The packed Chrome only
+  // runs on Linux x64; this says whether the files arrived, not whether it starts.
+  browser: {
+    playwright: await loads('playwright-core'),
+    chrome: packedChrome(),
   },
 };
 await writeFile('dist/build-info.json', JSON.stringify(info, null, 2));
