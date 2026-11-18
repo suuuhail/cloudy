@@ -91,6 +91,68 @@ After a deploy, check:
 3. Upload a short video in the composer. It shows a result per channel (Ready, Fixable or Blocked)
    and not an error.
 
+## Sending posts through a proxy (optional)
+
+The server for this site is in Mumbai ([hosting-facts.md](hosting-facts.md)), so by default every
+request Cloudy sends to YouTube, Instagram and LinkedIn leaves from an Indian address. To make it
+leave from another country, as your phone's VPN does, set one proxy
+([ADR 0008](adr/0008-outbound-proxy.md)).
+
+**What to get.** An HTTP or HTTPS proxy (it must accept CONNECT; a SOCKS-only proxy does not work)
+with a fixed address in the country you want, not a rotating pool, and a user name and password
+(not an allow-list of the server's address, which this hosting does not promise to keep). If it is
+billed by data: each YouTube upload sends the whole video through it. Instagram downloads its video
+from Cloudy's own address unless you also set up the media relay below. The US server in
+[us-proxy-server.md](us-proxy-server.md) is both: a proxy on port 443 and the relay.
+
+**Try it on your PC first.** This tests the login and the country, not whether Hostinger can reach
+the proxy's port (Settings → System tests that, below). It should print the country code, for
+example `US`:
+
+```
+curl.exe -x "http://USER:PASSWORD@HOST:PORT" https://ipinfo.io/country
+```
+
+**Set** these where you set `DATABASE_URL` (hPanel → the website → Environment variables):
+
+| Name | Value |
+|---|---|
+| `OUTBOUND_PROXY_URL` | `http://USER:PASSWORD@HOST:PORT`. In the user name and password, write `#` as `%23`, `@` as `%40`, `/` as `%2F`, `:` as `%3A`, `%` as `%25` |
+| `OUTBOUND_PROXY_COUNTRY` | Optional, for example `US`: Settings → System then fails if the proxy exits anywhere else |
+
+The cron publisher is a second program: it reads its settings from the file its command names with
+`--env-file`. If that is not the file hPanel writes, add the same two lines there. Then redeploy.
+The publisher is the one that sends your posts, so this is the part that matters.
+
+**Check** in Settings → System → Run checks, line "Outbound proxy". Good looks like: *Working through
+HOST:PORT. Requests leave from … in United States (US). … The publisher (cron) uses it too.* The
+publisher part appears after its next run, within a minute.
+
+| What it says | What to do |
+|---|---|
+| The proxy could not be reached | Check host and port. Some hosting plans block outgoing connections on unusual ports: ask the provider for an address on port 443 or 80 |
+| The proxy refused the user name or password (407) | Check the login in `OUTBOUND_PROXY_URL`, and the percent-encoding |
+| The proxy would not open a connection to the destination | The provider's rules do not allow it: ask them |
+| It must exit in United States (US), not … | The provider gave an address in another country: ask for another |
+| The publisher (cron) is NOT using the proxy | The file the cron command names does not have the two lines |
+
+While the proxy is down, posts wait and are tried again on the usual schedule; they are never sent
+from this server's own address. To stop using the proxy, delete both variables and redeploy.
+
+**Instagram's download through the relay (optional).** Instagram fetches each video, image and
+cover from a link Cloudy gives it. With `MEDIA_RELAY_URL` set, that link points at a relay of ours
+that forwards `/m/…` to this site, so Meta downloads from the relay's address instead of Mumbai.
+Set it in both places, like the proxy:
+
+| Name | Value |
+|---|---|
+| `MEDIA_RELAY_URL` | `https://media.cloudy.vernatix.com` (the relay's address, nothing after the host). Leave `MEDIA_PUBLIC_URL` empty |
+
+**Check** in Settings → System → Run checks, line "Public media URL (MEDIA_RELAY_URL)": it passes
+when Cloudy reached its own media through the relay. When the relay is down, the checks Cloudy runs before
+each Instagram post report it before the post is due. To stop using the relay,
+delete the variable and redeploy: Instagram then downloads from this site again.
+
 ## Known limits of this release
 
 - The Sandbox (the built-in fake platform) is not available on Hostinger.

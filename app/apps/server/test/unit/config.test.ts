@@ -211,6 +211,36 @@ describe('config', () => {
     expect(example).not.toMatch(/postgres/i);
   });
 
+  it('takes an optional outbound proxy (OUTBOUND_PROXY_URL) and the country it must exit in', () => {
+    // Not set by default: requests leave from this server's own address.
+    const plain = parseConfig({ ...secrets() });
+    expect(plain.OUTBOUND_PROXY_URL).toBeUndefined();
+    expect(plain.OUTBOUND_PROXY_COUNTRY).toBeUndefined();
+    for (const raw of ['', '   ']) expect(parseConfig({ ...secrets(), OUTBOUND_PROXY_URL: raw }).OUTBOUND_PROXY_URL).toBeUndefined();
+
+    const set = parseConfig({ ...secrets(), OUTBOUND_PROXY_URL: 'http://cloudy:p%40ss@203.0.113.7:8080', OUTBOUND_PROXY_COUNTRY: 'us' });
+    expect(set.OUTBOUND_PROXY_URL).toBe('http://cloudy:p%40ss@203.0.113.7:8080');
+    expect(set.OUTBOUND_PROXY_COUNTRY).toBe('US');
+
+    // A problem is described and never repeats the address: it holds the proxy's password.
+    for (const value of ['socks5://cloudy:S3cretPw@203.0.113.7:1080', 'cloudy:S3cretPw@203.0.113.7:8080', 'http://cloudy:S3cretPw@203.0.113.7:8080/path']) {
+      let message = '';
+      try {
+        parseConfig({ ...secrets(), OUTBOUND_PROXY_URL: value });
+      } catch (err) {
+        expect(err).toBeInstanceOf(ConfigError);
+        message = (err as ConfigError).message;
+      }
+      expect(message, 'a bad address is refused').toContain('OUTBOUND_PROXY_URL');
+      expect(message).not.toContain('S3cretPw');
+    }
+    expect(() => parseConfig({ ...secrets(), OUTBOUND_PROXY_URL: 'socks5://203.0.113.7:1080' })).toThrow(/SOCKS/);
+
+    // A country with no proxy is a half-made setup: refuse to start rather than post directly.
+    expect(() => parseConfig({ ...secrets(), OUTBOUND_PROXY_COUNTRY: 'US' })).toThrow(/OUTBOUND_PROXY_COUNTRY.*needs OUTBOUND_PROXY_URL/s);
+    expect(() => parseConfig({ ...secrets(), OUTBOUND_PROXY_URL: 'http://203.0.113.7:8080', OUTBOUND_PROXY_COUNTRY: 'USA' })).toThrow(/two-letter/);
+  });
+
   it('points the migrations folder at the MariaDB schema', () => {
     expect(MIGRATIONS_DIR.replace(/\\/g, '/')).toMatch(/apps\/server\/src\/db\/migrations-mariadb$/);
   });

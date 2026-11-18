@@ -24,6 +24,8 @@ Answers to the open questions in [PLAN.md](PLAN.md) §2, measured on the real pl
 
 - **Request time limit.** An answer that keeps sending data is not cut: a 150 s stream completed. A request that sends **nothing** is answered by the proxy with 504 after 120 s.
 - **Outside network.** YouTube, Google sign-in, Instagram, LinkedIn (API and sign-in) and the dead-man-switch service are all reachable.
+- **Where the server is.** Its host name in the report starts `in-mum-`, Hostinger's Mumbai (India) data centre, so requests the app sends leave from an Indian address. (Recorded 2026-11-15 from the 2026-11-12 report; hPanel shows the location too. See [ADR 0008](adr/0008-outbound-proxy.md).)
+- **Outgoing ports.** Only 465 and 587 (to `smtp.hostinger.com`) and 443 (to the platforms) have been tried. Whether a proxy on another port can be reached has **not** been measured: Settings → System answers it once a proxy is set.
 - **Timers inside cron:** at most 6 ms late over a 55 s run.
 - **Limits:** 1,400 processes for the account; the memory limit could not be read from inside the app.
 - **Build:** Hostinger builds on Linux x64 with Node 22.23.5 and npm 10.9.9; every module loaded at build time.

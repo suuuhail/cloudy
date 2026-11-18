@@ -72,7 +72,10 @@ export async function runPublisher(deps: PublisherDeps, opts: PublisherRunOption
   const graceMs = opts.graceMs ?? PUBLISHER_GRACE_MS;
 
   const held = await withNamedLock(dbs.worker, publisherLockPurpose(config.AUTH_SECRET), async (lock) => {
-    const beat = () => void writeHeartbeat(config.dataDir, PUBLISHER_HEARTBEAT).catch((err: unknown) => log.warn({ err }, 'could not write the publisher heartbeat'));
+    // The heartbeat also says whether this run sends through the outbound proxy, which is what the
+    // website's doctor compares with its own setting (docs/adr/0008-outbound-proxy.md).
+    const egress = config.OUTBOUND_PROXY_URL === undefined ? 'direct' : 'proxy';
+    const beat = () => void writeHeartbeat(config.dataDir, PUBLISHER_HEARTBEAT, new Date(), { egress }).catch((err: unknown) => log.warn({ err }, 'could not write the publisher heartbeat'));
     beat();
     const beating = setInterval(beat, HEARTBEAT_EVERY_MS);
     try {
@@ -118,7 +121,8 @@ async function main(): Promise<void> {
 
   const dbs = createDatabases(config.runtimeDatabaseUrl, { onError: (err) => log.warn({ err }, 'idle database connection error') });
   setDatabases(dbs);
-  const http = new HttpClient({ log: log.child({ component: 'http' }) });
+  const http = new HttpClient({ log: log.child({ component: 'http' }), ...(config.OUTBOUND_PROXY_URL ? { proxyUrl: config.OUTBOUND_PROXY_URL } : {}) });
+  log.info({ outboundProxy: http.proxyLabel !== null }, 'publisher started');
   // The last line of defence against a run that hangs: cron must be able to start a new one.
   const force = setTimeout(() => process.exit(1), PUBLISHER_RUN_MS + PUBLISHER_GRACE_MS + 120_000);
   force.unref();

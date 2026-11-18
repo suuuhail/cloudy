@@ -45,7 +45,10 @@ describe('doctor: database checks', () => {
     expect(checks.db_tenancy?.detail).toBe(`${TENANT_TABLES.length} tenant tables keyed by workspace, ${SCHEMA_FOREIGN_KEYS.length} foreign keys in place`);
     // The old role and row-level-security check is gone; the ids of the ones that stayed are unchanged.
     expect(res.checks.map((c) => c.id)).not.toContain('rls');
-    expect(res.checks.map((c) => c.id)).toEqual(['node', ...DATABASE_CHECKS, 'kek', 'ffmpeg', 'ffprobe', 'disk', 'instagram_version', 'linkedin_version', 'youtube_app']);
+    expect(res.checks.map((c) => c.id)).toEqual(['node', ...DATABASE_CHECKS, 'kek', 'ffmpeg', 'ffprobe', 'outbound_proxy', 'disk', 'instagram_version', 'linkedin_version', 'youtube_app']);
+    // No proxy is set in this configuration: said plainly, and nothing to fail.
+    expect(checks.outbound_proxy).toMatchObject({ status: 'pass' });
+    expect(checks.outbound_proxy?.detail).toMatch(/^Not set: .*own address/);
     expect(res.summary.pass + res.summary.warn + res.summary.fail).toBe(res.checks.length);
   });
 
