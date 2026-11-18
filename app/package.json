@@ -30,6 +30,7 @@
     "test:chaos": "vitest run --config apps/server/vitest.chaos.config.ts",
     "test:mariadb": "vitest run --config apps/server/vitest.mariadb.config.ts",
     "doctor": "tsx apps/server/src/cli/doctor.ts",
+    "browser-check": "tsx apps/server/src/cli/browser-check.ts",
     "clean-room": "tsx scripts/clean-room.ts"
   },
   "devDependencies": {

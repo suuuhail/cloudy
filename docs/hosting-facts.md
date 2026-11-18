@@ -2,7 +2,7 @@
 
 Answers to the open questions in [PLAN.md](PLAN.md) §2, measured on the real plan with the test app in [`spike/`](../spike/README.md). Each answer carries the date it was measured. Update this file, not the plan, when a fact changes.
 
-**Status: first probe run 2026-11-12.** The test app is deployed at `cloudy.vernatix.com`. Most questions are answered. Still open: how late cron starts over a longer period (1), the cold-start delay (8), the 30-minute cron limit, SSH (9) and mail sign-in (10).
+**Status: first probe run 2026-11-12.** The test app is deployed at `cloudy.vernatix.com`. Most questions are answered. Still open: how late cron starts over a longer period (1), the cold-start delay (8), the 30-minute cron limit, SSH (9), mail sign-in (10) and Chrome (11, added 2026-11-17).
 
 ## Answers
 
@@ -18,6 +18,7 @@ Answers to the open questions in [PLAN.md](PLAN.md) §2, measured on the real pl
 | 8 | Cold-start delay; how long until an idle app is stopped | **Stopped after roughly 4.5 to 8 minutes without requests** (270 s, 431 s, 446 s, 481 s seen), with a SIGTERM the app can catch. Cold-start delay not measured yet: the app was already awake when the probe ran | 2026-11-12 |
 | 9 | Is SSH enabled on the plan? | Not known. The app's own user has no login shell (`/sbin/nologin`), which does not settle it. Check hPanel → Advanced → SSH Access | — |
 | 10 | Can Node send mail through a Hostinger mailbox? | Ports 465 and 587 on `smtp.hostinger.com` are open from the server. Sign-in not tested (no mailbox set) | 2026-11-12 |
+| 11 | Can a Chrome started from cron run here, how much memory does it use, and does Whop let it in? | **Not measured yet.** The test is `dist/browser-check.js`, run once from a temporary cron job ([browser-test.md](browser-test.md)). It decides whether Content Rewards submissions can run on Hostinger itself (option A) | — |
 
 **Also measured (2026-11-12):**
 
