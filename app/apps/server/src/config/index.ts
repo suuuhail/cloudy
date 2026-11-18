@@ -18,7 +18,8 @@ export interface Config extends Omit<EnvConfig, 'ENABLE_SANDBOX'> {
   readonly hosted: boolean;
   /**
    * True when signed media (/m/:token) is served by the main app at APP_URL, with no second
-   * listener: MEDIA_PUBLIC_URL is empty and APP_URL is https. MEDIA_PUBLIC_URL then holds APP_URL's origin.
+   * listener: MEDIA_PUBLIC_URL is empty and APP_URL is https. MEDIA_PUBLIC_URL then holds
+   * MEDIA_RELAY_URL when it is set (a relay that forwards /m/… here), else APP_URL's origin.
    */
   readonly mediaOnMainAddress: boolean;
   /**
@@ -83,7 +84,7 @@ export function parseConfig(raw: Record<string, string | undefined>): Config {
   return Object.freeze({
     ...c,
     ENABLE_SANDBOX: c.ENABLE_SANDBOX ?? c.HOSTING === 'local',
-    MEDIA_PUBLIC_URL: mediaOnMainAddress ? appOrigin : c.MEDIA_PUBLIC_URL,
+    MEDIA_PUBLIC_URL: mediaOnMainAddress ? (c.MEDIA_RELAY_URL ?? appOrigin) : c.MEDIA_PUBLIC_URL,
     hosted: c.HOSTING === 'hostinger',
     mediaOnMainAddress,
     runtimeDatabaseUrl: c.APP_DATABASE_URL ?? c.DATABASE_URL,

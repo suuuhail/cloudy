@@ -122,7 +122,7 @@ async function main(): Promise<void> {
 
   const vault = Vault.fromBase64(config.CLOUDCLIPP_KEK);
   setVault(vault);
-  const http = new HttpClient({ log: log.child({ component: 'http' }) });
+  const http = new HttpClient({ log: log.child({ component: 'http' }), ...(config.OUTBOUND_PROXY_URL ? { proxyUrl: config.OUTBOUND_PROXY_URL } : {}) });
 
   const media = createMediaService({ config, dbs, log, vault });
   const sandbox = config.ENABLE_SANDBOX ? createSandboxPlatform({ persistPath: join(config.dataDir, 'sandbox.json') }) : undefined;
@@ -149,6 +149,7 @@ async function main(): Promise<void> {
       mediaPort: config.mediaOnMainAddress ? 'main address' : config.MEDIA_PORT,
       serveWeb,
       databaseLogin: config.APP_DATABASE_URL ? 'APP_DATABASE_URL (second login)' : 'DATABASE_URL (one login)',
+      outboundProxy: http.proxyLabel !== null,
       sandbox: config.ENABLE_SANDBOX ? sandboxBaseUrl(config.PORT) : false,
     },
     config.hosted ? `Cloudy is serving ${config.appOrigin}` : `CloudClipp API on http://localhost:${config.PORT}, media listener on http://localhost:${config.MEDIA_PORT}`,

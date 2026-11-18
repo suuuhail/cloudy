@@ -46,7 +46,7 @@ The Meta app stays in **Development mode**. Meta: Standard Access "is enough to 
 
 ## 4. Publishing flow and engine mapping
 
-All calls go to `https://graph.facebook.com/{INSTAGRAM_GRAPH_VERSION}`. Meta's reference shows **v27.0** as the latest version; v1 pinned v25.0 (**verify** that the pinned version is still supported, and raise it). Media is passed as **public HTTPS URLs** (`MEDIA_PUBLIC_URL + /m/:token`; on Hostinger that is `APP_URL/m/…`). Meta: "the media must be hosted on a publicly accessible server at the time of the attempt", and URLs should contain only US-ASCII characters. Cloudy's signed links already do.
+All calls go to `https://graph.facebook.com/{INSTAGRAM_GRAPH_VERSION}`. Meta's reference shows **v27.0** as the latest version; v1 pinned v25.0 (**verify** that the pinned version is still supported, and raise it). Media is passed as **public HTTPS URLs** (`MEDIA_PUBLIC_URL + /m/:token`; on Hostinger that is `APP_URL/m/…`, or `MEDIA_RELAY_URL/m/…` when a relay is set: ADR 0008 §7). Meta: "the media must be hosted on a publicly accessible server at the time of the attempt", and URLs should contain only US-ASCII characters. Cloudy's signed links already do.
 
 The parameter names are the same as in v1 (`image_url`, `video_url`, `media_type`, `caption`, `is_carousel_item`, `children`, `share_to_feed`, `cover_url`, `thumb_offset`).
 

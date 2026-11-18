@@ -13,14 +13,21 @@
  * - Redirects are never followed: the response is returned as it is. (Following one would let a
  *   platform answer steer a request, and its Authorization header, to another host.)
  * - Response bodies are read with a byte cap, so a hostile answer cannot fill the process's memory.
+ * - **Outbound proxy** (`proxyUrl`, docs/adr/0008-outbound-proxy.md): every request leaves through
+ *   the HTTP(S) proxy by a CONNECT tunnel, except one to this machine itself (loopback). There is
+ *   no fallback: when the proxy cannot be used the request fails, and it is never sent directly.
+ *   A failure while the tunnel is being built (the proxy is unreachable, refuses the login or the
+ *   destination, or hangs up) is `sent: 'no'`: no byte of the request has left. Anything after
+ *   that is classified as without a proxy. The proxy's login is never logged or put in an error.
  * - Logs method, host, path (query removed), status and duration. Never headers or bodies.
  * - `fetch` is injectable for tests.
  */
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
 import { BlockList, isIP } from 'node:net';
-import { Agent, fetch as undiciFetch } from 'undici';
+import { Agent, ProxyAgent, fetch as undiciFetch } from 'undici';
 import type { Logger } from '../log';
 import { redactString } from '../log';
+import { parseProxyUrl } from './proxy-url';
 
 /** Request body accepted by fetch (string, bytes, ReadableStream, URLSearchParams…). */
 export type HttpBody = NonNullable<RequestInit['body']>;
@@ -251,6 +258,60 @@ const NOT_SENT_CODES = new Set([
   'SELF_SIGNED_CERT_IN_CHAIN',
 ]);
 
+/** An address of this machine itself: never sent through the proxy (the proxy could not reach it, and it is nobody's platform). */
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  const family = isIP(host);
+  if (family === 4) return host.startsWith('127.');
+  if (family === 6) return host === '::1' || /^::ffff:(?:127\.|7f)/.test(host);
+  return false;
+}
+
+/** Socket codes of a proxy that cannot be reached: through a proxy this process never connects to the platform itself. */
+const PROXY_UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EAI_FAIL',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+function proxyError(message: string, code: string, cause: unknown): HttpTransportError {
+  return new HttpTransportError(message, { sent: 'no', phase: 'connect', code, cause });
+}
+
+/**
+ * A failure of the proxy's own leg, told from the error alone; nothing of the request has left in
+ * any of these. undici reports a tunnel the proxy would not open as an aborted request whose
+ * message starts "Proxy response (407) !== 200", a proxy that hangs up while the tunnel is being
+ * built as UND_ERR_PRX_CONN, and a failed TLS connection to an https proxy as UND_ERR_PRX_TLS.
+ * test/unit/http-proxy.test.ts pins these to the pinned undici version.
+ */
+function proxyFailure(err: unknown): HttpTransportError | undefined {
+  let e: unknown = err;
+  for (let i = 0; i < 5 && e; i++, e = (e as { cause?: unknown }).cause) {
+    const code = (e as { code?: unknown }).code;
+    const message = (e as { message?: unknown }).message;
+    if (code === 'UND_ERR_ABORTED' && typeof message === 'string') {
+      const refused = /^Proxy response \((\d{3})\) !== 200/.exec(message);
+      if (refused?.[1]) {
+        const status = Number(refused[1]);
+        return status === 407
+          ? proxyError('the proxy refused the user name or password (407)', 'EPROXY_AUTH', err)
+          : proxyError(`the proxy would not open a connection to the destination (${status})`, 'EPROXY_REFUSED', err);
+      }
+    }
+    if (code === 'UND_ERR_PRX_TLS') return proxyError('the secure connection to the proxy failed', 'EPROXY_TLS', err);
+    if (code === 'UND_ERR_PRX_CONN') return proxyError('the proxy closed the connection while opening the tunnel', 'EPROXY_CONNECT', err);
+    if (typeof code === 'string' && PROXY_UNREACHABLE_CODES.has(code)) return proxyError(`the proxy could not be reached (${code})`, 'EPROXY_UNREACHABLE', err);
+  }
+  return undefined;
+}
+
 function errorCode(err: unknown): string | undefined {
   let e: unknown = err;
   for (let i = 0; i < 5 && e; i++) {
@@ -306,6 +367,12 @@ export interface HttpClientOptions {
   now?: () => Date;
   /** Override sleeping between GET retries (tests). */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Send every request through this HTTP(S) proxy, except one to this machine itself (OUTBOUND_PROXY_URL).
+   * The address holds the proxy's login: it is handed to the connection code and nowhere else.
+   * Ignored when `fetch` is injected (a test double makes no connection).
+   */
+  proxyUrl?: string;
 }
 
 export class HttpClient {
@@ -315,23 +382,36 @@ export class HttpClient {
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #platformAgent: Agent | undefined;
   readonly #guardedAgent: Agent | undefined;
+  readonly #proxyAgent: ProxyAgent | undefined;
+  readonly #proxyLabel: string | null;
 
   constructor(opts: HttpClientOptions = {}) {
     this.#log = opts.log;
     this.#now = opts.now ?? (() => new Date());
     this.#sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    const proxy = opts.proxyUrl === undefined ? null : parseProxyUrl(opts.proxyUrl);
+    this.#proxyLabel = proxy?.label ?? null;
     if (opts.fetch) {
       this.#fetch = opts.fetch;
     } else {
       this.#platformAgent = new Agent({ connect: { timeout: 10_000 } });
       this.#guardedAgent = new Agent({ connect: { timeout: 10_000, lookup: guardedLookup } });
+      // proxyTunnel: a CONNECT tunnel for every destination (platform hosts are all https, which
+      // tunnels anyway), so the proxy never sees a request in the clear. Certificates of the
+      // platform and of an https proxy are checked as usual.
+      if (proxy) this.#proxyAgent = new ProxyAgent({ uri: proxy.href, proxyTunnel: true, connectTimeout: 10_000 });
       this.#fetch = undiciFetch as unknown as FetchLike;
     }
   }
 
+  /** `host:port` of the proxy, without its login, or null when requests go out directly. */
+  get proxyLabel(): string | null {
+    return this.#proxyLabel;
+  }
+
   /** Closes pooled connections (main.ts shutdown). */
   async close(): Promise<void> {
-    await Promise.allSettled([this.#platformAgent?.close(), this.#guardedAgent?.close()]);
+    await Promise.allSettled([this.#platformAgent?.close(), this.#guardedAgent?.close(), this.#proxyAgent?.close()]);
   }
 
   async request(req: HttpRequest): Promise<HttpResponse> {
@@ -364,7 +444,9 @@ export class HttpClient {
     const maxAttempts = retryable ? 1 + GET_RETRY_BACKOFF_MS.length : 1;
     const started = Date.now();
     const deadlineAt = started + req.deadlineMs;
-    const logBase = { op: req.op, method: req.method, host: url.host, path: loggablePath(url) };
+    // Through the proxy unless the destination is this machine. With a proxy set there is no other way out.
+    const viaProxy = this.#proxyAgent !== undefined && !isLoopbackHost(url.hostname);
+    const logBase = { op: req.op, method: req.method, host: url.host, path: loggablePath(url), ...(viaProxy ? { proxy: true } : {}) };
 
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -382,7 +464,11 @@ export class HttpClient {
           redirect: 'manual',
           ...(streaming ? { duplex: 'half' as const } : {}),
         };
-        const agent = req.guard === 'public' ? this.#guardedAgent : this.#platformAgent;
+        // The address guard (guard: 'public') resolves names itself at connect time, which a proxy
+        // makes impossible: the proxy resolves them, outside this machine's network. What stays is
+        // the check above for literal private addresses and local names, which runs for every
+        // request, and each connector's rule that a platform answer's address is the platform's own.
+        const agent = viaProxy ? this.#proxyAgent : req.guard === 'public' ? this.#guardedAgent : this.#platformAgent;
         if (agent) init.dispatcher = agent;
         const res = await this.#fetch(url.toString(), init);
         let text: string | undefined;
@@ -423,7 +509,7 @@ export class HttpClient {
         return out;
       } catch (err) {
         const durationMs = Date.now() - t0;
-        const transport = this.#classify(err, timeout, req.signal);
+        const transport = this.#classify(err, timeout, req.signal, viaProxy);
         this.#log?.debug({ ...logBase, error: transport.code ?? transport.phase, sent: transport.sent, durationMs, attempt }, 'http failed');
         lastError = transport;
         const canRetry =
@@ -446,12 +532,16 @@ export class HttpClient {
       : new HttpTransportError(`${req.method} ${url.host}${loggablePath(url)} ran out of time`, { sent: 'no', phase: 'timeout' });
   }
 
-  #classify(err: unknown, timeout: AbortSignal, outer: AbortSignal | undefined): HttpTransportError {
+  #classify(err: unknown, timeout: AbortSignal, outer: AbortSignal | undefined, viaProxy: boolean): HttpTransportError {
     if (err instanceof HttpTransportError) return err;
     const guard = findGuardError(err);
     if (guard) return guard;
     if (outer?.aborted) return new HttpTransportError('request aborted', { sent: 'maybe', phase: 'aborted', cause: err });
     if (timeout.aborted) return new HttpTransportError('request deadline exceeded', { sent: 'maybe', phase: 'timeout', code: 'ETIMEDOUT', cause: err });
+    if (viaProxy) {
+      const proxy = proxyFailure(err);
+      if (proxy) return proxy;
+    }
     const code = errorCode(err);
     if (code && NOT_SENT_CODES.has(code)) return new HttpTransportError(`could not connect (${code})`, { sent: 'no', phase: 'connect', code, cause: err });
     return new HttpTransportError(`connection failed${code ? ` (${code})` : ''}`, { sent: 'maybe', phase: 'send', ...(code ? { code } : {}), cause: err });

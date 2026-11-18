@@ -71,6 +71,34 @@ describe('HOSTING=hostinger settings', () => {
     expect(local.mediaOnMainAddress).toBe(false);
     expect(local.MEDIA_PUBLIC_URL).toBeUndefined();
   });
+
+  it('hands out media links on the relay (MEDIA_RELAY_URL) while still serving /m/… on the main address', async () => {
+    const c = hosted({ MEDIA_RELAY_URL: 'https://media.example.com/' });
+    expect(c.mediaOnMainAddress).toBe(true);
+    expect(c.MEDIA_RELAY_URL).toBe('https://media.example.com');
+    expect(c.MEDIA_PUBLIC_URL).toBe('https://media.example.com');
+    // The relay forwards with the site's own Host header, so the main app must still answer /m/….
+    const ta = createTestApp(tdb(), { config: c });
+    const res = await ta.app.request('/m/not-a-real-token', { method: 'HEAD', headers: { host: 'cloudy.example.com' } });
+    expect(res.status).not.toBe(421);
+    expect(res.headers.get(MEDIA_LISTENER_HEADER)).toBe('1');
+  });
+
+  it('refuses a relay that cannot work', () => {
+    const problems = (overrides: Record<string, string>): string[] => {
+      try {
+        hosted(overrides);
+        return [];
+      } catch (err) {
+        if (!(err instanceof ConfigError)) throw err;
+        return err.issues.map((i) => i.path);
+      }
+    };
+    expect(problems({ MEDIA_RELAY_URL: 'http://media.example.com' })).toContain('MEDIA_RELAY_URL');
+    expect(problems({ MEDIA_RELAY_URL: 'https://media.example.com/m' })).toContain('MEDIA_RELAY_URL');
+    expect(problems({ MEDIA_RELAY_URL: 'https://user:pass@media.example.com' })).toContain('MEDIA_RELAY_URL');
+    expect(problems({ MEDIA_RELAY_URL: 'https://media.example.com', MEDIA_PUBLIC_URL: 'https://tunnel.example.com' })).toContain('MEDIA_RELAY_URL');
+  });
 });
 
 describe('claiming the install with the setup key', () => {

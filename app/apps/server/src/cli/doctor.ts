@@ -18,6 +18,7 @@ import { checkMediaListenerReachable } from '../media/reachability';
 import { SCHEMA_FOREIGN_KEYS, TENANT_TABLES, TENANT_WORKSPACE_KEYS, type DB } from '../db/types';
 import { keyIdFor, decodeKek } from '../vault/index';
 import { isMainModule } from './is-main';
+import { outboundProxyCheck } from './outbound-proxy-check';
 
 const GB = 1024 ** 3;
 
@@ -515,6 +516,9 @@ async function runChecks(deps: DoctorDeps, checks: DoctorCheck[], f: typeof fetc
     }
   }
 
+  // The outbound proxy (docs/adr/0008-outbound-proxy.md): set or not, working, which country, and does cron use it too.
+  checks.push(await outboundProxyCheck({ config, ...(deps.offline ? { offline: true } : {}) }));
+
   // Disk space in DATA_DIR
   try {
     let dir = config.dataDir;
@@ -578,7 +582,12 @@ async function runChecks(deps: DoctorDeps, checks: DoctorCheck[], f: typeof fetc
       // Only our media listener sets the x-cloudclipp-media marker, so a tunnel's own error page
       // (502/530, another app) is not mistaken for it.
       const r = await checkMediaListenerReachable(config.MEDIA_PUBLIC_URL, { fetch: f, timeoutMs: 5000 });
-      checks.push(check('media_public_url', 'Public media URL (MEDIA_PUBLIC_URL)', r.ok ? 'pass' : 'fail', `${config.MEDIA_PUBLIC_URL}: ${r.detail}`));
+      // With a relay (MEDIA_RELAY_URL), the check goes through it: a pass proves the whole path.
+      const viaRelay = config.mediaOnMainAddress && config.MEDIA_RELAY_URL !== undefined;
+      const hint = !r.ok && viaRelay ? ' Check the media relay on the US proxy server (docs/us-proxy-server.md).' : '';
+      checks.push(
+        check('media_public_url', viaRelay ? 'Public media URL (MEDIA_RELAY_URL)' : 'Public media URL (MEDIA_PUBLIC_URL)', r.ok ? 'pass' : 'fail', `${config.MEDIA_PUBLIC_URL}: ${r.detail}${hint}`),
+      );
     }
 
     // Clock skew against googleapis.com
