@@ -488,6 +488,37 @@ export interface Connector<S = unknown> {
    * address? }`). Called from a request; never touches the database and never logs the query.
    */
   searchPlaces?(ctx: Ctx, input: PlaceSearchInput): Promise<PlaceSearchResult>;
+  /**
+   * Tracks from the platform's own audio library (platforms/instagram.md §4b). An empty query gives
+   * what the platform calls trending. A platform refusal is a `note`, not an error. Only for
+   * connectors whose settings have an `audio` (`{ id, type, title, artist?, … }`). Called from a
+   * request; never touches the database and never logs the query.
+   */
+  searchAudio?(ctx: Ctx, input: AudioSearchInput): Promise<AudioSearchResult>;
+}
+
+export interface AudioSearchInput {
+  type: 'music' | 'original_sound';
+  /** What the user typed (trimmed); empty for trending. */
+  query: string;
+}
+
+/** A track a post can use (shared `AudioTrack`). Picture and preview are https links or null. */
+export interface AudioTrackResult {
+  id: string;
+  type: 'music' | 'original_sound';
+  title: string;
+  artist: string | null;
+  username: string | null;
+  durationMs: number | null;
+  coverUrl: string | null;
+  previewUrl: string | null;
+}
+
+export interface AudioSearchResult {
+  items: AudioTrackResult[];
+  /** Why the search gave nothing, when the platform could not run it. */
+  note: string | null;
 }
 
 /** A place already used in the workspace (the `location` setting of an earlier post). */

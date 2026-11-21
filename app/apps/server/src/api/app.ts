@@ -78,7 +78,8 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
               scriptSrc: ["'self'"],
               styleSrc: ["'self'", "'unsafe-inline'"],
               imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-              mediaSrc: ["'self'", 'blob:'],
+              // https: Instagram's audio previews play straight from Meta (platforms/instagram.md §4b).
+              mediaSrc: ["'self'", 'blob:', 'https:'],
               fontSrc: ["'self'", 'data:'],
               connectSrc: ["'self'"],
               objectSrc: ["'none'"],

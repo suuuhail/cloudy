@@ -747,3 +747,142 @@ describe('instagram location (spec §4a)', () => {
     });
   });
 });
+
+describe('instagram audio on reels (spec §4b)', () => {
+  const SONG = { id: '587784541076604', type: 'music' as const, title: 'Sunny Days', artist: 'The Examples' };
+
+  it('sends audio_configuration on the reel container only, with both volumes', async () => {
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media`, [{ json: { id: 'ctr-r' } }, { json: { id: 'ctr-i' } }]);
+    fp.on('GET', /\/v27\.0\/ctr-/, { json: { status_code: 'FINISHED' } });
+    await fast.prepare(ctxFor(fp), part('reel', [media(VID_ID, 'video')]), settings({ postType: 'reel', audio: { ...SONG, audioVolume: 80, videoVolume: 30 } }), null);
+    // Left on an image post (the editor hides the box there): ignored.
+    await fast.prepare(ctxFor(fp), part('image', [media(IMG_ID, 'image')]), settings({ postType: 'image', audio: { ...SONG, audioVolume: 100, videoVolume: 100 } }), null);
+    const forms = fp.callsTo('POST', `${V}/${IG}/media`).map((c) => Object.fromEntries(formOf(c)));
+    expect(forms[0]).toMatchObject({ media_type: 'REELS' });
+    expect(JSON.parse(forms[0]?.audio_configuration ?? 'null')).toEqual({ audio_id: SONG.id, audio_volume: 80, video_volume: 30 });
+    expect(forms[1]?.audio_configuration).toBeUndefined();
+    expect(forms[0]?.audio_name).toBeUndefined();
+  });
+
+  it('volumes default to 100; a reel without audio is prepared as before; adding a track prepares a new container', async () => {
+    expect(instagramSettingsSchema.parse({ postType: 'reel', audio: SONG }).audio).toEqual({ ...SONG, audioVolume: 100, videoVolume: 100 });
+    const fp = new FakePlatform();
+    fp.on('POST', `${V}/${IG}/media`, [{ json: { id: 'ctr-1' } }, { json: { id: 'ctr-2' } }]);
+    fp.on('GET', /\/v27\.0\/ctr-/, { json: { status_code: 'FINISHED' } });
+    const p = part('reel', [media(VID_ID, 'video')]);
+    const plain = await fast.prepare(ctxFor(fp), p, settings({ postType: 'reel' }), null);
+    expect(Object.keys(Object.fromEntries(formOf(fp.callsTo('POST', `${V}/${IG}/media`)[0]!)))).not.toContain('audio_configuration');
+    if (plain.status !== 'prepared') throw new Error('expected prepared');
+    // Same settings again: the container is reused, no new POST.
+    const again = await fast.prepare(ctxFor(fp), p, settings({ postType: 'reel' }), plain.preparedRef);
+    expect(again.status).toBe('prepared');
+    expect(fp.callsTo('POST', `${V}/${IG}/media`).length).toBe(1);
+    const withSong = await fast.prepare(ctxFor(fp), p, instagramSettingsSchema.parse({ postType: 'reel', audio: SONG }), plain.preparedRef);
+    expect(withSong.status).toBe('prepared');
+    expect(fp.callsTo('POST', `${V}/${IG}/media`).length).toBe(2);
+  });
+
+  it('refuses a bad audio id, an empty title, an unknown type or a volume outside 1 to 100', () => {
+    const ok = { postType: 'reel', audio: SONG };
+    expect(instagramSettingsSchema.safeParse(ok).success).toBe(true);
+    expect(instagramSettingsSchema.safeParse({ ...ok, audio: { ...SONG, id: 'a b' } }).success).toBe(false);
+    expect(instagramSettingsSchema.safeParse({ ...ok, audio: { ...SONG, title: ' ' } }).success).toBe(false);
+    expect(instagramSettingsSchema.safeParse({ ...ok, audio: { ...SONG, audioVolume: 0 } }).success).toBe(false);
+    expect(instagramSettingsSchema.safeParse({ ...ok, audio: { ...SONG, videoVolume: 101 } }).success).toBe(false);
+    expect(instagramSettingsSchema.safeParse({ ...ok, audio: { ...SONG, videoVolume: 50.5 } }).success).toBe(false);
+    expect(instagramSettingsSchema.safeParse({ ...ok, audio: { ...SONG, type: 'sfx' } }).success).toBe(false);
+  });
+
+  describe('searching tracks', () => {
+    const search = (fp: FakePlatform, type: 'music' | 'original_sound', query: string, log?: ReturnType<typeof captureLogger>['log']) =>
+      instagramConnector.searchAudio!(ctxFor(fp, log ? { log } : {}), { type, query });
+
+    it('music: trending without a query, then a search; reads the fields Meta documents', async () => {
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/ig_audio`, {
+        json: {
+          data: [
+            {
+              audio_id: '587784541076604',
+              title: 'Sunny Days',
+              display_artist: 'The Examples',
+              duration_in_ms: 83_400,
+              audio_type: 'music',
+              cover_artwork_thumbnail_uri: 'https://scontent.example.fbcdn.net/cover.jpg',
+              download_url: 'https://audio.example.fbcdn.net/preview.m4a',
+              is_ads_eligible: true,
+            },
+            { audio_id: 1234, title: 'Night Drive', display_artist: null, duration_in_ms: null, cover_artwork_thumbnail_url: 'http://insecure.example/cover.jpg', download_url: null },
+            { audio_id: '587784541076604', title: 'Sunny Days (again)' },
+            { audio_id: '999', title: '' },
+            { title: 'No id' },
+          ],
+        },
+      });
+      const trending = await search(fp, 'music', '');
+      expect(trending).toEqual({
+        items: [
+          {
+            id: '587784541076604',
+            type: 'music',
+            title: 'Sunny Days',
+            artist: 'The Examples',
+            username: null,
+            durationMs: 83_400,
+            coverUrl: 'https://scontent.example.fbcdn.net/cover.jpg',
+            previewUrl: 'https://audio.example.fbcdn.net/preview.m4a',
+          },
+          { id: '1234', type: 'music', title: 'Night Drive', artist: null, username: null, durationMs: null, coverUrl: null, previewUrl: null },
+        ],
+        note: null,
+      });
+      await search(fp, 'music', '  sunny  ');
+      const [first, second] = fp.callsTo('GET', `${V}/ig_audio`);
+      expect(first?.url.searchParams.get('audio_type')).toBe('music');
+      expect(first?.url.searchParams.get('user_id')).toBe(IG);
+      expect(first?.url.searchParams.has('search_query')).toBe(false);
+      expect(second?.url.searchParams.get('search_query')).toBe('sunny');
+    });
+
+    it('original sounds: the account instead of an artist, its picture as the cover', async () => {
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/ig_audio`, {
+        json: { data: [{ audio_id: '42', title: 'Original audio', ig_username: '@cloudy.demo', profile_picture_url: 'https://pic.example.cdninstagram.com/p.jpg', duration_in_ms: 15_000 }] },
+      });
+      expect(await search(fp, 'original_sound', 'demo')).toEqual({
+        items: [{ id: '42', type: 'original_sound', title: 'Original audio', artist: null, username: 'cloudy.demo', durationMs: 15_000, coverUrl: 'https://pic.example.cdninstagram.com/p.jpg', previewUrl: null }],
+        note: null,
+      });
+      expect(fp.callsTo('GET', `${V}/ig_audio`)[0]?.url.searchParams.get('audio_type')).toBe('original_sound');
+    });
+
+    it('notes, never errors: Meta busy, a revoked token, a refusal, an unreadable list', async () => {
+      const busy = new FakePlatform();
+      busy.on('GET', `${V}/ig_audio`, () => {
+        throw transportError('ECONNRESET');
+      });
+      expect(await search(busy, 'music', '')).toEqual({ items: [], note: expect.stringContaining('Try again in a moment') });
+      const revoked = new FakePlatform();
+      revoked.on('GET', `${V}/ig_audio`, graphError(400, 190, 463, 'Session has expired.'));
+      expect(await search(revoked, 'music', 'sunny')).toEqual({ items: [], note: 'Instagram access expired or was revoked. Paste a new token.' });
+      const refused = new FakePlatform();
+      refused.on('GET', `${V}/ig_audio`, graphError(400, 10, undefined, 'Application does not have permission for this action'));
+      expect(await search(refused, 'music', 'sunny')).toEqual({ items: [], note: expect.stringContaining('Instagram did not allow an audio search for this account') });
+      const odd = new FakePlatform();
+      odd.on('GET', `${V}/ig_audio`, { json: { data: 'nope' } });
+      expect(await search(odd, 'music', 'sunny')).toEqual({ items: [], note: expect.stringContaining('unreadable') });
+    });
+
+    it('never logs the search text or the token', async () => {
+      const cap = captureLogger();
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/ig_audio`, { json: { data: [] } });
+      await search(fp, 'music', 'secret-song-name', cap.log);
+      expect(fp.calls).toHaveLength(1);
+      const text = cap.text();
+      expect(text).not.toContain('secret-song-name');
+      expect(text).not.toContain(TOKEN);
+    });
+  });
+});

@@ -264,6 +264,57 @@ describe('Instagram token connect (Unified login, spec v2)', () => {
     await owner.deleteFrom('workspace').where('id', '=', otherWs).execute();
   });
 
+  it('searches Instagram audio for a reel through the channel (spec §4b)', async () => {
+    const list = (await (await get('/api/channels')).json()) as { items: { id: string; connectorId: string }[] };
+    const ig = list.items.find((i) => i.connectorId === 'instagram');
+    if (!ig) throw new Error('instagram channel missing');
+    const SONG = { id: '587784541076604', type: 'music', title: 'Sunny Days', artist: 'The Examples', username: null, durationMs: 83_400, coverUrl: null, previewUrl: 'https://audio.example.fbcdn.net/p.m4a' };
+    fp.on('GET', `${IG_V}/ig_audio`, { json: { data: [{ audio_id: SONG.id, title: SONG.title, display_artist: SONG.artist, duration_in_ms: SONG.durationMs, download_url: SONG.previewUrl }] } });
+
+    // No query: trending music, asked for with the channel's own account and token.
+    let res = await get(`/api/channels/${ig.id}/audio`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ items: [SONG], note: null });
+    let call = fp.callsTo('GET', `${IG_V}/ig_audio`).at(-1);
+    expect(call?.url.searchParams.get('audio_type')).toBe('music');
+    expect(call?.url.searchParams.get('user_id')).toBe(IG);
+    expect([IG_TOKEN, IG_TOKEN_2]).toContain(call?.url.searchParams.get('access_token'));
+    expect(call?.url.searchParams.has('search_query')).toBe(false);
+
+    res = await get(`/api/channels/${ig.id}/audio?type=original_sound&q=${encodeURIComponent('sunny days')}`);
+    expect(res.status).toBe(200);
+    call = fp.callsTo('GET', `${IG_V}/ig_audio`).at(-1);
+    expect(call?.url.searchParams.get('audio_type')).toBe('original_sound');
+    expect(call?.url.searchParams.get('search_query')).toBe('sunny days');
+    expect(((await res.json()) as { items: { type: string }[] }).items.map((t) => t.type)).toEqual(['original_sound']);
+
+    // A bad type is refused before Meta is asked.
+    const before = fp.calls.length;
+    expect((await get(`/api/channels/${ig.id}/audio?type=sfx`)).status).toBe(400);
+    expect(fp.calls.length).toBe(before);
+
+    // Meta refuses: a note, never an error.
+    fp.on('GET', `${IG_V}/ig_audio`, { status: 400, json: { error: { message: 'Application does not have permission for this action', type: 'OAuthException', code: 10 } } });
+    res = await get(`/api/channels/${ig.id}/audio?q=sunny`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ items: [], note: expect.stringContaining('Instagram did not allow an audio search') });
+
+    // The search text and the token stay out of the logs.
+    expect(cap.text()).not.toContain('sunny days');
+    for (const secret of [IG_TOKEN, IG_TOKEN_2]) expect(cap.text()).not.toContain(secret);
+  });
+
+  it('has no audio search for channels whose platform has none', async () => {
+    const owner = tdb().dbs.owner;
+    const yt = await owner
+      .insertInto('channel')
+      .values({ workspace_id: workspaceId, connector_id: 'youtube', external_id: 'UCaudiotestchannel00001', display_name: 'No audio here' })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    expect((await get(`/api/channels/${yt.id}/audio`)).status).toBe(404);
+    await owner.deleteFrom('channel').where('id', '=', yt.id).execute();
+  });
+
   it('lists the channel, checks it (live quota), has nothing to refresh, and flags a revoked token', async () => {
     const list = (await (await get('/api/channels')).json()) as { items: { id: string; connectorId: string }[] };
     const ig = list.items.find((i) => i.connectorId === 'instagram');

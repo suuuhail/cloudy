@@ -47,6 +47,16 @@ export const INSTAGRAM_PREPARE_LEAD_SECONDS: Readonly<Record<InstagramPostType, 
   reel: 20 * 60,
 };
 
+/** Spec §4b: the two kinds of track Meta's Audio API searches (`audio_type`). */
+export const INSTAGRAM_AUDIO_TYPES = ['music', 'original_sound'] as const;
+export type InstagramAudioType = (typeof INSTAGRAM_AUDIO_TYPES)[number];
+
+/** An `audio_id` from Meta's Audio API (spec §4b). Meta's samples are numbers; letters, `_` and `-` are allowed to be safe. */
+export const INSTAGRAM_AUDIO_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Spec §4b: `audio_volume` and `video_volume` are whole numbers 1 to 100, default 100. */
+export const INSTAGRAM_AUDIO_VOLUME = { min: 1, max: 100, default: 100 } as const;
+
 /** A Facebook Page ID (spec §4a): the value of `location_id`. */
 export const INSTAGRAM_LOCATION_ID_PATTERN = /^\d{1,30}$/;
 
@@ -89,6 +99,22 @@ export const instagramSettingsSchema = z.object({
       id: z.string().regex(INSTAGRAM_LOCATION_ID_PATTERN, 'not a Facebook Page ID'),
       name: z.string().trim().min(1).max(200),
       address: z.string().max(300).optional(),
+    })
+    .optional(),
+  /**
+   * Reels: a track from Instagram's audio library (`audio_configuration`, spec §4b). Title and
+   * artist are for display only. Ignored on image and carousel posts.
+   */
+  audio: z
+    .object({
+      id: z.string().regex(INSTAGRAM_AUDIO_ID_PATTERN, 'not an Instagram audio id'),
+      type: z.enum(INSTAGRAM_AUDIO_TYPES),
+      title: z.string().trim().min(1).max(300),
+      artist: z.string().max(300).optional(),
+      /** The track's volume (`audio_volume`). */
+      audioVolume: z.number().int().min(INSTAGRAM_AUDIO_VOLUME.min).max(INSTAGRAM_AUDIO_VOLUME.max).default(INSTAGRAM_AUDIO_VOLUME.default),
+      /** The reel's own sound (`video_volume`). */
+      videoVolume: z.number().int().min(INSTAGRAM_AUDIO_VOLUME.min).max(INSTAGRAM_AUDIO_VOLUME.max).default(INSTAGRAM_AUDIO_VOLUME.default),
     })
     .optional(),
 });
