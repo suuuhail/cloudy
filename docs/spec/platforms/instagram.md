@@ -1,6 +1,6 @@
 # Platform rules: Instagram (Instagram API with Unified login)
 
-*Status: **v2, 2026-11-14**, accepted by the owner with [ADR 0006](../../adr/0006-instagram-unified-login.md). **§4a (location) added 2026-11-16 at the owner's request, and revised the same day (presets with Houston, Texas, places by name, Instagram location links); proposed until the owner accepts it.** It replaces v1 (2026-11-11), which used the Instagram API with Instagram Login on `graph.instagram.com`. Sources: Meta's Instagram Platform documentation, read 2026-11-14 (listed at the end). Items marked **(verify)** are not stated on Meta's pages or need a real token to confirm; if the docs or a real call differ, they win and this file gets updated. §8 lists what changes from v1.*
+*Status: **v2, 2026-11-14**, accepted by the owner with [ADR 0006](../../adr/0006-instagram-unified-login.md). **§4a (location) added 2026-11-16 at the owner's request, and revised the same day (presets with Houston, Texas, places by name, Instagram location links); proposed until the owner accepts it. §4b (audio on Reels) added 2026-11-20 at the owner's request; proposed until the owner accepts it.** It replaces v1 (2026-11-11), which used the Instagram API with Instagram Login on `graph.instagram.com`. Sources: Meta's Instagram Platform documentation, read 2026-11-14 (listed at the end). Items marked **(verify)** are not stated on Meta's pages or need a real token to confirm; if the docs or a real call differ, they win and this file gets updated. §8 lists what changes from v1.*
 
 ## 1. What M1 supports
 
@@ -11,7 +11,8 @@
   - `carousel`: 2 to 10 items, images and/or videos (**verify**: Meta's page lists up to 20 items; use the number the docs state);
   - `reel`: one video, with the optional `share_to_feed` and cover.
 - **Location** on image, reel and carousel posts (§4a, added 2026-11-16).
-- **Not in M1:** stories, user tags, collaborators, product tags, first comment, music, partnership-ad labels.
+- **Audio** on reels: a track from Instagram's own audio library, searched from the post editor (§4b, added 2026-11-20).
+- **Not in M1:** stories, user tags, collaborators, product tags, first comment, music on image or carousel posts, partnership-ad labels.
 
 ## 2. Connection: pasted token (owner's own Meta app, owned by a business portfolio)
 
@@ -101,6 +102,31 @@ The owner asked for a location option on Instagram posts and chose **search by n
 
 **Privacy.** The search text and results are not logged or stored; only the chosen `{ id, name, address }` is saved with the post.
 
+## 4b. Audio on Reels (added 2026-11-20, proposed)
+
+The owner asked to add audio to Instagram posts, searchable from the post editor (the Launch pad). Meta added an **Instagram Audio API** on 2026-06-01 ("Applies to all versions"), so Cloudy uses Instagram's own audio library: nothing is mixed into the video file, and Instagram shows the track on the Reel like one picked in the app.
+
+**What Meta documents** (Audio API page, changelog entry of 2026-06-01, IG User media reference; read 2026-11-20):
+- The Audio API is "available with both the Instagram API with Facebook Login and the Instagram API with Unified Login". It is not supported on the Instagram API with Instagram Login. Cloudy uses Unified login (ADR 0006). The page asks for a "User access token"; whether the token Cloudy holds (§3) is accepted is not stated (**verify**).
+- Permissions: `instagram_basic` and `instagram_content_publish`, the two Cloudy already has. No new permission is named. App Review and rate limits are not stated (**verify**).
+- **Search:** `GET /ig_audio?audio_type={music|original_sound}&user_id={ig_id}&search_query={text}`. Without `search_query`, "trending original sounds or music are returned by default". Paging parameters are not stated; Cloudy reads the first page only.
+- Each result has `audio_id`, `title`, `duration_in_ms`, and for music `display_artist` and a cover (`cover_artwork_thumbnail_uri`; the metadata call names it `cover_artwork_thumbnail_url`), for original sounds `ig_username` and `profile_picture_url`. `download_url` is a preview link that expires after about 1.5 days and may be null. The selection "may vary from what appears in the native app": the API returns audio authorized for third-party use.
+- **Attach:** `POST /{ig_id}/media` with `media_type=REELS` takes `audio_configuration`, a JSON object: `audio_id` (required), `audio_volume` and `video_volume` (whole numbers 1 to 100, default 100; `video_volume` is the reel's own sound). No start offset is documented, so Cloudy offers none. The audio page's samples use v22.0 and the v27.0 media reference does not list `audio_configuration` (**verify** on the pinned version with the first real reel).
+- `audio_name` is a different parameter: it renames the reel's own sound once. Cloudy does not send it.
+- Changelog 2026-07-30: `media_url` is left out for videos with licensed audio. Cloudy never reads `media_url` (it reads the id, permalink, caption, time and type), so nothing changes.
+
+**Setting.** Each Instagram variant has an optional `audio`: `{ id, type, title, artist?, audioVolume, videoVolume }`. `type` is `music` or `original_sound`; `title` and `artist` are for showing only; both volumes are whole numbers 1 to 100, default 100. Only reels use it: it is sent as `audio_configuration` (`{"audio_id","audio_volume","video_volume"}`) on the reel container, and ignored on image and carousel posts (the editor shows the box for reels only). For reels it is part of the container fingerprint, so changing the track or a volume prepares a new container. A reel without audio is prepared exactly as before.
+
+**Picking a track** (an "Audio" box under the reel settings). `GET /api/channels/:id/audio?type=music|original_sound&q=`, with the channel's own token.
+- Two tabs, **Music** and **Original sounds**. Before typing: what Meta returns as trending. Typing searches after a pause.
+- Each result shows its cover, title, artist (or @username), length, and a play button for the preview when Meta gives one. One click picks the track.
+- The picked track shows two sliders, **Music volume** and **Original sound volume** (1 = almost silent; Meta does not allow 0), and a Remove button.
+- When Meta refuses or fails the search, that is a note under the box, never an error: busy ("Try again in a moment"), a revoked token (its own message), or a refusal ("Instagram did not allow an audio search for this account: …").
+
+**Errors.** A refusal of the chosen audio when the reel is prepared follows §6 (no audio-specific error code is documented yet; **verify**). Prepare runs 20 minutes before the reel is due (§4), so a refused track is reported before the due time.
+
+**Privacy.** The search text and results are not logged or stored; only the chosen `{ id, type, title, artist?, audioVolume, videoVolume }` is saved with the post. Preview links and covers are shown by the browser straight from Meta and are not stored.
+
 ## 5. Limits (manifest data)
 
 | Item | Limit |
@@ -170,6 +196,7 @@ Also to update with the code: the error messages naming the old permission, the 
 8. The publishing error codes and sub-codes on this host.
 9. That the pinned version works, or which version to pin.
 10. Whether this token may use Pages Search and read a Page (§4a; Meta's pages, read 2026-11-16, point to no), the numeric code of INVALID_LOCATION_ID, and that the Houston, Texas preset (115963528414384) is accepted as `location_id`.
+11. That this token may use the Audio API (§4b): `GET /ig_audio` answers, and a reel container with `audio_configuration` is accepted on the pinned version; the error a refused track gives.
 
 ## Sources (read 2026-11-14)
 
@@ -186,4 +213,5 @@ Also to update with the code: the error messages naming the old permission, the 
 - Page reference (read 2026-11-16): https://developers.facebook.com/docs/graph-api/reference/page
 - Instagram Platform error codes (read 2026-11-16): https://developers.facebook.com/documentation/instagram-platform/instagram-graph-api/reference/error-codes
 - Business verification: https://developers.facebook.com/documentation/development/release/business-verification
-- Changelog: https://developers.facebook.com/documentation/instagram-platform/changelog
+- Changelog: https://developers.facebook.com/documentation/instagram-platform/changelog (read again 2026-11-20 for §4b: entries of 2026-06-01 and 2026-07-30)
+- Audio API (read 2026-11-20): https://developers.facebook.com/docs/instagram-platform/content-publishing/audio-api

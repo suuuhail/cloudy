@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { MediaThumb } from '../../components/MediaThumb';
 import { Field, Input, RadioCards, Select, Switch, Textarea, ToggleChip } from '../../components/ui';
 import { cn } from '../../lib/cn';
+import { AudioSearch } from './AudioSearch';
 import { PlaceSearch } from './PlaceSearch';
 import { isFieldVisible, settingsFieldId, settingsFields, type FieldSpec } from './schema-form';
 import { TagInput } from './TagInput';
@@ -205,6 +206,8 @@ function FieldControl({
     }
     case 'place-search':
       return group(<PlaceSearch fieldId={fieldId} channelId={channelId} value={value} onChange={onChange} labelledBy={labelId} describedBy={describedBy} />);
+    case 'audio-search':
+      return group(<AudioSearch fieldId={fieldId} channelId={channelId} value={value} onChange={onChange} labelledBy={labelId} describedBy={describedBy} />);
     case 'text':
     default:
       return (

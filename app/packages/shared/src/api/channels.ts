@@ -170,6 +170,42 @@ export const placeSearchResponseSchema = z.object({
 });
 export type PlaceSearchResponse = z.infer<typeof placeSearchResponseSchema>;
 
+/**
+ * GET /api/channels/:id/audio?type=…&q=… (platforms/instagram.md §4b): tracks a reel can use. With
+ * no `q` (or an empty one): what the platform offers as trending for that type.
+ */
+export const AUDIO_TRACK_TYPES = ['music', 'original_sound'] as const;
+export type AudioTrackType = (typeof AUDIO_TRACK_TYPES)[number];
+
+export const audioSearchQuerySchema = z.object({
+  type: z.enum(AUDIO_TRACK_TYPES).default('music'),
+  q: z.string().trim().max(100).default(''),
+});
+export type AudioSearchQuery = z.infer<typeof audioSearchQuerySchema>;
+
+export const audioTrackSchema = z.object({
+  id: z.string(),
+  type: z.enum(AUDIO_TRACK_TYPES),
+  title: z.string(),
+  /** Music: the artist. Original sounds: null (see `username`). */
+  artist: z.string().nullable(),
+  /** Original sounds: the account whose sound it is, without the @. */
+  username: z.string().nullable(),
+  durationMs: z.number().int().nullable(),
+  /** An https picture (album cover, or the account's picture), straight from the platform. */
+  coverUrl: z.string().nullable(),
+  /** An https preview the browser may play; it expires (Meta: about 1.5 days). */
+  previewUrl: z.string().nullable(),
+});
+export type AudioTrack = z.infer<typeof audioTrackSchema>;
+
+export const audioSearchResponseSchema = z.object({
+  items: z.array(audioTrackSchema),
+  /** Why the platform's search gave nothing, when it could not run (for example, Meta refused it). */
+  note: z.string().nullable(),
+});
+export type AudioSearchResponse = z.infer<typeof audioSearchResponseSchema>;
+
 // ---------------------------------------------------------------- connect flows
 
 /**

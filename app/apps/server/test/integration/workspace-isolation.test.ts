@@ -147,6 +147,7 @@ describe('one workspace cannot reach another through the API', () => {
       ['POST', `/api/channels/${channelB}/refresh`],
       ['POST', `/api/channels/${channelB}/check`],
       ['GET', `/api/channels/${channelB}/places?q=Mumbai`],
+      ['GET', `/api/channels/${channelB}/audio?q=Mumbai`],
     ] as const) {
       const res = await send(method, path);
       expect(res.status, `${method} ${path}`).toBe(404);

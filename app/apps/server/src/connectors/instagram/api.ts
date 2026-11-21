@@ -218,3 +218,38 @@ export function getPage(http: HttpClient, o: CallOpts & { page: string }): Promi
     ...sig(o.signal),
   });
 }
+
+// ------------------------------------------------------------------ audio (§4b)
+
+const nullableText = z.string().nullish();
+
+/** One track of `GET /ig_audio` (Audio API). Meta's table and samples differ on some names and types: both are read. */
+export const audioItemSchema = z.object({
+  audio_id: idSchema,
+  title: nullableText,
+  display_artist: nullableText,
+  duration_in_ms: z.number().nullish(),
+  audio_type: z.union([z.string(), z.number()]).nullish(),
+  cover_artwork_thumbnail_uri: nullableText,
+  cover_artwork_thumbnail_url: nullableText,
+  download_url: nullableText,
+  ig_username: nullableText,
+  profile_picture_url: nullableText,
+});
+export type AudioItem = z.infer<typeof audioItemSchema>;
+
+/** The list comes as `{ data: [...] }` like other Graph lists. */
+export const audioSearchSchema = z.object({ data: z.array(z.unknown()) });
+
+/**
+ * `GET /ig_audio?audio_type=…&user_id={ig_id}[&search_query=…]` (Audio API, spec §4b). Without a
+ * query Meta returns trending audio. The query is not logged (the client logs the path only).
+ */
+export function searchAudio(http: HttpClient, o: CallOpts & { igUserId: string; type: 'music' | 'original_sound'; q: string }): Promise<HttpResponse> {
+  return http.get(`${graphBase(o.version)}/ig_audio`, {
+    query: { audio_type: o.type, user_id: o.igUserId, ...(o.q !== '' ? { search_query: o.q } : {}), access_token: o.token },
+    deadlineMs: DEADLINES.read,
+    op: 'ig.audio_search',
+    ...sig(o.signal),
+  });
+}

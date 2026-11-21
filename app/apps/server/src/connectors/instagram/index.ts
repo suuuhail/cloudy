@@ -15,6 +15,8 @@
  * | verify    | GET /{media_id}?fields=id,permalink (404 / "does not exist" = missing)                  |
  * | places    | presets and places used before (no call); GET /pages/search for text, GET /{page} for  |
  * |           | a pasted link or id; a refused search is a note, not an error (spec §4a, places.ts)     |
+ * | audio     | GET /ig_audio (trending without a query); a refused search is a note (spec §4b,        |
+ * |           | audio.ts); a reel's track goes into its container as `audio_configuration`             |
  *
  * Operations never touch the database; they return data for the engine to persist.
  * `reconcile` throws `ConnectorError('transient', …, { retryAt })` when it cannot decide yet
@@ -38,6 +40,7 @@ import {
   outcomes,
   platformId,
   type AttemptInput,
+  type AudioSearchResult,
   type ConnectCtx,
   type Connector,
   type CredentialData,
@@ -56,6 +59,7 @@ import {
   type VerifyResult,
 } from '../sdk';
 import * as api from './api';
+import { AUDIO_TEXT, audioFingerprint, audioParam, audioSearchNote, tracksOf } from './audio';
 import { classifyInstagramError, instagramUserMessage, isInvalidLocation, isMissingContainer, isMissingObject, isNotProfessionalAccount, type InstagramErrorClass } from './errors';
 import { manifest } from './manifest';
 import { hasLocation, localPlaces, matchesName, mergePlaces, pagePlace, parsePlaceInput, PLACE_TEXT, SUGGESTION_LIMIT, uncheckedPlace, type PlaceInput } from './places';
@@ -153,6 +157,8 @@ function fingerprintOf(ctx: Ctx, part: PartInput, settings: InstagramSettings): 
     coverAssetId: settings.coverAssetId ?? null,
     // Only when set, so posts without a location keep the fingerprint they had before §4a.
     ...(settings.location ? { location: settings.location.id } : {}),
+    // Reels only, and only when set, so reels without audio keep their fingerprint (spec §4b).
+    ...(part.postTypeId === 'reel' ? audioFingerprint(settings) : {}),
   };
   return createHash('sha256').update(JSON.stringify(material)).digest('hex');
 }
@@ -320,6 +326,7 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
         caption,
         share_to_feed: settings.shareToFeed ? 'true' : 'false',
         ...locationParam(settings),
+        ...audioParam(settings),
       };
       if (settings.coverAssetId) params.cover_url = publicUrl(ctx, settings.coverAssetId, null);
       else if (settings.thumbOffsetMs !== undefined) params.thumb_offset = String(settings.thumbOffsetMs);
@@ -687,6 +694,22 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
         case 'name':
           return { items: [await pastedPlace(ctx, input)], note: null };
       }
+    },
+
+    // --------------------------------------------------------------------------------- audio (§4b)
+    async searchAudio(ctx, { type, query }): Promise<AudioSearchResult> {
+      let res: HttpResponse;
+      try {
+        const token = await accessToken(ctx);
+        res = await call(() => api.searchAudio(ctx.http, { version: version(ctx), token, igUserId: ctx.channel.externalId, type, q: query.trim(), signal: ctx.signal }));
+      } catch (err) {
+        if (err instanceof ConnectorError) return { items: [], note: audioSearchNote(err) };
+        throw err;
+      }
+      if (!res.ok) return { items: [], note: audioSearchNote(errorFromResponse(res, ctx.now())) };
+      const parsed = api.audioSearchSchema.safeParse(res.json);
+      if (!parsed.success) return { items: [], note: AUDIO_TEXT.searchUnreadable };
+      return { items: tracksOf(parsed.data.data, type), note: null };
     },
   };
 

@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsForm } from './SettingsForm';
 
 const searchPlaces = vi.fn();
-vi.mock('../../lib/api', () => ({ api: { searchPlaces: (...args: unknown[]) => searchPlaces(...args) } }));
+// A reel's form also has the audio box (§4b); it gets an empty list here.
+vi.mock('../../lib/api', () => ({ api: { searchPlaces: (...args: unknown[]) => searchPlaces(...args), searchAudio: async () => ({ items: [], note: null }) } }));
 
 const CHANNEL = '11111111-1111-4111-8111-111111111111';
 const HOUSTON = { id: '115963528414384', name: 'Houston, Texas', address: 'Texas, United States', checked: true, source: 'preset', nameIsGuess: false };

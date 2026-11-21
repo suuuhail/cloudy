@@ -15,7 +15,7 @@ import {
   type YoutubePrivacy,
 } from '@cloudclipp/shared';
 
-export type FieldWidget = 'radio-cards' | 'switch' | 'text' | 'textarea' | 'tags' | 'select' | 'yes-no' | 'per-image-text' | 'image-picker' | 'milliseconds' | 'multi-chips' | 'place-search' | 'hidden';
+export type FieldWidget = 'radio-cards' | 'switch' | 'text' | 'textarea' | 'tags' | 'select' | 'yes-no' | 'per-image-text' | 'image-picker' | 'milliseconds' | 'multi-chips' | 'place-search' | 'audio-search' | 'hidden';
 
 export interface FieldOption {
   value: string;
@@ -170,6 +170,12 @@ export const CONNECTOR_UI: Readonly<Record<ConnectorId, ConnectorUi>> = {
         label: 'Location',
         widget: 'place-search',
         help: "Optional. Choose a quick pick, type the place's name, or paste its Instagram location link (or its Facebook Page link).",
+      },
+      audio: {
+        label: 'Audio',
+        widget: 'audio-search',
+        help: "Optional. Music or an original sound from Instagram's own library; Instagram adds it when the reel is posted.",
+        showWhen: { key: 'postType', equals: ['reel'] },
       },
     },
     connect: {

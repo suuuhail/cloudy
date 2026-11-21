@@ -9,6 +9,8 @@
  * POST   /api/channels/:id/check      -> channelCheckResponseSchema (connector.probe())
  * GET    /api/channels/:id/places?q=  -> placeSearchResponseSchema (connector.searchPlaces() with the places used
  *                                       before, platforms/instagram.md §4a; no `q`: suggestions only)
+ * GET    /api/channels/:id/audio?type=&q= -> audioSearchResponseSchema (connector.searchAudio(), platforms/
+ *                                       instagram.md §4b; no `q`: the platform's trending tracks)
  *
  * Platform-agnostic: everything platform-specific comes from the connector manifest, the connector
  * operations and the CONNECTOR_SETUP data. Every query names the workspace itself (`workspace_id`
@@ -23,6 +25,8 @@ import {
   isConnectorId,
   listChannelsResponseSchema,
   listConnectorsResponseSchema,
+  audioSearchQuerySchema,
+  audioSearchResponseSchema,
   placeSearchQuerySchema,
   placeSearchResponseSchema,
   settingsJsonSchema,
@@ -673,6 +677,19 @@ export function channelRoutes(deps: AppDeps): Hono<AppEnv> {
     const ctx = await routeCtx(deps, row, c.var.log.child({ channel_id: id }));
     const result = await connector.searchPlaces(ctx, { query: q, known });
     return respond(c, placeSearchResponseSchema, result);
+  });
+
+  r.get('/api/channels/:id/audio', async (c) => {
+    const id = uuidParam(c, 'id');
+    const workspaceId = c.var.workspaceId;
+    const { type, q } = parseQuery(c, audioSearchQuerySchema);
+    const row = await loadChannel(deps, workspaceId, id);
+    const connector = connectorFor(deps, row.connector_id);
+    if (!connector.searchAudio) throw problems.notFound('Audio search for this channel');
+    // The search text is not logged (spec §4b): only the channel id goes into the log context.
+    const ctx = await routeCtx(deps, row, c.var.log.child({ channel_id: id }));
+    const result = await connector.searchAudio(ctx, { type, query: q });
+    return respond(c, audioSearchResponseSchema, result);
   });
 
   return r;
