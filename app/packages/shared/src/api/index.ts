@@ -6,4 +6,5 @@ export * from './campaigns';
 export * from './deliveries';
 export * from './system';
 export * from './users';
+export * from './api-keys';
 export * from './endpoints';

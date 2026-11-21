@@ -3,10 +3,10 @@
  *
  * Route files export `xxxRoutes(deps: AppDeps): Hono<AppEnv>` and use full paths (`/api/...`).
  * Authenticated routes (everything under /api except /api/auth/*, /api/health, /api/healthz,
- * /api/install, /api/password-reset) run after `requireSession`, which sets `user`, `workspaceId`,
- * `role` and `isOwner`.
+ * /api/install, /api/password-reset) run after `requireSessionOrKey`, which sets `user`,
+ * `workspaceId`, `role`, `isOwner` and `apiKey`.
  */
-import type { ConnectorId, MemberRole } from '@cloudclipp/shared';
+import type { ApiKeyScope, ConnectorId, MemberRole } from '@cloudclipp/shared';
 import type { Auth } from '../auth/index';
 import type { Config } from '../config/index';
 import type { Connector } from '../connectors/sdk';
@@ -39,6 +39,11 @@ export type AppEnv = {
      * reaches the Users page and Settings → Platform apps; for anyone else those routes do not exist.
      */
     isOwner: boolean;
+    /**
+     * Set when a program called with an API key (ADR 0011), null for the signed-in browser. A key
+     * request runs as the key's user, in their workspace, with `isOwner` false.
+     */
+    apiKey: { id: string; scopes: readonly ApiKeyScope[] } | null;
   };
 };
 

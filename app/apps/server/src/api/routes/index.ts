@@ -16,9 +16,11 @@
  * | campaigns.ts        | labels (not engine) |
  * | users.ts            | invited users (ADR 0009), the owner only |
  * | password-reset.ts   | invited users (ADR 0009), public |
+ * | api-keys.ts         | API keys (ADR 0011), the signed-in browser only |
  */
 import type { Hono } from 'hono';
 import type { AppDeps, AppEnv } from '../types';
+import { apiKeyRoutes } from './api-keys';
 import { appCredentialRoutes } from './app-credentials';
 import { campaignRoutes } from './campaigns';
 import { channelRoutes } from './channels';
@@ -46,5 +48,6 @@ export function mountRoutes(app: Hono<AppEnv>, deps: AppDeps): void {
   app.route('/', campaignRoutes(deps));
   app.route('/', userRoutes(deps));
   app.route('/', passwordResetRoutes(deps));
+  app.route('/', apiKeyRoutes(deps));
   if (deps.config.ENABLE_SANDBOX) app.route('/', sandboxRoutes(deps));
 }

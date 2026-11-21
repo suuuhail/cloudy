@@ -56,6 +56,45 @@ export const createPieceBodySchema = z.object({
 });
 export type CreatePieceBody = z.input<typeof createPieceBodySchema>;
 
+/**
+ * A program's own name for a post (ADR 0011), for example `thecube-sc26/01/yt-main`: letters,
+ * digits and `. _ : / @ -`, starting with a letter or digit.
+ */
+export const clientRefSchema = z
+  .string()
+  .max(200)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/, 'Use letters, digits and . _ : / @ - only, starting with a letter or digit');
+
+/**
+ * The body POST /api/pieces accepts: the piece itself, plus two things for programs (ADR 0011).
+ * The server turns it into a `createPieceBodySchema` body before the engine sees it.
+ *
+ * - `doc` may be left out: the server then builds the editor document from `text`
+ *   (`textToDoc`, one paragraph per line), so a program never needs the editor's format.
+ * - `clientRef`: the same `clientRef` twice in one workspace gives back the post made the first
+ *   time (200, header `x-cloudy-replayed: true`), never a second post. Sent again with a
+ *   different body, it is refused (409 `client_ref_conflict`).
+ */
+export const createPieceRequestSchema = createPieceBodySchema.extend({
+  doc: jsonObjectSchema.optional(),
+  clientRef: clientRefSchema.optional(),
+});
+export type CreatePieceRequest = z.input<typeof createPieceRequestSchema>;
+
+/** Set on a POST /api/pieces answer that gives back the post an earlier request with the same `clientRef` made. */
+export const REPLAYED_HEADER = 'x-cloudy-replayed';
+
+/**
+ * An editor document holding `text`, one paragraph per line (a blank line is an empty
+ * paragraph). The composer reads such a document back as the same text.
+ */
+export function textToDoc(text: string): { type: 'doc'; content: ({ type: 'paragraph' } | { type: 'paragraph'; content: { type: 'text'; text: string }[] })[] } {
+  return {
+    type: 'doc',
+    content: text.split(/\r?\n/).map((line) => (line.length ? { type: 'paragraph' as const, content: [{ type: 'text' as const, text: line }] } : { type: 'paragraph' as const })),
+  };
+}
+
 export const pieceSchema = z.object({
   id: uuidSchema,
   title: z.string().nullable(),

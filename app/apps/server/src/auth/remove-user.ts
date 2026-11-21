@@ -55,6 +55,7 @@ export const WORKSPACE_DELETE_ORDER = [
   'part',
   'delivery',
   'variant',
+  'piece_client_ref',
   'piece',
   'notification',
   'event',
@@ -62,6 +63,7 @@ export const WORKSPACE_DELETE_ORDER = [
   'channel',
   'credential',
   'campaign',
+  'api_key',
 ] as const satisfies readonly TenantTable[];
 
 /** Tenant tables that steps 5 and 6 handle instead of step 4. */

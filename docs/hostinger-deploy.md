@@ -194,3 +194,37 @@ one-time link (good for an hour) that you send them.
 **Sign-in limits are shared.** Until plan item H2 is built, the sign-in library counts attempts
 for the whole site together: 10 sign-ins and 5 sign-ups a minute. With a handful of people that
 is not reached; if someone sees "Too many requests", they wait a minute.
+
+## API keys (ADR 0011, migration 0008)
+
+This release lets your own programs use Cloudy's API with a key: an uploader on your PC, or
+your AI. It adds two tables and changes nothing that exists, so:
+
+1. A database backup is still good practice before any migration.
+2. Push, then **run `migrate.js` once** (section 3). This time it should say
+   `applied 1 migration(s)` (0008). The website and the publisher refuse to start until it has
+   run.
+
+There is nothing to set in hPanel.
+
+**Making a key.** Settings → **API keys** → give it a name, choose what it may do, choose when
+it expires → **Make the key**. Copy it straight away: Cloudy shows it once and keeps only a
+hash. Every user makes their own keys, and a key works only in that user's workspace.
+
+| Scope | Lets the program |
+|---|---|
+| Read | see channels, campaigns, posts, their state and live links, and notifications |
+| Media | upload and delete media |
+| Drafts | create and edit draft posts, set campaign labels, create campaigns |
+| Schedule | give posts a time, move them, post now and cancel |
+
+Without **Schedule**, a key can prepare drafts but never decide what goes out or when. A key can
+never manage users, platform apps, channels or other keys, and never settles a post whose
+outcome is unclear: those stay with you in the app.
+
+**Keep keys out of chats, documents and project folders.** Put them in the program's own key
+store. If one leaks, **Revoke** it on the same page: it stops at once.
+
+**For programs:** send `Authorization: Bearer <key>` and no cookie. Give each post a
+`clientRef` (your own name for it, such as `campaign/clip/channel`), and a repeated request gets
+the first post back instead of making a second one. Each key may make 60 changes a minute.

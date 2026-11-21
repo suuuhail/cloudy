@@ -64,7 +64,8 @@ describe('0006 on an install the single owner already uses', () => {
               values (${ws}, 'youtube', ${randomBytes(32).toString('hex')}, ${session}, ${owner}, ${appId}, 'https://x/cb', ${sealed.ciphertext}, ${sealed.nonce}, ${sealed.wrapped_dek}, ${sealed.dek_nonce}, ${sealed.key_id}, ${new Date(Date.now() + 600_000)})`.execute(o);
 
     // The upgrade.
-    expect((await migrate(db.url, { dir: MIGRATIONS_DIR })).applied).toEqual(['0006_invited_users.sql']);
+    // Later files (0008 onwards) come along; they do not touch what 0006 moved.
+    expect((await migrate(db.url, { dir: MIGRATIONS_DIR })).applied).toEqual(['0006_invited_users.sql', '0008_api_keys.sql']);
 
     const app = await o.selectFrom('platform_app').selectAll().executeTakeFirstOrThrow();
     expect({ id: app.id, platform: app.platform, client_id: app.client_id, label: app.label, secret_id: app.secret_id }).toEqual({

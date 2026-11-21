@@ -30,6 +30,13 @@ export interface AllowedCrossWorkspaceUse {
 
 export const CROSS_WORKSPACE_ALLOWED: readonly AllowedCrossWorkspaceUse[] = [
   {
+    file: 'auth/api-keys.ts',
+    reason: 'api key: finds the key by the hash of the key a program presented',
+    tables: ['api_key'],
+    statements: 1,
+    why: 'findApiKey() (ADR 0011): the key is how a program says which workspace it acts in, so the lookup cannot name one. It matches only the sha256 of the presented key, which is unique, and returns that one key’s own row; the key’s user must still be a member of that workspace (test/integration/api-keys.test.ts).',
+  },
+  {
     file: 'auth/workspace.ts',
     reason: 'sign-in: finds the workspace of the signed-in user by their user id',
     tables: ['member'],

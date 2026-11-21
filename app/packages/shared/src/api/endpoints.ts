@@ -5,6 +5,7 @@
  * signed /m/:token on MEDIA_PORT) are listed in RAW_ENDPOINTS for reference.
  */
 import { z } from 'zod';
+import { createApiKeyBodySchema, createApiKeyResponseSchema, listApiKeysResponseSchema, type ApiKeyScope } from './api-keys';
 import {
   createInviteBodySchema,
   createInviteResponseSchema,
@@ -38,7 +39,7 @@ import {
   putAppCredentialResponseSchema,
 } from './channels';
 import {
-  createPieceBodySchema,
+  createPieceRequestSchema,
   createPieceResponseSchema,
   deliveryActionBodySchema,
   deliveryActionResponseSchema,
@@ -77,11 +78,16 @@ export interface EndpointDef {
   status: number;
   /** Public (no session). */
   public?: boolean;
+  /**
+   * The scope an API key needs for this endpoint (ADR 0011). Without one, the endpoint refuses
+   * every key: it needs the signed-in browser.
+   */
+  keyScope?: ApiKeyScope;
 }
 
 export const endpoints = {
   // me.ts
-  getMe: { method: 'GET', path: '/api/me', response: meResponseSchema, status: 200 },
+  getMe: { method: 'GET', path: '/api/me', response: meResponseSchema, status: 200, keyScope: 'read' },
   patchWorkspace: { method: 'PATCH', path: '/api/workspace', body: workspacePatchSchema, response: workspacePatchResponseSchema, status: 200 },
 
   // users.ts (the owner only) and the public password reset
@@ -101,8 +107,8 @@ export const endpoints = {
   deleteAppCredential: { method: 'DELETE', path: '/api/app-credentials/:platform', response: null, status: 204 },
 
   // channels.ts
-  listConnectors: { method: 'GET', path: '/api/connectors', response: listConnectorsResponseSchema, status: 200 },
-  listChannels: { method: 'GET', path: '/api/channels', response: listChannelsResponseSchema, status: 200 },
+  listConnectors: { method: 'GET', path: '/api/connectors', response: listConnectorsResponseSchema, status: 200, keyScope: 'read' },
+  listChannels: { method: 'GET', path: '/api/channels', response: listChannelsResponseSchema, status: 200, keyScope: 'read' },
   deleteChannel: { method: 'DELETE', path: '/api/channels/:id', response: null, status: 204 },
   refreshChannel: { method: 'POST', path: '/api/channels/:id/refresh', response: channelResponseSchema, status: 200 },
   checkChannel: { method: 'POST', path: '/api/channels/:id/check', response: channelCheckResponseSchema, status: 200 },
@@ -120,28 +126,60 @@ export const endpoints = {
   connectSandbox: { method: 'POST', path: '/api/connect/sandbox', body: connectSandboxBodySchema, response: connectSandboxResponseSchema, status: 201 },
 
   // media.ts
-  getMedia: { method: 'GET', path: '/api/media/:id', response: mediaAssetResponseSchema, status: 200 },
-  deleteMedia: { method: 'DELETE', path: '/api/media/:id', response: null, status: 204 },
-  fixMedia: { method: 'POST', path: '/api/media/:id/fix', body: mediaFixBodySchema, response: mediaFixResponseSchema, status: 202 },
+  getMedia: { method: 'GET', path: '/api/media/:id', response: mediaAssetResponseSchema, status: 200, keyScope: 'read' },
+  deleteMedia: { method: 'DELETE', path: '/api/media/:id', response: null, status: 204, keyScope: 'media' },
+  fixMedia: { method: 'POST', path: '/api/media/:id/fix', body: mediaFixBodySchema, response: mediaFixResponseSchema, status: 202, keyScope: 'media' },
 
   // pieces.ts
-  createPiece: { method: 'POST', path: '/api/pieces', body: createPieceBodySchema, response: createPieceResponseSchema, status: 201 },
-  getPiece: { method: 'GET', path: '/api/pieces/:id', response: pieceDetailResponseSchema, status: 200 },
-  patchPiece: { method: 'PATCH', path: '/api/pieces/:id', body: patchPieceBodySchema, response: pieceDetailResponseSchema, status: 200 },
-  setPieceCampaign: { method: 'PUT', path: '/api/pieces/:id/campaign', body: setPieceCampaignBodySchema, response: setPieceCampaignResponseSchema, status: 200 },
+  // A key needs `drafts`, and `schedule` as well for a post with a time (routes/pieces.ts).
+  createPiece: { method: 'POST', path: '/api/pieces', body: createPieceRequestSchema, response: createPieceResponseSchema, status: 201, keyScope: 'drafts' },
+  getPiece: { method: 'GET', path: '/api/pieces/:id', response: pieceDetailResponseSchema, status: 200, keyScope: 'read' },
+  // Without `schedule`, a key may only edit a post that is still a draft, and keep it one (routes/pieces.ts).
+  patchPiece: { method: 'PATCH', path: '/api/pieces/:id', body: patchPieceBodySchema, response: pieceDetailResponseSchema, status: 200, keyScope: 'drafts' },
+  setPieceCampaign: {
+    method: 'PUT',
+    path: '/api/pieces/:id/campaign',
+    body: setPieceCampaignBodySchema,
+    response: setPieceCampaignResponseSchema,
+    status: 200,
+    keyScope: 'drafts',
+  },
 
   // campaigns.ts
-  listCampaigns: { method: 'GET', path: '/api/campaigns', response: listCampaignsResponseSchema, status: 200 },
-  createCampaign: { method: 'POST', path: '/api/campaigns', body: createCampaignBodySchema, response: createCampaignResponseSchema, status: 201 },
+  listCampaigns: { method: 'GET', path: '/api/campaigns', response: listCampaignsResponseSchema, status: 200, keyScope: 'read' },
+  createCampaign: { method: 'POST', path: '/api/campaigns', body: createCampaignBodySchema, response: createCampaignResponseSchema, status: 201, keyScope: 'drafts' },
   deleteCampaign: { method: 'DELETE', path: '/api/campaigns/:id', response: null, status: 204 },
 
   // deliveries.ts
-  listDeliveries: { method: 'GET', path: '/api/deliveries', query: listDeliveriesQuerySchema, response: listDeliveriesResponseSchema, status: 200 },
-  getDelivery: { method: 'GET', path: '/api/deliveries/:id', response: deliveryDetailResponseSchema, status: 200 },
-  deliveryAction: { method: 'POST', path: '/api/deliveries/:id/actions', body: deliveryActionBodySchema, response: deliveryActionResponseSchema, status: 200 },
+  listDeliveries: {
+    method: 'GET',
+    path: '/api/deliveries',
+    query: listDeliveriesQuerySchema,
+    response: listDeliveriesResponseSchema,
+    status: 200,
+    keyScope: 'read',
+  },
+  getDelivery: { method: 'GET', path: '/api/deliveries/:id', response: deliveryDetailResponseSchema, status: 200, keyScope: 'read' },
+  // A key may publish now, reschedule, unschedule and cancel. The decisions the engine leaves to a
+  // person (resolve an unclear post, resume, skip the rest) need the signed-in user (routes/deliveries.ts).
+  deliveryAction: {
+    method: 'POST',
+    path: '/api/deliveries/:id/actions',
+    body: deliveryActionBodySchema,
+    response: deliveryActionResponseSchema,
+    status: 200,
+    keyScope: 'schedule',
+  },
 
   // notifications.ts
-  listNotifications: { method: 'GET', path: '/api/notifications', query: listNotificationsQuerySchema, response: listNotificationsResponseSchema, status: 200 },
+  listNotifications: {
+    method: 'GET',
+    path: '/api/notifications',
+    query: listNotificationsQuerySchema,
+    response: listNotificationsResponseSchema,
+    status: 200,
+    keyScope: 'read',
+  },
   markNotificationsRead: {
     method: 'POST',
     path: '/api/notifications/read',
@@ -150,6 +188,11 @@ export const endpoints = {
     status: 200,
   },
 
+  // api-keys.ts (the signed-in browser only: a key never manages keys)
+  listApiKeys: { method: 'GET', path: '/api/api-keys', response: listApiKeysResponseSchema, status: 200 },
+  createApiKey: { method: 'POST', path: '/api/api-keys', body: createApiKeyBodySchema, response: createApiKeyResponseSchema, status: 201 },
+  revokeApiKey: { method: 'DELETE', path: '/api/api-keys/:id', response: null, status: 204 },
+
   // system.ts
   health: { method: 'GET', path: '/api/health', response: healthResponseSchema, status: 200, public: true },
   healthz: { method: 'GET', path: '/api/healthz', response: healthzResponseSchema, status: 200, public: true },
@@ -157,7 +200,7 @@ export const endpoints = {
   installStatus: { method: 'GET', path: '/api/install', response: installStatusResponseSchema, status: 200, public: true },
 
   // sandbox.ts (ENABLE_SANDBOX only)
-  sandboxFeed: { method: 'GET', path: '/api/sandbox/feed', query: sandboxFeedQuerySchema, response: sandboxFeedResponseSchema, status: 200 },
+  sandboxFeed: { method: 'GET', path: '/api/sandbox/feed', query: sandboxFeedQuerySchema, response: sandboxFeedResponseSchema, status: 200, keyScope: 'read' },
 } as const satisfies Record<string, EndpointDef>;
 
 export type Endpoints = typeof endpoints;
@@ -170,7 +213,7 @@ export const RAW_ENDPOINTS = {
   youtubeCallback: { method: 'GET', path: '/api/connect/youtube/callback', note: '302 to APP_URL/channels?connected=<channelId> or ?error=<code>' },
   linkedinStart: { method: 'GET', path: '/api/connect/linkedin/start', note: '302 to LinkedIn consent (state bound to the session)' },
   linkedinCallback: { method: 'GET', path: '/api/connect/linkedin/callback', note: '302 to APP_URL/channels?connected=<channelId> or ?error=<code>' },
-  uploadMedia: { method: 'POST', path: '/api/media', note: 'multipart/form-data, field "file"; responds 201 mediaAssetResponseSchema' },
+  uploadMedia: { method: 'POST', path: '/api/media', note: 'multipart/form-data, field "file"; responds 201 mediaAssetResponseSchema', keyScope: 'media' },
   mediaContent: { method: 'GET', path: '/api/media/:id/content', note: 'authenticated bytes for previews; supports Range; ?rendition=<id>' },
   signedMedia: { method: 'GET', path: '/m/:token', note: 'MEDIA_PORT only; GET/HEAD with Range; 404 for everything else' },
   sandboxPlatform: { method: 'POST', path: '/sandbox-platform/*', note: 'in-process fake platform (ENABLE_SANDBOX); no session, no Origin check' },

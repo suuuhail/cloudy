@@ -22,6 +22,7 @@ export const qk = {
   campaigns: ['campaigns'] as const,
   doctor: ['doctor'] as const,
   users: ['users'] as const,
+  apiKeys: ['api-keys'] as const,
   sandboxFeed: (channelId: string | undefined) => ['sandbox-feed', channelId ?? 'all'] as const,
 };
 
@@ -50,6 +51,11 @@ export const connectorsQuery = queryOptions({
   queryKey: qk.connectors,
   queryFn: ({ signal }) => api.listConnectors({ signal }),
   staleTime: 5 * 60_000,
+});
+
+export const apiKeysQuery = queryOptions({
+  queryKey: qk.apiKeys,
+  queryFn: ({ signal }) => api.listApiKeys({ signal }),
 });
 
 export const appCredentialsQuery = queryOptions({

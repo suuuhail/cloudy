@@ -265,6 +265,39 @@ export interface CampaignTable {
   updated_at: UpdatedAt;
 }
 
+/**
+ * A key a user makes for a program on their PC (ADR 0011). Only a sha256 of the key is kept.
+ * `scopes` is a comma-separated list of API_KEY_SCOPES.
+ */
+export interface ApiKeyTable {
+  id: Generated<string>;
+  workspace_id: string;
+  user_id: string;
+  name: string;
+  /** sha256 (hex) of the key; the key itself is never stored. */
+  key_hash: string;
+  /** The first characters of the key, shown to tell keys apart. */
+  prefix: string;
+  scopes: string;
+  created_at: CreatedAt;
+  expires_at: NullableTimestamp;
+  last_used_at: NullableTimestamp;
+  revoked_at: NullableTimestamp;
+}
+
+/**
+ * A program's own name for a post (`clientRef`, ADR 0011): one post per name in a workspace.
+ * body_hash is a sha256 of the request that made the post. Outside the engine: it never reads it.
+ */
+export interface PieceClientRefTable {
+  id: Generated<string>;
+  workspace_id: string;
+  client_ref: string;
+  piece_id: string;
+  body_hash: string;
+  created_at: CreatedAt;
+}
+
 export interface VariantTable {
   id: Generated<string>;
   workspace_id: string;
@@ -580,6 +613,8 @@ export interface DB {
   channel: ChannelTable;
   piece: PieceTable;
   campaign: CampaignTable;
+  api_key: ApiKeyTable;
+  piece_client_ref: PieceClientRefTable;
   variant: VariantTable;
   delivery: DeliveryTable;
   delivery_state_change: DeliveryStateChangeTable;
@@ -628,6 +663,8 @@ export const TENANT_TABLES = [
   'engine_job',
   'oauth_state',
   'queue_job',
+  'api_key',
+  'piece_client_ref',
 ] as const satisfies readonly (keyof DB)[];
 export type TenantTable = (typeof TENANT_TABLES)[number];
 
@@ -662,6 +699,8 @@ export const TENANT_WORKSPACE_KEYS: Readonly<Record<TenantTable, { readonly name
   engine_job: { name: 'engine_job_ws_delivery_uq', columns: 'workspace_id,delivery_id' },
   oauth_state: { name: 'oauth_state_ws_id_uq', columns: 'workspace_id,id' },
   queue_job: { name: 'queue_job_ws_id_uq', columns: 'workspace_id,id' },
+  api_key: { name: 'api_key_ws_id_uq', columns: 'workspace_id,id' },
+  piece_client_ref: { name: 'piece_client_ref_ws_id_uq', columns: 'workspace_id,id' },
 };
 
 /** One foreign key of the schema: its name, the child table and columns, the parent table and columns, and ON DELETE. */
@@ -680,6 +719,8 @@ export type SchemaForeignKey = readonly [name: string, table: string, columns: s
  */
 export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['account_user_fk', 'account', 'userId', 'user', 'id', 'CASCADE'],
+  ['api_key_user_fk', 'api_key', 'user_id', 'user', 'id', 'CASCADE'],
+  ['api_key_workspace_fk', 'api_key', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['asset_workspace_fk', 'asset', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['attempt_part_fk', 'attempt', 'workspace_id,part_id', 'part', 'workspace_id,id', 'RESTRICT'],
   ['attempt_workspace_fk', 'attempt', 'workspace_id', 'workspace', 'id', 'CASCADE'],
@@ -725,6 +766,8 @@ export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['piece_asset_asset_fk', 'piece_asset', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'RESTRICT'],
   ['piece_asset_piece_fk', 'piece_asset', 'workspace_id,piece_id', 'piece', 'workspace_id,id', 'CASCADE'],
   ['piece_asset_workspace_fk', 'piece_asset', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['piece_client_ref_piece_fk', 'piece_client_ref', 'workspace_id,piece_id', 'piece', 'workspace_id,id', 'CASCADE'],
+  ['piece_client_ref_workspace_fk', 'piece_client_ref', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['queue_job_workspace_fk', 'queue_job', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['rendition_asset_fk', 'rendition', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'CASCADE'],
   ['rendition_workspace_fk', 'rendition', 'workspace_id', 'workspace', 'id', 'CASCADE'],

@@ -1,8 +1,10 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Context, MiddlewareHandler } from 'hono';
+import { API_KEY_WRITES_PER_MINUTE, RAW_ENDPOINTS, endpoints, type ApiKeyScope } from '@cloudclipp/shared';
+import { findApiKey } from '../auth/api-keys';
 import { userAccess } from '../auth/users';
 import { ensureUserWorkspace, findMembership } from '../auth/workspace';
-import { problems } from './problem';
+import { ProblemError, problemResponse, problems } from './problem';
 import type { AppDeps, AppEnv } from './types';
 
 /** Request id (x-request-id), request-scoped logger and an access log line. */
@@ -50,9 +52,19 @@ const CROSS_SITE_ENTRY = [/^\/api\/connect\/[a-z0-9_-]+\/callback$/, /^\/api\/he
  *    top-level navigation, so without it another page could send the owner's browser to a GET with
  *    side effects (starting a platform sign-in, running the health checks). A request without the
  *    header (an old browser, a script, an uptime monitor) is judged by rule 1 and the session alone.
+ *
+ * Neither rule applies to a program that sends an API key and no cookie to an endpoint that needs
+ * a session (ADR 0011): a browser never adds an Authorization header by itself, so another website
+ * cannot borrow a key the way it could borrow a session cookie. The public paths (sign-in,
+ * sign-up, password reset, health) keep both rules whatever the headers. A request with a key and
+ * a cookie is judged as a browser's, and the key check then refuses it.
  */
 export function originCheck(deps: Pick<AppDeps, 'config'>): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
+    if (isKeyRequest(c) && !isPublicApiPath(c.req.path)) {
+      await next();
+      return;
+    }
     const fetchSite = c.req.header('sec-fetch-site');
     if (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none' && !CROSS_SITE_ENTRY.some((p) => p.test(c.req.path))) {
       throw problems.forbidden(`Request from another website refused. Open CloudClipp at ${deps.config.appOrigin}.`, { code: 'cross_site' });
@@ -175,8 +187,122 @@ export function requireSession(deps: Pick<AppDeps, 'auth' | 'dbs' | 'config'>): 
     c.set('workspaceId', membership.workspaceId);
     c.set('role', membership.role);
     c.set('isOwner', access.isOwner);
+    c.set('apiKey', null);
     await next();
   };
+}
+
+/** A request with an Authorization header and no cookie: a program using an API key (ADR 0011). */
+export function isKeyRequest(c: Context<AppEnv>): boolean {
+  return c.req.header('authorization') !== undefined && c.req.header('cookie') === undefined;
+}
+
+/** The key in `Authorization: Bearer <key>`, or null when the header has another form. */
+function bearerKey(header: string): string | null {
+  const m = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header);
+  return m?.[1] ?? null;
+}
+
+interface KeyRoute {
+  method: string;
+  pattern: RegExp;
+  scope: ApiKeyScope;
+}
+
+/** `/api/media/:id` → a pattern matching exactly one segment for each `:param`. */
+function pathPattern(path: string): RegExp {
+  const parts = path.split('/').map((seg) => (seg.startsWith(':') ? '[^/]+' : seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  return new RegExp(`^${parts.join('/')}$`);
+}
+
+/** Every endpoint a key may use, with its scope: the `keyScope` entries of the shared endpoint table. */
+const KEY_ROUTES: readonly KeyRoute[] = [...Object.values(endpoints), ...Object.values(RAW_ENDPOINTS)].flatMap((e) =>
+  'keyScope' in e && e.keyScope ? [{ method: e.method, pattern: pathPattern(e.path), scope: e.keyScope }] : [],
+);
+
+/** The scope a key needs for this request, or undefined when no key may make it. */
+export function keyScopeFor(method: string, path: string): ApiKeyScope | undefined {
+  return KEY_ROUTES.find((r) => r.method === method && r.pattern.test(path))?.scope;
+}
+
+/**
+ * At most `perMinute` writes per key in any minute, counted in this process. It stops a program
+ * stuck in a loop from filling the database; it is not a security boundary.
+ */
+export class KeyWriteLimit {
+  private readonly writes = new Map<string, number[]>();
+  constructor(private readonly perMinute: number) {}
+
+  /** 0 when the write may go ahead (it is then counted), else the seconds to wait. */
+  take(keyId: string, nowMs: number): number {
+    const recent = (this.writes.get(keyId) ?? []).filter((t) => t > nowMs - 60_000);
+    if (recent.length >= this.perMinute) {
+      this.writes.set(keyId, recent);
+      return Math.max(1, Math.ceil(((recent[0] ?? nowMs) + 60_000 - nowMs) / 1000));
+    }
+    recent.push(nowMs);
+    this.writes.set(keyId, recent);
+    return 0;
+  }
+}
+
+/**
+ * `requireSession`, or an API key for a program (ADR 0011). A key request:
+ *
+ * - must not carry a cookie as well (400 `key_and_cookie`);
+ * - needs a key that is valid: well formed, not revoked or expired, its user not disabled
+ *   (401 `bad_api_key`, the same answer for every reason);
+ * - may only reach an endpoint with a `keyScope` (403 `key_not_allowed`), and only with that
+ *   scope (403 `key_scope`);
+ * - may make API_KEY_WRITES_PER_MINUTE writes a minute (429 `key_rate_limited`).
+ *
+ * It then runs as the key's user in their own workspace, never as the owner: `isOwner` is false,
+ * so an owner-only check refuses it even if a route were wrongly given a scope.
+ */
+export function requireSessionOrKey(deps: Pick<AppDeps, 'auth' | 'dbs' | 'config' | 'now'>, limit = new KeyWriteLimit(API_KEY_WRITES_PER_MINUTE)): MiddlewareHandler<AppEnv> {
+  const session = requireSession(deps);
+  return async (c, next) => {
+    const header = c.req.header('authorization');
+    if (header === undefined) return session(c, next);
+    if (c.req.header('cookie') !== undefined) {
+      throw problems.badRequest('Send an API key or a session cookie, not both.', { code: 'key_and_cookie' });
+    }
+    const secret = bearerKey(header);
+    const key = secret ? await findApiKey(deps.dbs.app, secret, deps.now()) : null;
+    if (!key) throw new ProblemError(401, 'Not signed in', { detail: 'The API key is missing, wrong, revoked or expired.', code: 'bad_api_key' });
+    const scope = keyScopeFor(c.req.method, c.req.path);
+    if (!scope) throw problems.forbidden('An API key cannot use this endpoint. It needs the signed-in app.', { code: 'key_not_allowed' });
+    if (!key.scopes.includes(scope)) {
+      throw problems.forbidden(`This API key may not do this: it needs the "${scope}" scope.`, { code: 'key_scope', extra: { scope } });
+    }
+    if (MUTATING.has(c.req.method)) {
+      const wait = limit.take(key.keyId, deps.now().getTime());
+      if (wait > 0) {
+        const res = problemResponse(
+          c,
+          new ProblemError(429, 'Too many requests', { detail: `This API key may make ${API_KEY_WRITES_PER_MINUTE} changes a minute. Try again in ${wait} s.`, code: 'key_rate_limited' }),
+        );
+        res.headers.set('retry-after', String(wait));
+        return res;
+      }
+    }
+    c.set('user', key.user);
+    c.set('sessionId', `api-key:${key.keyId}`);
+    c.set('workspaceId', key.workspaceId);
+    c.set('role', key.role);
+    c.set('isOwner', false);
+    c.set('apiKey', { id: key.keyId, scopes: key.scopes });
+    await next();
+    return undefined;
+  };
+}
+
+/** For routes that let a key do more with an extra scope: refuses a key without it. A session always passes. */
+export function requireKeyScope(c: Context<AppEnv>, scope: ApiKeyScope, what: string): void {
+  const key = c.var.apiKey;
+  if (key && !key.scopes.includes(scope)) {
+    throw problems.forbidden(`This API key may not ${what}: it needs the "${scope}" scope.`, { code: 'key_scope', extra: { scope } });
+  }
 }
 
 /**
