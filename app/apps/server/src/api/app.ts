@@ -7,7 +7,9 @@
  *   /api/auth/*          Better Auth, only the routes M1 uses (sign-up only while no user exists ->
  *                        else 403 problem; sign-in, sign-out, session); redirect targets off
  *                        APP_URL's origin are refused (no open redirect)
- *   /api/*               session required except /api/health, /api/healthz, /api/install
+ *   /api/*               session required except /api/health, /api/healthz, /api/install; a
+ *                        program may send an API key instead (ADR 0011), for the endpoints its
+ *                        scopes allow, and is then exempt from the Origin rules
  *   /api/...             one router per file (routes/index.ts)
  *   /sandbox-platform/*  the in-process fake platform when ENABLE_SANDBOX: only callers holding the
  *                        per-boot access key (the Sandbox connector) get through
@@ -28,7 +30,7 @@ import { WEB_DIST_DIR } from '../config/paths';
 import { SANDBOX_KEY_HEADER } from '../connectors/sandbox/api';
 import { INVITE_HEADER, SETUP_KEY_HEADER } from '@cloudclipp/shared';
 import { signedMediaHandler } from '../media/listener';
-import { authAllowList, hostCheck, isPublicApiPath, keyMatches, originCheck, requestContext, requireSession } from './middleware';
+import { authAllowList, hostCheck, isPublicApiPath, keyMatches, originCheck, requestContext, requireSessionOrKey } from './middleware';
 import { ProblemError, problemResponse, problems, toProblem } from './problem';
 import { mountRoutes } from './routes/index';
 import type { AppDeps, AppEnv } from './types';
@@ -127,7 +129,8 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     return c.req.path === '/api/auth/sign-out' ? res : withoutSessionToken(res);
   });
 
-  const session = requireSession(deps);
+  // A session, or an API key for a program (ADR 0011: only the endpoints its scopes allow).
+  const session = requireSessionOrKey(deps);
   app.use('/api/*', async (c, next) => (isPublicApiPath(c.req.path) ? next() : session(c, next)));
   // Signed in from here on. The upload route limits its own stream (media/upload.ts).
   app.use('/api/*', async (c, next) => (isPublicApiPath(c.req.path) || isUploadRequest(c.req.method, c.req.path) ? next() : apiBodyLimit(c, next)));

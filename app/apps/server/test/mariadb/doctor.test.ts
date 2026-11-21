@@ -39,7 +39,7 @@ describe('doctor: database checks', () => {
     expect(checks.db?.detail).toContain(`@127.0.0.1:`);
     expect(checks.db?.detail).toContain(`/${t.name}`);
     expect(JSON.stringify(res)).not.toContain(decodeURIComponent(new URL(t.url).password));
-    expect(checks.migrations?.detail).toBe('6 applied');
+    expect(checks.migrations?.detail).toBe('7 applied');
     expect(checks.db_session?.detail).toMatch(/UTC, READ COMMITTED, strict sql_mode, 10 s lock wait; the server closes idle connections after 20 s/);
     expect(checks.db_guards?.detail).toBe(`${REQUIRED_TRIGGERS.length} triggers present and unchanged`);
     expect(checks.db_tenancy?.detail).toBe(`${TENANT_TABLES.length} tenant tables keyed by workspace, ${SCHEMA_FOREIGN_KEYS.length} foreign keys in place`);

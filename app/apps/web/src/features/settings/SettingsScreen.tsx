@@ -12,6 +12,7 @@ import { defaultRedirectUris } from '../../lib/connector-ui';
 import { appCredentialsQuery, doctorQuery, qk } from '../../lib/queries';
 import { useMe } from '../../lib/session';
 import { listTimeZones, zoneAbbrev } from '../../lib/time';
+import { ApiKeysSection } from './ApiKeysSection';
 import { AppCredentialForm } from './AppCredentialForm';
 import { PageHeader } from '../../components/PageHeader';
 
@@ -261,9 +262,9 @@ function SystemSection() {
 }
 
 /**
- * Settings (ui.md §3.7): workspace, platform apps, media publishing, system doctor. The platform
- * apps and the install's checks are the owner's (ADR 0009); everyone else sees their workspace and
- * their storage.
+ * Settings (ui.md §3.7): workspace, API keys, platform apps, media publishing, system doctor. The
+ * platform apps and the install's checks are the owner's (ADR 0009); everyone else sees their
+ * workspace, their own API keys (ADR 0011) and their storage.
  */
 export function SettingsScreen() {
   const me = useMe();
@@ -271,6 +272,7 @@ export function SettingsScreen() {
     <div className="mx-auto max-w-5xl space-y-5">
       <PageHeader eyebrow="Control room" title="Settings" />
       <WorkspaceSection />
+      <ApiKeysSection />
       {me.isOwner ? (
         <>
           <PlatformAppsSection />

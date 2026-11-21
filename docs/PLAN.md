@@ -47,7 +47,7 @@
 | ✅ 2026-11-12 | **1. Project setup** | App code, specs and rules in the repo; campaigns built; tests green. Left: rename to Cloudy |
 | Weeks 1–2 | **2. MariaDB port** | All existing engine, connector and API tests pass on MariaDB |
 | Weeks 2–3 | **3. Hostinger runtime** | Cron-driven engine publishing to Sandbox, Instagram, YouTube and LinkedIn from `cloudy.vernatix.com` |
-| Weeks 3–4 | **4. Move in** | Your real channels connected on the hosted app, alerts by email, backups, a read-only key for your AI |
+| Weeks 3–4 | **4. Move in** | Your real channels connected on the hosted app, alerts by email, backups, API keys for your own programs and AI ([ADR 0011](adr/0011-api-keys.md)) |
 | After 4 | **4b. Invited users** (ADR 0009) | People you invite sign up, connect their channels through your apps and post; the isolation tests pass |
 | Weeks 2–4 (parallel) | **5. Cloudy design** | Rebranded, custom-designed UI |
 | Later, optional | **6. Extras** | Google verification, more platforms |
@@ -269,7 +269,7 @@ Built 2026-11-12; the rules are in [spec/campaigns.md](spec/campaigns.md).
 - A campaign is a label only. It is never sent to a platform and never changes what is published or when.
 - The label shows in the Deliveries list and can be changed on a delivery's page at any time, even after publishing.
 - Removing a campaign keeps the label on posts that already carry it.
-- Every piece and delivery in the API carries `campaign: { id, name, removed }` or `null`. Phase 4 adds a read-only key so your AI can read it.
+- Every piece and delivery in the API carries `campaign: { id, name, removed }` or `null`. Your AI reads it with an API key ([ADR 0011](adr/0011-api-keys.md)).
 
 ---
 
@@ -362,7 +362,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 - Create your LinkedIn app, **connect your LinkedIn profile**, and confirm the seven open points of the LinkedIn spec (§10 there) with the first real post (§5a).
 - **Facebook Login for Business** (Unified login) in place of the pasted Instagram token (ADR 0006).
 - SMTP email alerts and the daily digest.
-- **A read-only API key for your AI:** it lists deliveries with their campaign, state, due time and permalink, and can filter by campaign.
+- **API keys for your own programs and AI** ([ADR 0011](adr/0011-api-keys.md), built 2026-11-20): each user makes keys on Settings → API keys with the scopes `read`, `media`, `drafts` and `schedule`. A key reads deliveries with their campaign, state, due time and permalink, and, with the scopes for it, uploads media and creates, schedules and cancels posts through the same routes as the app. `clientRef` makes a repeated request give back the first post instead of a second one. The upload automation plan (`docs/upload-automation-plan.md`) builds on it.
 - **Ops runbook:**
   - Hostinger's own backups, plus a nightly `mysqldump` and media backup copied off the server weekly, with the KEK kept separately;
   - a **restore drill** on a second Hostinger site.
@@ -418,7 +418,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 - Open sign-up, teams or shared workspaces, roles beyond owner and user, the owner viewing other users' posts, and per-user YouTube upload shares. Invited users, the Users page and storage caps **are** in scope (ADR 0009).
 - Billing, plans or payments.
 - Agency features: clients, approvals, reports.
-- Analytics or AI features inside Cloudy (your own AI reads Cloudy through the read-only key).
+- Analytics or AI features inside Cloudy. Your own AI and programs work with Cloudy from outside, through API keys ([ADR 0011](adr/0011-api-keys.md)).
 - Posting adapters.
 - Platforms beyond YouTube, Instagram, LinkedIn and Sandbox, until Phase 6.
 - LinkedIn company pages (LinkedIn does not grant that access to individuals).

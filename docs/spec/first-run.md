@@ -151,6 +151,8 @@ Deleting an asset is refused while any non-terminal delivery references it.
 
 Errors use `application/problem+json`: `type`, `title`, `status`, `detail`, `errors[]` for field problems. Request and response bodies are validated with zod schemas from `packages/shared`.
 
+**API keys** ([ADR 0011](../adr/0011-api-keys.md)). A program may send `Authorization: Bearer <key>` instead of the session cookie, never both. It then acts as the key's user in their own workspace, never as the owner, and is exempt from the Origin rules (§11). Each endpoint in `packages/shared/src/api/endpoints.ts` names the scope a key needs (`keyScope`: `read`, `media`, `drafts` or `schedule`); an endpoint without one refuses keys (403 `key_not_allowed`). Keys are managed with `GET /api/api-keys`, `POST /api/api-keys` (the key is in the answer, once) and `DELETE /api/api-keys/:id`, from the signed-in browser only.
+
 | Method & path | Purpose |
 |---|---|
 | `POST /api/auth/*` | Better Auth (sign up, sign in, sign out, session) |
@@ -168,7 +170,7 @@ Errors use `application/problem+json`: `type`, `title`, `status`, `detail`, `err
 | `POST /api/media/:id/fix` | Body `{ channelIds }`: produce renditions for fixable problems |
 | `GET /m/:token` (on `MEDIA_PORT` only) | Signed, expiring public media URL (HMAC with a key derived from the KEK; supports Range and HEAD). The media listener returns 404 for every other path |
 | `GET /api/media/:id/content` | Authenticated media bytes for in-app previews (main port) |
-| `POST /api/pieces` | Create a piece plus variants plus deliveries: `{ doc, text, assets[], targets:[{channelId, overrides, settings}], schedule: { mode: 'now'|'at'|'draft', at? } }`. Runs server-side validation per target; returns per-target results |
+| `POST /api/pieces` | Create a piece plus variants plus deliveries: `{ doc?, text, assets[], targets:[{channelId, overrides, settings}], schedule: { mode: 'now'|'at'|'draft', at? }, campaignId?, clientRef? }`. Runs server-side validation per target; returns per-target results. Without `doc` the server builds it from `text`. A `clientRef` already used in the workspace gives back that post (200, `x-cloudy-replayed: true`), or 409 `client_ref_conflict` when the body differs (ADR 0011) |
 | `GET /api/pieces/:id` · `PATCH /api/pieces/:id` | Read/edit (enforces I7 and §13.1 of engine.md) |
 | `GET /api/deliveries?from&to&state&channelId` | Calendar and list |
 | `GET /api/deliveries/:id` | Detail: parts, attempts (redacted), state changes, validation, verification |
