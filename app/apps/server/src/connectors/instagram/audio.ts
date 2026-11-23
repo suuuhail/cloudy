@@ -13,6 +13,31 @@ export const AUDIO_TEXT = {
   searchUnreadable: 'Instagram returned an unreadable audio list. Try again in a moment.',
 } as const;
 
+/**
+ * The tracks of a `GET /ig_audio` answer, or null when it has none of the shapes Meta could send.
+ * Meta's sample (Audio API page, read 2026-11-24) is `{ "audio": [...] }`; Graph's usual
+ * `{ "data": [...] }` and a bare list are read too, and an empty object is no tracks.
+ */
+export function audioListOf(json: unknown): readonly unknown[] | null {
+  if (Array.isArray(json)) return json;
+  if (!json || typeof json !== 'object') return null;
+  const o = json as Record<string, unknown>;
+  if (Array.isArray(o.audio)) return o.audio;
+  if (Array.isArray(o.data)) return o.data;
+  return Object.keys(o).length === 0 ? [] : null;
+}
+
+/** The outline of an answer Cloudy could not read, for the log: its keys and their kinds, no values. */
+export function shapeOf(json: unknown): string {
+  if (json === undefined) return 'no JSON body';
+  if (Array.isArray(json)) return 'array';
+  if (json === null || typeof json !== 'object') return typeof json;
+  const keys = Object.entries(json as Record<string, unknown>)
+    .slice(0, 10)
+    .map(([k, v]) => `${k.replace(/[^\w.-]/g, '?').slice(0, 40)}:${Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v}`);
+  return `{${keys.join(',')}}`;
+}
+
 /** Most tracks one search shows. */
 export const AUDIO_RESULT_LIMIT = 25;
 

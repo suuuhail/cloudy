@@ -800,9 +800,10 @@ describe('instagram audio on reels (spec §4b)', () => {
 
     it('music: trending without a query, then a search; reads the fields Meta documents', async () => {
       const fp = new FakePlatform();
+      // Meta's sample answer: the list is under "audio", not Graph's usual "data".
       fp.on('GET', `${V}/ig_audio`, {
         json: {
-          data: [
+          audio: [
             {
               audio_id: '587784541076604',
               title: 'Sunny Days',
@@ -848,7 +849,7 @@ describe('instagram audio on reels (spec §4b)', () => {
     it('original sounds: the account instead of an artist, its picture as the cover', async () => {
       const fp = new FakePlatform();
       fp.on('GET', `${V}/ig_audio`, {
-        json: { data: [{ audio_id: '42', title: 'Original audio', ig_username: '@cloudy.demo', profile_picture_url: 'https://pic.example.cdninstagram.com/p.jpg', duration_in_ms: 15_000 }] },
+        json: { audio: [{ audio_id: '42', title: 'Original audio', audio_type: 'original_sound', ig_username: '@cloudy.demo', profile_picture_url: 'https://pic.example.cdninstagram.com/p.jpg', duration_in_ms: 15_000 }] },
       });
       expect(await search(fp, 'original_sound', 'demo')).toEqual({
         items: [{ id: '42', type: 'original_sound', title: 'Original audio', artist: null, username: 'cloudy.demo', durationMs: 15_000, coverUrl: 'https://pic.example.cdninstagram.com/p.jpg', previewUrl: null }],
@@ -874,10 +875,46 @@ describe('instagram audio on reels (spec §4b)', () => {
       expect(await search(odd, 'music', 'sunny')).toEqual({ items: [], note: expect.stringContaining('unreadable') });
     });
 
+    it("reads Meta's documented answer and the other list shapes, whatever the content type", async () => {
+      const track = { audio_id: '587784541076604', title: 'Sunny Days', display_artist: 'The Examples', duration_in_ms: 153_760, audio_type: 'music' };
+      const want = { items: [expect.objectContaining({ id: '587784541076604', title: 'Sunny Days', artist: 'The Examples', durationMs: 153_760 })], note: null };
+      for (const reply of [
+        { json: { audio: [track] } },
+        { json: { data: [track] } },
+        { json: [track] },
+        // Graph sometimes labels JSON as text/javascript: the body is still read as JSON.
+        { text: JSON.stringify({ audio: [track] }), headers: { 'content-type': 'text/javascript; charset=UTF-8' } },
+      ]) {
+        const fp = new FakePlatform();
+        fp.on('GET', `${V}/ig_audio`, reply);
+        expect(await search(fp, 'music', 'sunny'), JSON.stringify(reply).slice(0, 60)).toEqual(want);
+      }
+      for (const empty of [{ audio: [] }, {}]) {
+        const fp = new FakePlatform();
+        fp.on('GET', `${V}/ig_audio`, { json: empty });
+        expect(await search(fp, 'music', 'zzzz')).toEqual({ items: [], note: null });
+      }
+    });
+
+    it('an unreadable answer logs only its outline: no titles, search text or token', async () => {
+      const cap = captureLogger();
+      const fp = new FakePlatform();
+      fp.on('GET', `${V}/ig_audio`, { json: { tracks: [{ title: 'Secret Title' }], paging: { next: `https://graph.facebook.com/x?access_token=${TOKEN}` } } });
+      expect(await search(fp, 'music', 'secret-song-name', cap.log)).toEqual({ items: [], note: expect.stringContaining('unreadable') });
+      const text = cap.text();
+      expect(text).toContain('instagram audio list unreadable');
+      expect(text).toContain('{tracks:array,paging:object}');
+      for (const secret of ['Secret Title', 'secret-song-name', TOKEN]) expect(text).not.toContain(secret);
+      const garbled = new FakePlatform();
+      garbled.on('GET', `${V}/ig_audio`, { text: 'not json', headers: { 'content-type': 'text/html' } });
+      expect(await search(garbled, 'music', 'sunny', cap.log)).toEqual({ items: [], note: expect.stringContaining('unreadable') });
+      expect(cap.text()).toContain('no JSON body');
+    });
+
     it('never logs the search text or the token', async () => {
       const cap = captureLogger();
       const fp = new FakePlatform();
-      fp.on('GET', `${V}/ig_audio`, { json: { data: [] } });
+      fp.on('GET', `${V}/ig_audio`, { json: { audio: [] } });
       await search(fp, 'music', 'secret-song-name', cap.log);
       expect(fp.calls).toHaveLength(1);
       const text = cap.text();

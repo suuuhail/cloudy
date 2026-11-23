@@ -238,17 +238,17 @@ export const audioItemSchema = z.object({
 });
 export type AudioItem = z.infer<typeof audioItemSchema>;
 
-/** The list comes as `{ data: [...] }` like other Graph lists. */
-export const audioSearchSchema = z.object({ data: z.array(z.unknown()) });
-
 /**
  * `GET /ig_audio?audio_type=…&user_id={ig_id}[&search_query=…]` (Audio API, spec §4b). Without a
- * query Meta returns trending audio. The query is not logged (the client logs the path only).
+ * query Meta returns trending audio. The answer is `{ "audio": [...] }` (audio.ts `audioListOf`),
+ * not Graph's usual `data`. The body is read as JSON whatever its content type. The query is not
+ * logged (the client logs the path only).
  */
 export function searchAudio(http: HttpClient, o: CallOpts & { igUserId: string; type: 'music' | 'original_sound'; q: string }): Promise<HttpResponse> {
   return http.get(`${graphBase(o.version)}/ig_audio`, {
     query: { audio_type: o.type, user_id: o.igUserId, ...(o.q !== '' ? { search_query: o.q } : {}), access_token: o.token },
     deadlineMs: DEADLINES.read,
+    parse: 'json',
     op: 'ig.audio_search',
     ...sig(o.signal),
   });
