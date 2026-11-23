@@ -269,7 +269,7 @@ describe('Instagram token connect (Unified login, spec v2)', () => {
     const ig = list.items.find((i) => i.connectorId === 'instagram');
     if (!ig) throw new Error('instagram channel missing');
     const SONG = { id: '587784541076604', type: 'music', title: 'Sunny Days', artist: 'The Examples', username: null, durationMs: 83_400, coverUrl: null, previewUrl: 'https://audio.example.fbcdn.net/p.m4a' };
-    fp.on('GET', `${IG_V}/ig_audio`, { json: { data: [{ audio_id: SONG.id, title: SONG.title, display_artist: SONG.artist, duration_in_ms: SONG.durationMs, download_url: SONG.previewUrl }] } });
+    fp.on('GET', `${IG_V}/ig_audio`, { json: { audio: [{ audio_id: SONG.id, title: SONG.title, display_artist: SONG.artist, duration_in_ms: SONG.durationMs, audio_type: 'music', download_url: SONG.previewUrl }] } });
 
     // No query: trending music, asked for with the channel's own account and token.
     let res = await get(`/api/channels/${ig.id}/audio`);

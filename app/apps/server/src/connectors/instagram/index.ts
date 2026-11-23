@@ -59,7 +59,7 @@ import {
   type VerifyResult,
 } from '../sdk';
 import * as api from './api';
-import { AUDIO_TEXT, audioFingerprint, audioParam, audioSearchNote, tracksOf } from './audio';
+import { AUDIO_TEXT, audioFingerprint, audioListOf, audioParam, audioSearchNote, shapeOf, tracksOf } from './audio';
 import { classifyInstagramError, instagramUserMessage, isInvalidLocation, isMissingContainer, isMissingObject, isNotProfessionalAccount, type InstagramErrorClass } from './errors';
 import { manifest } from './manifest';
 import { hasLocation, localPlaces, matchesName, mergePlaces, pagePlace, parsePlaceInput, PLACE_TEXT, SUGGESTION_LIMIT, uncheckedPlace, type PlaceInput } from './places';
@@ -707,9 +707,13 @@ export function createInstagramConnector(options: InstagramConnectorOptions = {}
         throw err;
       }
       if (!res.ok) return { items: [], note: audioSearchNote(errorFromResponse(res, ctx.now())) };
-      const parsed = api.audioSearchSchema.safeParse(res.json);
-      if (!parsed.success) return { items: [], note: AUDIO_TEXT.searchUnreadable };
-      return { items: tracksOf(parsed.data.data, type), note: null };
+      const list = audioListOf(res.json);
+      if (!list) {
+        // Only the outline of the answer: never its titles, the search text or the token.
+        ctx.log.warn({ connector: 'instagram', op: 'ig.audio_search', status: res.status, shape: shapeOf(res.json) }, 'instagram audio list unreadable');
+        return { items: [], note: AUDIO_TEXT.searchUnreadable };
+      }
+      return { items: tracksOf(list, type), note: null };
     },
   };
 
