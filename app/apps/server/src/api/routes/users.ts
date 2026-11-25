@@ -9,6 +9,7 @@
  * POST   /api/users/:id/enable         -> 204
  * PUT    /api/users/:id/storage-limit  body userStorageLimitBodySchema -> 204
  * POST   /api/users/:id/reset-link     -> 201 resetLinkResponseSchema (the link is shown once)
+ * PUT    /api/users/:id/campaign-tools body userCampaignToolsBodySchema -> 204 (ADR 0012: the Campaigns section)
  * DELETE /api/users/:id                -> 204; 409 while one of the user's posts is being sent or checked
  *
  * The owner's own account cannot be disabled, deleted or capped here (409). Nothing here shows
@@ -20,10 +21,12 @@ import {
   createInviteResponseSchema,
   listUsersResponseSchema,
   resetLinkResponseSchema,
+  userCampaignToolsBodySchema,
   userStorageLimitBodySchema,
   type Invite,
 } from '@cloudclipp/shared';
 import { createInvite, createResetLink, installOwnerId, listOpenInvites, listUsers, revokeInvite, setUserDisabled, workspaceOfUser } from '../../auth/users';
+import { setCampaignTools } from '../../auth/campaign-tools';
 import { removeUser, UserDeleteBlockedError } from '../../auth/remove-user';
 import { isUuid, withWorkspaceOn } from '../../db/index';
 import type { InviteRow } from '../../db/types';
@@ -75,6 +78,7 @@ export function userRoutes(deps: AppDeps): Hono<AppEnv> {
         channels: u.channels,
         storageUsedBytes: u.storageUsedBytes,
         storageLimitMb: u.storageLimitMb,
+        campaignTools: u.campaignTools,
       })),
       invites: invites.map(inviteDto),
       defaultStorageLimitMb: deps.config.USER_STORAGE_LIMIT_MB,
@@ -123,6 +127,15 @@ export function userRoutes(deps: AppDeps): Hono<AppEnv> {
     if (!workspaceId) throw problems.notFound('User');
     await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => trx.updateTable('workspace').set({ storage_limit_mb: body.limitMb }).where('id', '=', workspaceId).execute());
     c.var.log.info({ user_id: id, storage_limit_mb: body.limitMb }, 'storage limit set');
+    return c.body(null, 204);
+  });
+
+  r.put('/api/users/:id/campaign-tools', async (c) => {
+    requireOwner(c);
+    const id = await target(c, { notOwner: 'You always have campaign tools.' });
+    const body = await parseJson(c, userCampaignToolsBodySchema);
+    await setCampaignTools(deps.dbs.app, id, body.on);
+    c.var.log.info({ user_id: id, on: body.on }, 'campaign tools set');
     return c.body(null, 204);
   });
 

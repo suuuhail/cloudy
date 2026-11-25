@@ -30,6 +30,8 @@ export const meResponseSchema = z.object({
   role: z.enum(MEMBER_ROLES),
   /** The install's owner (ADR 0009): sees the Users page and Settings → Platform apps. */
   isOwner: z.boolean(),
+  /** The Campaigns section (ADR 0012): the owner always, an invited user once the owner switches it on. */
+  campaignTools: z.boolean(),
   /** Media kept in Cloudy against the workspace's cap (null: no cap). */
   storage: z.object({ usedBytes: z.number(), limitMb: z.number().int().nullable() }),
 });

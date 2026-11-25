@@ -37,6 +37,7 @@ export function NotificationsBell() {
     if (s?.kind === 'delivery') void navigate({ to: '/deliveries/$id', params: { id: s.id } });
     else if (s?.kind === 'channel') void navigate({ to: '/channels' });
     else if (s?.kind === 'piece') void navigate({ to: '/compose', search: { pieceId: s.id } });
+    else if (s?.kind === 'campaign') void navigate({ to: '/campaigns/$id', params: { id: s.id } });
   };
 
   return (

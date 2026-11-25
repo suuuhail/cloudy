@@ -74,6 +74,13 @@ export function describeEvent(event: Pick<EventRow, 'type' | 'payload'>, ctx: { 
     }
     case 'channel.recovered':
       return { title: `Channel healthy again${on}`, body: 'Publishing continues.', level: 'success' };
+    case 'campaign.clips_low': {
+      // The next-batch reminder (campaign-stock.ts, ADR 0012).
+      const name = str(p, 'campaignName') ?? 'A campaign';
+      const left = num(p, 'clipsLeft') ?? 0;
+      if (left === 0) return { title: `${name}: no clips left to post`, body: 'Everything handed off has gone out. Make the next batch.', level: 'warning' };
+      return { title: `${name}: ${left} clip${left === 1 ? '' : 's'} left to post`, body: 'Make the next batch now, so posting does not stop.', level: 'warning' };
+    }
     default:
       return null;
   }

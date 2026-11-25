@@ -30,6 +30,13 @@ export interface AllowedCrossWorkspaceUse {
 
 export const CROSS_WORKSPACE_ALLOWED: readonly AllowedCrossWorkspaceUse[] = [
   {
+    file: 'campaign-stock.ts',
+    reason: 'next-batch reminder: finds the active campaigns with saved details in every workspace',
+    tables: ['campaign'],
+    statements: 1,
+    why: 'remindNextBatch() (ADR 0012) runs from the cron publisher, which serves every workspace, so it cannot name one. It reads only the workspace and id of active campaigns; everything after it runs per workspace, inside withWorkspaceOn(), and names that workspace in every statement (test/integration/campaign-stock.test.ts).',
+  },
+  {
     file: 'auth/api-keys.ts',
     reason: 'api key: finds the key by the hash of the key a program presented',
     tables: ['api_key'],

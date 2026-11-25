@@ -270,6 +270,7 @@ Built 2026-11-12; the rules are in [spec/campaigns.md](spec/campaigns.md).
 - The label shows in the Deliveries list and can be changed on a delivery's page at any time, even after publishing.
 - Removing a campaign keeps the label on posts that already carry it.
 - Every piece and delivery in the API carries `campaign: { id, name, removed }` or `null`. Your AI reads it with an API key ([ADR 0011](adr/0011-api-keys.md)).
+- **The Campaigns section** (2026-11-25, [ADR 0012](adr/0012-campaigns-section-and-pc-runs.md)): each campaign's posting rules, channels and an Active switch, for the owner and the users the owner switches **Campaign tools** on for (Users → Access). The PC's programs read them before handing clips off. Still labels for the engine: Active = No stops the PC's hand-offs and runs, never posts already scheduled. Starting PC runs from Cloudy comes later (ADR 0012 §4).
 
 ---
 
@@ -415,10 +416,10 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 
 ## 8. Do not build (for now)
 
-- Open sign-up, teams or shared workspaces, roles beyond owner and user, the owner viewing other users' posts, and per-user YouTube upload shares. Invited users, the Users page and storage caps **are** in scope (ADR 0009).
+- Open sign-up, teams or shared workspaces, roles beyond owner and user (Campaign tools is a switch for one section, not a role: ADR 0012), the owner viewing other users' posts, and per-user YouTube upload shares. Invited users, the Users page and storage caps **are** in scope (ADR 0009).
 - Billing, plans or payments.
 - Agency features: clients, approvals, reports.
-- Analytics or AI features inside Cloudy. Your own AI and programs work with Cloudy from outside, through API keys ([ADR 0011](adr/0011-api-keys.md)).
+- Analytics or AI features inside Cloudy. Your own AI and programs work with Cloudy from outside, through API keys ([ADR 0011](adr/0011-api-keys.md)). Runs started from the Campaigns page (ADR 0012 §4, later) keep to this: Cloudy only stores the request and shows the result; the AI and the video work run on the user's PC.
 - Posting adapters.
 - Platforms beyond YouTube, Instagram, LinkedIn and Sandbox, until Phase 6.
 - LinkedIn company pages (LinkedIn does not grant that access to individuals).

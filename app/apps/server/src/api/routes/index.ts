@@ -23,6 +23,7 @@ import type { AppDeps, AppEnv } from '../types';
 import { apiKeyRoutes } from './api-keys';
 import { appCredentialRoutes } from './app-credentials';
 import { campaignRoutes } from './campaigns';
+import { campaignDetailRoutes } from './campaign-details';
 import { channelRoutes } from './channels';
 import { connectRoutes } from './connect';
 import { deliveryRoutes } from './deliveries';
@@ -46,6 +47,7 @@ export function mountRoutes(app: Hono<AppEnv>, deps: AppDeps): void {
   app.route('/', deliveryRoutes(deps));
   app.route('/', notificationRoutes(deps));
   app.route('/', campaignRoutes(deps));
+  app.route('/', campaignDetailRoutes(deps));
   app.route('/', userRoutes(deps));
   app.route('/', passwordResetRoutes(deps));
   app.route('/', apiKeyRoutes(deps));

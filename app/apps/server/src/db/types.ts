@@ -139,6 +139,8 @@ export interface InviteTable {
 export interface UserStatusTable {
   user_id: string;
   disabled_at: NullableTimestamp;
+  /** Since when the owner lets this user use the Campaigns section (ADR 0012). NULL: not allowed. */
+  campaign_tools_at: NullableTimestamp;
   updated_at: UpdatedAt;
 }
 
@@ -259,6 +261,14 @@ export interface CampaignTable {
   name: string;
   /** Lower-cased name: one campaign per name in a workspace. */
   name_key: string;
+  /** The Active switch (ADR 0012): stops the PC's hand-offs and runs, never scheduled posts. */
+  active: WithDefault<boolean>;
+  active_changed_at: NullableTimestamp;
+  /** The posting rules (shared `campaignDetailsSchema`), checked by the app. NULL until first saved. */
+  details: ColumnType<JsonObject | null, string | null | undefined, string | null>;
+  details_updated_at: NullableTimestamp;
+  /** The next-batch reminder (campaign-stock.ts): set while more clips are left than the reminder level. */
+  reminder_armed_at: NullableTimestamp;
   /** Set when the owner removes it from the selector; pieces keep the label. */
   archived_at: NullableTimestamp;
   created_at: CreatedAt;

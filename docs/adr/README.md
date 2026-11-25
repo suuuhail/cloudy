@@ -14,5 +14,6 @@ One file per decision: dated, in plain language, written or reviewed by the owne
 | [0008](0008-outbound-proxy.md) | An outbound proxy for platform requests, so posts leave from another country | Proposed |
 | [0009](0009-invited-users.md) | Invited users, each with their own workspace, connecting through the owner's platform apps (replaces 0004) | Proposed |
 | [0011](0011-api-keys.md) | API keys for the user's own programs, with scopes, and a `clientRef` guard against duplicate posts | Proposed |
+| [0012](0012-campaigns-section-and-pc-runs.md) | A Campaigns section (details, channels, an Active switch) for approved users, and PC runs started from Cloudy | Proposed |
 
 CloudClipp's records 0002 (Postgres only) and 0003 (first-run scope) are not copied: 0002 is replaced here by 0003, and the first-run scope is described in `docs/spec/first-run.md`.

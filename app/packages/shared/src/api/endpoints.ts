@@ -12,8 +12,10 @@ import {
   listUsersResponseSchema,
   passwordResetBodySchema,
   resetLinkResponseSchema,
+  userCampaignToolsBodySchema,
   userStorageLimitBodySchema,
 } from './users';
+import { campaignDetailResponseSchema, listCampaignDetailsResponseSchema, putCampaignDetailsBodySchema, setCampaignActiveBodySchema } from './campaign-details';
 import {
   createCampaignBodySchema,
   createCampaignResponseSchema,
@@ -97,6 +99,7 @@ export const endpoints = {
   disableUser: { method: 'POST', path: '/api/users/:id/disable', response: null, status: 204 },
   enableUser: { method: 'POST', path: '/api/users/:id/enable', response: null, status: 204 },
   setUserStorageLimit: { method: 'PUT', path: '/api/users/:id/storage-limit', body: userStorageLimitBodySchema, response: null, status: 204 },
+  setUserCampaignTools: { method: 'PUT', path: '/api/users/:id/campaign-tools', body: userCampaignToolsBodySchema, response: null, status: 204 },
   createResetLink: { method: 'POST', path: '/api/users/:id/reset-link', response: resetLinkResponseSchema, status: 201 },
   deleteUser: { method: 'DELETE', path: '/api/users/:id', response: null, status: 204 },
   resetPassword: { method: 'POST', path: '/api/password-reset', body: passwordResetBodySchema, response: null, status: 204, public: true },
@@ -149,6 +152,12 @@ export const endpoints = {
   listCampaigns: { method: 'GET', path: '/api/campaigns', response: listCampaignsResponseSchema, status: 200, keyScope: 'read' },
   createCampaign: { method: 'POST', path: '/api/campaigns', body: createCampaignBodySchema, response: createCampaignResponseSchema, status: 201, keyScope: 'drafts' },
   deleteCampaign: { method: 'DELETE', path: '/api/campaigns/:id', response: null, status: 204 },
+
+  // campaign-details.ts (ADR 0012): users with Campaign tools only; 404 for anyone else
+  listCampaignDetails: { method: 'GET', path: '/api/campaign-details', response: listCampaignDetailsResponseSchema, status: 200, keyScope: 'read' },
+  getCampaignDetails: { method: 'GET', path: '/api/campaign-details/:id', response: campaignDetailResponseSchema, status: 200, keyScope: 'read' },
+  putCampaignDetails: { method: 'PUT', path: '/api/campaign-details/:id', body: putCampaignDetailsBodySchema, response: campaignDetailResponseSchema, status: 200 },
+  setCampaignActive: { method: 'PUT', path: '/api/campaign-details/:id/active', body: setCampaignActiveBodySchema, response: campaignDetailResponseSchema, status: 200 },
 
   // deliveries.ts
   listDeliveries: {

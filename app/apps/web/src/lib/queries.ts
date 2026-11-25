@@ -20,6 +20,8 @@ export const qk = {
   media: (id: string) => ['media', id] as const,
   notifications: ['notifications'] as const,
   campaigns: ['campaigns'] as const,
+  campaignDetails: ['campaign-details'] as const,
+  campaignDetail: (id: string) => ['campaign-details', id] as const,
   doctor: ['doctor'] as const,
   users: ['users'] as const,
   apiKeys: ['api-keys'] as const,
@@ -114,6 +116,22 @@ export const campaignsQuery = queryOptions({
   queryFn: ({ signal }) => api.listCampaigns({ signal }),
   staleTime: 30_000,
 });
+
+/** GET /api/campaign-details: the Campaigns section (ADR 0012). 404 without Campaign tools. */
+export const campaignDetailsQuery = queryOptions({
+  queryKey: qk.campaignDetails,
+  queryFn: ({ signal }) => api.listCampaignDetails({ signal }),
+  staleTime: 15_000,
+});
+
+/** GET /api/campaign-details/:id */
+export function campaignDetailQuery(id: string) {
+  return queryOptions({
+    queryKey: qk.campaignDetail(id),
+    queryFn: ({ signal }) => api.getCampaignDetails({ signal, params: { id } }),
+    staleTime: 0,
+  });
+}
 
 export const notificationsQuery = queryOptions({
   queryKey: qk.notifications,

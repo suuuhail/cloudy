@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   ListChecks,
   LogOut,
+  Megaphone,
   PanelLeftClose,
   PanelLeftOpen,
   RadioTower,
@@ -28,7 +29,7 @@ import { zoneAbbrev } from '../../lib/time';
 import { clearStoredDrafts } from '../compose/draft';
 import { NotificationsBell } from './Notifications';
 
-type NavTo = '/' | '/compose' | '/calendar' | '/deliveries' | '/channels' | '/settings' | '/users' | '/sandbox';
+type NavTo = '/' | '/compose' | '/calendar' | '/deliveries' | '/channels' | '/campaigns' | '/settings' | '/users' | '/sandbox';
 
 interface NavItem {
   to: NavTo;
@@ -46,6 +47,8 @@ const NAV: readonly NavItem[] = [
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 const SANDBOX_NAV: NavItem = { to: '/sandbox', label: 'Sandbox feed', icon: FlaskConical };
+/** The Campaigns section (ADR 0012): only for users with Campaign tools. Sits before Settings. */
+const CAMPAIGNS_NAV: NavItem = { to: '/campaigns', label: 'Campaigns', icon: Megaphone };
 /** The owner's Users page (ADR 0009); nobody else sees it. */
 const USERS_NAV: NavItem = { to: '/users', label: 'Users', icon: Users };
 
@@ -235,8 +238,9 @@ function ShortcutSheet({ open, onClose }: { open: boolean; onClose: () => void }
 /** App shell (ui.md §2): rail, top bar with Launch button, timezone chip, notifications; shortcuts. */
 export function AppShell() {
   const sandbox = useSandboxEnabled();
-  const { isOwner } = useMe();
-  const items = [...NAV, ...(isOwner ? [USERS_NAV] : []), ...(sandbox ? [SANDBOX_NAV] : [])];
+  const { isOwner, campaignTools } = useMe();
+  const main = campaignTools ? [...NAV.slice(0, -1), CAMPAIGNS_NAV, ...NAV.slice(-1)] : NAV;
+  const items = [...main, ...(isOwner ? [USERS_NAV] : []), ...(sandbox ? [SANDBOX_NAV] : [])];
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [help, setHelp] = useState(false);
   const navigate = useNavigate();

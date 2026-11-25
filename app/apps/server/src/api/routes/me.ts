@@ -4,6 +4,7 @@
 import { Hono } from 'hono';
 import { meResponseSchema, workspacePatchResponseSchema, workspacePatchSchema, type Workspace } from '@cloudclipp/shared';
 import { withWorkspaceOn } from '../../db/index';
+import { hasCampaignTools } from '../../auth/campaign-tools';
 import { storageUsedBytes } from '../../media/storage-cap';
 import type { WorkspaceRow } from '../../db/types';
 import { problems } from '../problem';
@@ -36,6 +37,7 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
       workspace: toWorkspaceDto(row),
       role: c.var.role,
       isOwner: c.var.isOwner,
+      campaignTools: await hasCampaignTools(deps.dbs.app, c.var.user.id),
       storage: { usedBytes, limitMb: row.storage_limit_mb },
     });
   });

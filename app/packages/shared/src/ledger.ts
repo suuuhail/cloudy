@@ -126,7 +126,7 @@ export const EVENT_TYPES = [
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
 
-export const EVENT_SUBJECT_KINDS = ['delivery', 'channel', 'piece', 'part', 'attempt', 'asset', 'workspace'] as const;
+export const EVENT_SUBJECT_KINDS = ['delivery', 'channel', 'piece', 'part', 'attempt', 'asset', 'workspace', 'campaign'] as const;
 export type EventSubjectKind = (typeof EVENT_SUBJECT_KINDS)[number];
 
 /** Field names that are always secret (first-run.md §12): redacted in logs, refused in event payloads. */

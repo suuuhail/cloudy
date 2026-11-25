@@ -11,6 +11,8 @@
  *   - /deliveries           Deliveries list
  *   - /deliveries/$id       Delivery detail + timeline
  *   - /channels             Channels + connect wizard (?connected= / ?error= after a YouTube or LinkedIn callback)
+ *   - /campaigns            Campaigns: details, channels, Active switch (Campaign tools only, ADR 0012)
+ *   - /campaigns/$id        One campaign's details
  *   - /settings             Settings (platform apps and system checks: the owner only)
  *   - /users                Users and invites (the owner only; anyone else gets "not found")
  *   - /sandbox              Sandbox feed (dev only)
@@ -26,6 +28,8 @@ import { Aurora } from './components/Brand';
 import { NotFound, RouteError, RoutePending } from './components/RouteStates';
 import { ToastProvider } from './components/ui';
 import { AuthScreen } from './features/auth/AuthScreen';
+import { CampaignDetailScreen } from './features/campaigns/CampaignDetailScreen';
+import { CampaignsScreen } from './features/campaigns/CampaignsScreen';
 import { JoinScreen } from './features/auth/JoinScreen';
 import { ResetPasswordScreen } from './features/auth/ResetPasswordScreen';
 import { ChannelsScreen } from './features/channels/ChannelsScreen';
@@ -36,7 +40,7 @@ import { SandboxFeedScreen } from './features/sandbox/SandboxFeedScreen';
 import { SettingsScreen } from './features/settings/SettingsScreen';
 import { AppShell } from './features/shell/AppShell';
 import { UsersScreen } from './features/users/UsersScreen';
-import { appCredentialsQuery, channelsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, meQuery, pieceQuery, sandboxFeedQuery, usersQuery } from './lib/queries';
+import { appCredentialsQuery, campaignDetailQuery, campaignDetailsQuery, channelsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, meQuery, pieceQuery, sandboxFeedQuery, usersQuery } from './lib/queries';
 import { queryClient } from './lib/query';
 import type { CalendarSearch, ChannelsSearch, DeliveriesSearch } from './lib/search';
 
@@ -216,6 +220,32 @@ const channelsRoute = createRoute({
   },
 });
 
+// The Campaigns section (ADR 0012): the owner, and users the owner switched Campaign tools on for.
+const campaignsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/campaigns',
+  loader: async ({ context }) => {
+    const me = await context.queryClient.ensureQueryData(meQuery);
+    if (!me.campaignTools) throw notFound();
+    await context.queryClient.ensureQueryData(campaignDetailsQuery);
+  },
+  component: CampaignsScreen,
+});
+
+const campaignRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/campaigns/$id',
+  loader: async ({ context, params }) => {
+    const me = await context.queryClient.ensureQueryData(meQuery);
+    if (!me.campaignTools || !UUID.test(params.id)) throw notFound();
+    await Promise.all([context.queryClient.ensureQueryData(campaignDetailQuery(params.id)), context.queryClient.ensureQueryData(channelsQuery)]);
+  },
+  component: function CampaignRoute() {
+    const { id } = campaignRoute.useParams();
+    return <CampaignDetailScreen key={id} id={id} />;
+  },
+});
+
 const settingsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/settings',
@@ -257,7 +287,7 @@ export const routeTree = rootRoute.addChildren([
   signInRoute,
   joinRoute,
   resetPasswordRoute,
-  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, settingsRoute, usersRoute, sandboxRoute]),
+  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, campaignsRoute, campaignRoute, settingsRoute, usersRoute, sandboxRoute]),
 ]);
 
 export const router = createRouter({
