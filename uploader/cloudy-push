@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# cloudy-push for Git Bash: hands a finished clip batch to Cloudy (npm install in app/ once).
+here="$(cd "$(dirname "$0")" && pwd)"
+exec "$here/../app/node_modules/.bin/tsx" "$here/src/cli.ts" "$@"

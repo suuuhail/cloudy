@@ -1,0 +1,66 @@
+# cloudy-push
+
+Hands a finished clip batch to Cloudy from the PC: checks it, plans the posting times, uploads each video once, makes the drafts and gives them their times. Cloudy then publishes on time with the PC switched off. Design: `docs/upload-automation-plan.md` §6 and [ADR 0012](../docs/adr/0012-campaigns-section-and-pc-runs.md).
+
+**It is never deployed.** The Hostinger build ignores this folder. It has no dependencies of its own: it runs with the tools of `app/` (run `npm install` in `app/` once) and uses Cloudy's own request and response definitions from `app/packages/shared`, so it cannot drift from the API.
+
+## Setup (once)
+
+1. In Cloudy: **Settings → API keys → Make a key** with **Read, Media, Drafts and Schedule**. Your user needs **Campaign tools** (always on for the owner).
+2. In **your own terminal** (never paste the key into a chat):
+
+   ```
+   uploader\cloudy-push.cmd login
+   ```
+
+   Paste the key when asked; it is not shown. It is kept encrypted for your Windows account (`%APPDATA%\cloudy-push\key.bin`, Windows DPAPI). `--base` sets another Cloudy address; `--clips` another clips folder (default `Downloads\clips`).
+3. Check `<clips folder>\_cloudy\posting-rules.json` (a copy of `posting-rules.example.json`): your posting windows, daily limits and gaps.
+4. Fill in each campaign on Cloudy's **Campaigns** page: platforms, channels, rules. `cloudy-push` reads them from there.
+
+## Use
+
+| Command | What it does |
+|---|---|
+| `campaigns` | The campaigns in Cloudy: Active or not, channels, open questions |
+| `check <batch>` | The fixed checks: the campaign is Active with nothing open; each video exists, is vertical and short enough; titles and captions follow the campaign's rules (required lines, mentions, words and hashtags, hashtag count, emoji, banned words, no links) and the platform limits |
+| `plan <batch> [--replan]` | Picks a time for each clip on each channel and prints the table, in the audience's time and your PC's. Counts what Cloudy already has booked on those channels, from every campaign. Saves the plan; nothing is sent yet |
+| `stage <batch>` | Uploads each video once and makes one draft per clip per channel, each with its own `clientRef`, so nothing is ever made twice |
+| `arm <batch> [clip …]` | Gives the drafts their planned times. Campaigns that approve clips first only arm the clips you name |
+| `status <batch>` | Each post's state, time and live link (and the submission deadline for "link submitted after posting" campaigns) |
+| `cancel <batch> <clip> [--channel @handle]` | Cancels a post before it goes out |
+| `logout` | Forgets the stored key |
+
+`<batch>` is a `posts.json`, or a folder with one under it. Every command can be run again: the batch's `cloudy-ledger.json` and the `clientRef`s pick up where the last run stopped. A campaign switched off in Cloudy (Active = No) is refused by `check`, `plan`, `stage` and `arm`; posts already scheduled still go out.
+
+### posts.json
+
+One per batch, next to its videos and POSTS.md. The clipping skill writes it.
+
+```json
+{
+  "version": 1,
+  "campaign": "Social Media Justice",
+  "clips": [
+    { "id": "c01", "file": "c01_addictive_on_purpose.mp4", "title": "It's addictive on purpose…", "caption": "…" }
+  ]
+}
+```
+
+`campaign` is the campaign's name in Cloudy. `title` is the YouTube title; `caption` is the post text (the Instagram caption and the YouTube description). `skip: true` leaves a clip out. `batch` (optional) names the batch in each post's `clientRef`; by default it is the folder's name.
+
+### posting-rules.json
+
+One for every campaign, in `<clips folder>\_cloudy\`. Times are in `timezone` (IST, `Asia/Kolkata`); `timezoneLabel` names it in the tables and `showZones` adds the audiences' clocks (UK, US East, US West) next to each planned time. `platforms` gives each platform's posts a day, minimum gap and its times: `slots` are exact posting times (`"00:30"`, on the 5-minute grid) and `windows` are ranges (`"HH:MM-HH:MM"`: a post may start from the first time and before the second); either or both. `channels` may override them for one channel, by `@handle`. `attendedWindows` (empty: no limit) are the hours when someone can submit a live link: if set, campaigns whose link is submitted after posting only get times inside them. `earliestLeadMinutes` keeps every post at least that far ahead; `staggerSameClipMinutes` keeps a clip's YouTube post that long after its Instagram post (0: the same slot). `horizonDays` is how far ahead a batch is planned. `youtube` sets privacy and made-for-kids for every upload. A `_note` key is ignored.
+
+The times in use (2026-11-25): **00:30, 05:30 and 09:00 IST** on Instagram and YouTube, three a day per channel counting every campaign, 21 days ahead.
+
+### Clips left and the next-batch reminder
+
+Cloudy counts each campaign's clips that have not gone out yet (a clip on Instagram and YouTube counts once) and shows it on the Campaigns page; `campaigns` and `status` print it too. When the count falls to the campaign's reminder level (3 unless changed on its page), Cloudy's bell says to make the next batch. That happens in Cloudy, so the PC may be off.
+
+## Tests
+
+```
+app\node_modules\.bin\tsx --test uploader\test\*.test.ts
+app\node_modules\.bin\tsc -p uploader\tsconfig.json
+```
