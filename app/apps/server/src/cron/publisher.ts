@@ -14,6 +14,10 @@
  *    runs that cron starts meanwhile end at step 1;
  * 4. fetches the dead-man address, if one is set.
  *
+ * Before the engine starts, a run also looks at each campaign's clips left to post and writes the
+ * next-batch reminders (campaign-stock.ts, ADR 0012). That only reads pieces and deliveries; the
+ * engine projects the reminders into notifications in the same run.
+ *
  * Nothing here decides what is published or when: that is the engine (docs/spec/engine.md). A
  * run that is killed at any point is the "kill -9" case the engine is built and tested for: the
  * next run's startup sweep puts the dead run's jobs back, and an attempt whose outcome is
@@ -23,6 +27,7 @@
  * account on the database server, and a guessable name would let a stranger hold it.
  */
 import { createHash } from 'node:crypto';
+import { remindNextBatch } from '../campaign-stock';
 import { isMainModule } from '../cli/is-main';
 import { loadConfigOrExit, type Config } from '../config/index';
 import { HttpClient } from '../connectors/http';
@@ -79,6 +84,12 @@ export async function runPublisher(deps: PublisherDeps, opts: PublisherRunOption
     beat();
     const beating = setInterval(beat, HEARTBEAT_EVERY_MS);
     try {
+      // A failure here never stops publishing.
+      await remindNextBatch(dbs.worker, new Date())
+        .then((r) => {
+          if (r.reminded > 0) log.info(r, 'next-batch reminders written');
+        })
+        .catch((err: unknown) => log.warn({ err }, 'the next-batch reminders failed; publishing goes on'));
       const engine = createEngine({ config, dbs, log, vault: deps.vault, media, http: deps.http, connectors: CONNECTORS });
       await media.startWorkers();
       const signal = opts.signal ? AbortSignal.any([lock.signal, opts.signal]) : lock.signal;

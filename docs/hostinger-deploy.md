@@ -228,3 +228,27 @@ store. If one leaks, **Revoke** it on the same page: it stops at once.
 **For programs:** send `Authorization: Bearer <key>` and no cookie. Give each post a
 `clientRef` (your own name for it, such as `campaign/clip/channel`), and a repeated request gets
 the first post back instead of making a second one. Each key may make 60 changes a minute.
+
+## Campaigns section (ADR 0012, migration 0009)
+
+This release adds **Campaigns** to the menu: each campaign's posting rules, the channels it posts
+to, and an **Active** switch. It adds columns to two tables and changes nothing that exists, so:
+
+1. A database backup is still good practice before any migration.
+2. Push, then **run `migrate.js` once** (section 3). This time it should say
+   `applied 1 migration(s)` (0009). The website and the publisher refuse to start until it has
+   run.
+
+There is nothing to set in hPanel.
+
+**Who sees it.** You always do. An invited user sees it only after you switch **Campaign tools**
+on for them on **Users → Access**. Each of them sees only their own campaigns and channels.
+
+**Using it.** Campaigns → **New campaign** (or **Edit details** on one you already have) → fill
+in the marketplace and link, which platforms Cloudy posts and which you post by hand, the
+channels, and the title and caption rules → **Save details**. Your PC's programs read these with an
+API key before they hand clips off.
+
+**The Active switch.** Turn it off when a campaign is on hold or has ended: your PC stops handing
+its clips off (and, later, starting runs for it). Posts already scheduled in Cloudy still go out;
+unschedule one on its delivery page if it must not.

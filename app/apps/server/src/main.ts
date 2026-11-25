@@ -27,6 +27,7 @@ import type { Server } from 'node:http';
 import { join } from 'node:path';
 import { createApp } from './api/app';
 import { createAuth } from './auth/index';
+import { remindNextBatch } from './campaign-stock';
 import { loadConfigOrExit } from './config/index';
 import { HttpClient } from './connectors/http';
 import { CONNECTORS } from './connectors/registry';
@@ -130,10 +131,16 @@ async function main(): Promise<void> {
   setSandboxAccessKey(sandbox?.accessKey);
   const auth = createAuth({ config, dbs, log });
 
-  // The web process does no background work on Hostinger (ADR 0002): cron runs the publisher.
+  // The web process does no background work on Hostinger (ADR 0002): cron runs the publisher,
+  // and with it the next-batch reminders. Locally they run here, once a minute.
+  let reminders: ReturnType<typeof setInterval> | undefined;
   if (!config.hosted) {
     await startEngine({ config, dbs, log, vault, media, http, connectors: CONNECTORS });
     await media.startWorkers();
+    const remind = () => void remindNextBatch(dbs.worker, new Date()).catch((err: unknown) => log.warn({ err }, 'the next-batch reminders failed'));
+    remind();
+    reminders = setInterval(remind, 60_000);
+    reminders.unref();
   }
 
   const app = createApp({ config, dbs, log, auth, vault, media, http, connectors: CONNECTORS, sandbox, now: () => new Date(), serveWeb });
@@ -160,6 +167,7 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     log.info({ signal }, 'shutting down');
+    if (reminders) clearInterval(reminders);
     const force = setTimeout(() => process.exit(1), 20_000);
     force.unref();
     try {

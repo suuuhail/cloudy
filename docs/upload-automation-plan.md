@@ -1,6 +1,8 @@
 # Cloudy: automated uploads from the clip projects
 
-*Proposal, 2026-11-20. **Part A is built** (2026-11-20: [ADR 0011](adr/0011-api-keys.md), migration 0008, upload folder 15, which needs folder 14 first); parts B to E are not. The owner makes the remaining choices in §11 before they are built.*
+*Proposal, 2026-11-20. **Part A is built** (2026-11-20: [ADR 0011](adr/0011-api-keys.md), migration 0008, upload folder 15, which needs folder 14 first). **Parts B and C are built** (2026-11-25, upload folder 19: `uploader/` with cloudy-push, `posts.json`, the `/cloudy-post` skill; the rules are read from Cloudy's Campaigns page, ADR 0012). Parts D and E are not. The owner makes the remaining choices in §11 before they are built.*
+*2026-11-25, later: the owner set the posting times: three a day in IST for every platform (00:30 for the UK evening, 05:30 for the US East evening, 09:00 for the US West evening), as `slots` in `posting-rules.json`, with no attended-window limit. Cloudy now counts each campaign's clips left to post and notifies the owner when it falls to 3, to make the next batch (ADR 0012 §3b). §4 below still shows the first draft's windows.*
+*2026-11-25: the posting rules of each campaign (`campaign.profile.json` → `post`) now live in Cloudy's Campaigns section ([ADR 0012](adr/0012-campaigns-section-and-pc-runs.md), upload folder 18). Parts B and C read them from there with an API key, and part D becomes runs started from the Campaigns page (ADR 0012 §4).*
 *Inputs: `docs/PLAN.md`, `docs/spec/engine.md`, the platform specs, Cloudy's current API (`app/apps/server/src/api/routes/`), the clip projects in `C:\Users\user\Downloads\clips\`, and how the Claude Code desktop app runs scheduled tasks.*
 
 ---

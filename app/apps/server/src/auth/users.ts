@@ -234,6 +234,8 @@ export interface UserListEntry {
   channels: number;
   storageUsedBytes: number;
   storageLimitMb: number | null;
+  /** May use the Campaigns section (ADR 0012): the owner always. */
+  campaignTools: boolean;
 }
 
 const toNumber = (v: unknown): number => (v === null || v === undefined ? 0 : Number(v));
@@ -254,6 +256,7 @@ export async function listUsers(db: Queryable): Promise<UserListEntry[]> {
       'user.email as email',
       'user.createdAt as createdAt',
       'user_status.disabled_at as disabled_at',
+      'user_status.campaign_tools_at as campaign_tools_at',
       eb.selectFrom('session').select((s) => s.fn.max('session.createdAt').as('m')).whereRef('session.userId', '=', 'user.id').as('last_signed_in'),
     ])
     .orderBy('user.createdAt')
@@ -315,6 +318,7 @@ export async function listUsers(db: Queryable): Promise<UserListEntry[]> {
       channels: ws ? (channels.get(ws) ?? 0) : 0,
       storageUsedBytes: ws ? (bytes.get(ws) ?? 0) : 0,
       storageLimitMb: ws ? (limits.get(ws) ?? null) : null,
+      campaignTools: u.id === ownerId || Boolean(u.campaign_tools_at),
     };
   });
 }

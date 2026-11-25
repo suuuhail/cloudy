@@ -4,11 +4,12 @@ import { Ban, Crown, HardDrive, KeyRound, Link2, MailPlus, RotateCcw, ShieldChec
 import { useState, type FormEvent } from 'react';
 import { CopyField } from '../../components/CopyButton';
 import { PageHeader } from '../../components/PageHeader';
-import { Avatar, Button, Chip, ConfirmDialog, Dialog, EmptyState, Field, GlassPanel, Input, PanelTitle, useToast } from '../../components/ui';
+import { Avatar, Button, Chip, ConfirmDialog, Dialog, EmptyState, Field, GlassPanel, Input, PanelTitle, TabPanel, Tabs, useToast } from '../../components/ui';
 import { api, ApiError } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { qk, usersQuery } from '../../lib/queries';
 import { useTimeZone } from '../../lib/session';
+import { AccessPanel } from './AccessPanel';
 import { formatDateTime, relative } from '../../lib/time';
 
 const MB = 1024 * 1024;
@@ -292,6 +293,7 @@ export function UsersScreen() {
   const [storageFor, setStorageFor] = useState<UserSummary | null>(null);
   const [resetFor, setResetFor] = useState<UserSummary | null>(null);
   const [deleting, setDeleting] = useState<UserSummary | null>(null);
+  const [tab, setTab] = useState<'people' | 'access'>('people');
   const remove = useMutation({
     mutationFn: (id: string) => api.deleteUser({ params: { id } }),
     onSuccess: () => {
@@ -317,6 +319,20 @@ export function UsersScreen() {
           </Button>
         }
       />
+      <Tabs
+        idBase="users"
+        label="Users page"
+        value={tab}
+        onValueChange={setTab}
+        items={[
+          { value: 'people', label: 'People', icon: <Users size={15} aria-hidden="true" /> },
+          { value: 'access', label: 'Access', icon: <ShieldCheck size={15} aria-hidden="true" /> },
+        ]}
+      />
+      <TabPanel idBase="users" value="access" className={tab === 'access' ? 'space-y-5' : 'hidden'}>
+        <AccessPanel users={data.users} />
+      </TabPanel>
+      <TabPanel idBase="users" value="people" className={tab === 'people' ? 'space-y-5' : 'hidden'}>
       <GlassPanel as="section" aria-labelledby="users-title">
         <PanelTitle icon={<Users size={16} strokeWidth={2} className="text-tone-violet" aria-hidden="true" />}>
           <span id="users-title">People with an account</span>
@@ -338,6 +354,7 @@ export function UsersScreen() {
         </ul>
       </GlassPanel>
       <InvitesPanel invites={data.invites} />
+      </TabPanel>
       <InviteDialog open={inviting} onClose={() => setInviting(false)} />
       <StorageDialog key={`storage-${storageFor?.id ?? 'none'}`} user={storageFor} onClose={() => setStorageFor(null)} />
       <ResetLinkDialog key={`reset-${resetFor?.id ?? 'none'}`} user={resetFor} onClose={() => setResetFor(null)} />

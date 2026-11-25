@@ -8,7 +8,7 @@ const code = (statement: string): string => statement.replace(/^\s*--.*$/gm, '')
 describe('migration files (src/db/migrations-mariadb)', () => {
   it('are the MariaDB schema: uniquely numbered, in order, with a checksum', () => {
     const files = listMigrationFiles();
-    expect(files.map((f) => f.file)).toEqual(['0001_auth.sql', '0002_core.sql', '0003_engine_and_connect.sql', '0004_job_queue.sql', '0005_claim_index_and_post_ids.sql', '0006_invited_users.sql', '0008_api_keys.sql']);
+    expect(files.map((f) => f.file)).toEqual(['0001_auth.sql', '0002_core.sql', '0003_engine_and_connect.sql', '0004_job_queue.sql', '0005_claim_index_and_post_ids.sql', '0006_invited_users.sql', '0008_api_keys.sql', '0009_campaign_details.sql']);
     const versions = files.map((f) => Number(f.version));
     expect([...versions].sort((a, b) => a - b)).toEqual(versions);
     expect(new Set(versions).size).toBe(versions.length);
@@ -41,8 +41,9 @@ describe('migration files (src/db/migrations-mariadb)', () => {
     // 31 tables and 9 triggers, then the three ALTER TABLE statements of 0005, then the 15 of
     // 0006 (invited users: 4 tables, 6 ALTER TABLE, the copy into platform_app, a DROP TABLE, a
     // DELETE, and the new sign-up trigger before the old one is dropped), then the 2 tables of 0008
-    // (API keys and clientRef, ADR 0011).
-    expect(total).toBe(60);
+    // (API keys and clientRef, ADR 0011), then the 7 ALTER TABLE statements of 0009 (campaign
+    // details, Campaign tools and the next-batch reminder, ADR 0012).
+    expect(total).toBe(67);
   });
 
   it('never use what MariaDB does not have, and never empty a table', () => {

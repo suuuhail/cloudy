@@ -39,6 +39,8 @@ export const userSummarySchema = z.object({
   storageUsedBytes: z.number(),
   /** null: no limit (the owner). */
   storageLimitMb: z.number().int().nullable(),
+  /** May use the Campaigns section (ADR 0012). Always true for the owner. */
+  campaignTools: z.boolean(),
 });
 export type UserSummary = z.infer<typeof userSummarySchema>;
 
@@ -78,6 +80,10 @@ export const userStorageLimitBodySchema = z.object({
   limitMb: z.number().int().min(0).max(10_000_000),
 });
 export type UserStorageLimitBody = z.infer<typeof userStorageLimitBodySchema>;
+
+/** PUT /api/users/:id/campaign-tools (ADR 0012) */
+export const userCampaignToolsBodySchema = z.object({ on: z.boolean() });
+export type UserCampaignToolsBody = z.infer<typeof userCampaignToolsBodySchema>;
 
 /** POST /api/users/:id/reset-link */
 export const resetLinkResponseSchema = z.object({
