@@ -11,6 +11,7 @@
  *   - /deliveries           Deliveries list
  *   - /deliveries/$id       Delivery detail + timeline
  *   - /channels             Channels + connect wizard (?connected= / ?error= after a YouTube or LinkedIn callback)
+ *   - /media                Media: every upload kept on the server, its size, delete the unused ones
  *   - /campaigns            Campaigns: details, channels, Active switch (Campaign tools only, ADR 0012)
  *   - /campaigns/$id        One campaign's details
  *   - /settings             Settings (platform apps and system checks: the owner only)
@@ -36,11 +37,12 @@ import { ChannelsScreen } from './features/channels/ChannelsScreen';
 import { DashboardScreen } from './features/dashboard/DashboardScreen';
 import { DeliveriesScreen } from './features/deliveries/DeliveriesScreen';
 import { DeliveryDetailScreen } from './features/deliveries/DeliveryDetailScreen';
+import { MediaScreen } from './features/media/MediaScreen';
 import { SandboxFeedScreen } from './features/sandbox/SandboxFeedScreen';
 import { SettingsScreen } from './features/settings/SettingsScreen';
 import { AppShell } from './features/shell/AppShell';
 import { UsersScreen } from './features/users/UsersScreen';
-import { appCredentialsQuery, campaignDetailQuery, campaignDetailsQuery, channelsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, meQuery, pieceQuery, sandboxFeedQuery, usersQuery } from './lib/queries';
+import { appCredentialsQuery, campaignDetailQuery, campaignDetailsQuery, channelsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, mediaListQuery, meQuery, pieceQuery, sandboxFeedQuery, usersQuery } from './lib/queries';
 import { queryClient } from './lib/query';
 import type { CalendarSearch, ChannelsSearch, DeliveriesSearch } from './lib/search';
 
@@ -220,6 +222,13 @@ const channelsRoute = createRoute({
   },
 });
 
+const mediaRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/media',
+  loader: ({ context }) => context.queryClient.ensureQueryData(mediaListQuery),
+  component: MediaScreen,
+});
+
 // The Campaigns section (ADR 0012): the owner, and users the owner switched Campaign tools on for.
 const campaignsRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -287,7 +296,7 @@ export const routeTree = rootRoute.addChildren([
   signInRoute,
   joinRoute,
   resetPasswordRoute,
-  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, campaignsRoute, campaignRoute, settingsRoute, usersRoute, sandboxRoute]),
+  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, mediaRoute, campaignsRoute, campaignRoute, settingsRoute, usersRoute, sandboxRoute]),
 ]);
 
 export const router = createRouter({

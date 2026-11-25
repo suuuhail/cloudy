@@ -51,7 +51,7 @@ import {
   patchPieceBodySchema,
   pieceDetailResponseSchema,
 } from './deliveries';
-import { mediaAssetResponseSchema, mediaFixBodySchema, mediaFixResponseSchema } from './media';
+import { listMediaResponseSchema, mediaAssetResponseSchema, mediaFixBodySchema, mediaFixResponseSchema } from './media';
 import { meResponseSchema, workspacePatchResponseSchema, workspacePatchSchema } from './me';
 import {
   doctorResponseSchema,
@@ -129,6 +129,7 @@ export const endpoints = {
   connectSandbox: { method: 'POST', path: '/api/connect/sandbox', body: connectSandboxBodySchema, response: connectSandboxResponseSchema, status: 201 },
 
   // media.ts
+  listMedia: { method: 'GET', path: '/api/media', response: listMediaResponseSchema, status: 200, keyScope: 'read' },
   getMedia: { method: 'GET', path: '/api/media/:id', response: mediaAssetResponseSchema, status: 200, keyScope: 'read' },
   deleteMedia: { method: 'DELETE', path: '/api/media/:id', response: null, status: 204, keyScope: 'media' },
   fixMedia: { method: 'POST', path: '/api/media/:id/fix', body: mediaFixBodySchema, response: mediaFixResponseSchema, status: 202, keyScope: 'media' },
