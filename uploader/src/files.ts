@@ -133,6 +133,10 @@ export const postingRulesSchema = z.object({
   /** More clocks shown next to each planned time (the audiences), e.g. UK, US East, US West. */
   showZones: z.array(z.object({ label: z.string().trim().min(1).max(20), zone: zoneSchema })).max(4).default([]),
   horizonDays: z.number().int().min(1).max(30),
+  /** Least time between any two posts on one account, whatever their campaign (campaigns sharing an account). */
+  accountGapMinutes: z.number().int().min(0).max(24 * 60).default(10),
+  /** How long after a slot's time a post may still take it (a later campaign on a shared account). */
+  slotSpreadMinutes: z.number().int().min(5).max(120).default(30),
   earliestLeadMinutes: z.number().int().min(60).max(7 * 24 * 60),
   staggerSameClipMinutes: z.number().int().min(0).max(24 * 60),
   /**
@@ -172,7 +176,7 @@ export function loadPostingRules(path: string): PostingRules {
   // Every window and slot must parse.
   const timings = [parsed.data.platforms.instagram, parsed.data.platforms.youtube, ...Object.values(parsed.data.channels)];
   for (const w of [...parsed.data.attendedWindows, ...timings.flatMap((t) => t.windows ?? [])]) parseWindow(w);
-  for (const s of timings.flatMap((t) => t.slots ?? [])) parseSlot(s);
+  for (const s of timings.flatMap((t) => t.slots ?? [])) parseSlot(s, parsed.data.slotSpreadMinutes);
   return parsed.data;
 }
 
@@ -191,6 +195,6 @@ export function timingFor(rules: PostingRules, platform: 'instagram' | 'youtube'
   return {
     maxPerDay: own.maxPerDay ?? base.maxPerDay,
     minGapMinutes: own.minGapMinutes ?? base.minGapMinutes,
-    windows: [...(times.windows ?? []).map(parseWindow), ...(times.slots ?? []).map(parseSlot)].sort((a, b) => a.start - b.start),
+    windows: [...(times.windows ?? []).map(parseWindow), ...(times.slots ?? []).map((s) => parseSlot(s, rules.slotSpreadMinutes))].sort((a, b) => a.start - b.start),
   };
 }

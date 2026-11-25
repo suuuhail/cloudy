@@ -84,7 +84,17 @@ The owner asked: count the unposted videos, and when the count hits 3, notify th
 1. **The count lives in Cloudy, not on the PC.** The hand-off uploads every clip of a batch and makes its posts at once (drafts, then armed), so Cloudy holds the whole queue, and Cloudy is what publishes. It counts each campaign's clips that have not gone out yet; it is right with the PC switched off. A clip on Instagram and YouTube counts once. Shown on the Campaigns page and by `cloudy-push campaigns` and `status`.
 2. **The reminder** is a notification in Cloudy's bell, once, when the count falls to the campaign's level (3 by default, set per campaign, 0 for none), then armed again by the next batch. Only for Active campaigns with saved details. Cloudy has no e-mail or phone push; the bell is where its alerts are.
 3. It runs in the cron publisher before the engine (locally: once a minute in the server process), outside `engine/`, and only reads pieces and deliveries: a campaign still never changes what is published or when.
-4. **Posting times:** the owner chose three times a day in IST for every platform (00:30 for the UK evening, 05:30 for the US East evening, 09:00 for the US West evening). They live in the PC's `posting-rules.json` as `slots`, with the UK and US clocks shown next to each planned time. A clip's Instagram and YouTube posts share a slot; each channel takes at most three a day, counting every campaign; a whole batch is planned up to 21 days ahead so nothing waits as an unarmed draft.
+4. **Posting times:** the owner chose three times a day in IST for every platform (00:30 for the UK evening, 05:30 for the US East evening, 09:00 for the US West evening). They live in the PC's `posting-rules.json` as `slots`, with the UK and US clocks shown next to each planned time. A clip's Instagram and YouTube posts share a slot; a whole batch is planned up to 21 days ahead so nothing waits as an unarmed draft.
+5. **Three a day per campaign, not per account** (owner, 2026-11-26). Each campaign gets all three slots on each of its channels. Campaigns that share an account post **10 minutes apart** in the same slot (00:30, 00:40), never in the same minute (`accountGapMinutes`, within `slotSpreadMinutes` of the slot). No slot is ever skipped for a submission deadline: submissions are to be automated.
+
+### 3c. Keys may set campaigns up (added 2026-11-26)
+
+The owner asked for campaigns to be set up from a campaign link by Claude on the PC, without the browser.
+
+1. **A new key scope, `campaigns`:** save a campaign's details and set its Active switch, through the same endpoints and checks as the browser, for a user with Campaign tools (404 otherwise). Making a campaign stays `drafts`; removing one stays browser-only.
+2. **`cloudy-push campaign <folder> [--save]`** turns the campaign's PC profile (`campaign.profile.json`, `post` block) into its details: shows them, and with `--save` makes the campaign if needed, saves them and sets the switch (`post.active`). Channels are named in the profile as `@handle` or `<name>-<platform>`; anything doubtful stops it with a message.
+3. So a new campaign is: the user gives Claude the link; the clipping skill writes the profile from the brief (asking what the brief leaves open); cloudy-push saves it into Cloudy after the user's yes. Later the runs (§4) start the same from the Campaigns page.
+4. Migration 0010 widens the check on `api_key.scopes`.
 
 ### 5. Data (migration 0009, built)
 
@@ -93,7 +103,8 @@ The owner asked: count the unposted videos, and when the count hits 3, notify th
 - `campaign.reminder_armed_at` (§3b): set while more clips are left than the reminder level; cleared when the reminder fires.
 - **The channels are ids inside `details`**, not a table: channels are only ever soft-deleted, so a foreign key would add nothing. Saving checks each id against the user's own workspace (connected, on a platform set to "Cloudy posts it", one per platform when asked); reading shows a channel removed since as removed.
 - The campaign link lives in `details.submitUrl`. The parked migration 0007 (ADR 0010) adds its own `campaign.submit_url`; the two do not clash.
-- Runs (step 3) will need their own table and a `runner` key scope, in their own migration.
+- Runs (step 3) will need their own table and a `runner` key scope, in their own migration (0011 or later).
+- Migration 0010 (folder 20): the `campaigns` key scope (§3c).
 - 0009 is taken here because this was written first. The Content Rewards plan v2 had named 0009 and folder 18 for itself; it is not built, so it takes the next free numbers.
 
 ## Consequences
@@ -117,5 +128,6 @@ The owner asked: count the unposted videos, and when the count hits 3, notify th
 1. **Folder 18 (Cloudy), built 2026-11-25:** the Access tab, the Campaigns page (details, channels, Active switch), migration 0009. Useful on its own.
 2. **The PC hand-off, built 2026-11-25** (upload folder 19, needs 18): the clipping skill writes `posts.json`; `uploader/` (cloudy-push) checks a batch against the rules it reads from Cloudy, plans the times, uploads, makes drafts and arms them after the user's yes. It refuses a switched-off campaign or one with open questions (upload plan parts B and C).
    Added the same day, inside folders 18 and 19 (neither was on GitHub yet): the clips-left count and the next-batch reminder (§3b), and the IST posting slots.
-3. **Folder 20 (Cloudy) and the runner:** runs, the `runner` scope, Start and Cancel buttons, progress.
-4. **Trial:** one Social Media Justice or Tim Chao batch on the Gigaholics channels.
+3. **Folder 20, built 2026-11-26:** the `campaigns` key scope and `cloudy-push campaign` (§3c), three posts a day per campaign with 10 minutes between campaigns on one account (§3b.5), and the "make the next batch" label only on campaigns whose details were saved.
+4. **Folder 21 (Cloudy) and the runner:** runs, the `runner` scope, Start and Cancel buttons, progress (`docs/runs-plan.md`).
+5. **Trial:** one Social Media Justice or Tim Chao batch on the Gigaholics channels.

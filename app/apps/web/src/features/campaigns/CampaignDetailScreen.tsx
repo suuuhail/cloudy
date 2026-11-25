@@ -241,7 +241,7 @@ function clipsLeftText(campaign: CampaignDetailView): string {
 
 function ClipsLeftLine({ campaign }: { campaign: CampaignDetailView }) {
   const remind = campaign.details.remindAtClipsLeft;
-  const low = campaign.active && remind > 0 && campaign.clipsLeft.total <= remind;
+  const low = campaign.active && campaign.detailsUpdatedAt !== null && remind > 0 && campaign.clipsLeft.total <= remind;
   return (
     <p className={`mt-2 flex items-center gap-1.5 text-sm font-semibold ${low ? 'text-tone-amber' : 'text-ink'}`}>
       <BellRing size={14} aria-hidden="true" />

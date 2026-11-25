@@ -13,6 +13,7 @@ function input(over: Partial<PlanInput> = {}): PlanInput {
     horizonDays: 7,
     earliestLeadMinutes: 120,
     staggerSameClipMinutes: 60,
+    accountGapMinutes: 10,
     attendedWindows: null,
     endsOn: null,
     channels: [
@@ -69,17 +70,17 @@ describe('planTimes', () => {
     assert.equal(local(plan[0]?.at ?? null), 'Tue 01 Dec 19:30');
   });
 
-  it('counts what Cloudy already has booked on the channel', () => {
+  it("counts this campaign's posts already booked on the channel", () => {
     const booked = [
-      { channelId: 'ig', at: utcOf({ y: 2026, m: 12, d: 1 }, 12 * 60, TZ) },
-      { channelId: 'ig', at: utcOf({ y: 2026, m: 12, d: 1 }, 20 * 60, TZ) },
+      { channelId: 'ig', at: utcOf({ y: 2026, m: 12, d: 1 }, 12 * 60, TZ), sameCampaign: true },
+      { channelId: 'ig', at: utcOf({ y: 2026, m: 12, d: 1 }, 20 * 60, TZ), sameCampaign: true },
     ];
     const plan = planTimes(input({ booked, channels: [input().channels[0]!], clipIds: ['01'] }));
     assert.equal(local(plan[0]?.at ?? null), 'Wed 02 Dec 12:00'); // the day is full (2 a day)
   });
 
   it('keeps the gap from a booked post later the same window', () => {
-    const booked = [{ channelId: 'ig', at: utcOf({ y: 2026, m: 12, d: 1 }, 21 * 60, TZ) }];
+    const booked = [{ channelId: 'ig', at: utcOf({ y: 2026, m: 12, d: 1 }, 21 * 60, TZ), sameCampaign: true }];
     const plan = planTimes(input({ booked, channels: [input().channels[0]!], clipIds: ['01', '02'] }));
     assert.deepEqual(plan.map((e) => local(e.at)), ['Tue 01 Dec 12:00', 'Wed 02 Dec 12:00']);
   });
@@ -117,7 +118,7 @@ describe('planTimes', () => {
 
 describe('exact posting times (slots)', () => {
   const IST = 'Asia/Kolkata';
-  const slots = ['00:30', '05:30', '09:00'].map(parseSlot);
+  const slots = ['00:30', '05:30', '09:00'].map((t) => parseSlot(t, 30));
   const istInput = (over: Partial<PlanInput> = {}): PlanInput =>
     input({
       now: at('2026-11-25T12:00:00Z'), // 17:30 IST
@@ -134,6 +135,8 @@ describe('exact posting times (slots)', () => {
 
   it('parse on the 5-minute grid only', () => {
     assert.deepEqual(parseSlot('05:30'), { start: 330, end: 335 });
+    assert.deepEqual(parseSlot('05:30', 30), { start: 330, end: 360 });
+    assert.deepEqual(parseSlot('23:45', 30), { start: 1425, end: 1440 });
     assert.throws(() => parseSlot('05:32'), /5-minute grid/);
     assert.throws(() => parseSlot('24:00'));
     assert.throws(() => parseSlot('5:30'));
@@ -159,16 +162,29 @@ describe('exact posting times (slots)', () => {
     assert.equal(formatLocal(plan[2]?.at ?? 0, 'America/New_York'), 'Wed 25 Nov 19:00');
   });
 
-  it('skip a slot that is too close or taken by another campaign', () => {
-    const plan = planTimes(istInput({ now: at('2026-11-25T18:00:00Z'), booked: [{ channelId: 'ig', at: at('2026-11-26T00:00:00Z') }], clipIds: ['01'] }));
-    // 23:30 IST now: 00:30 is inside the 2-hour lead; Instagram's 05:30 is taken, so 09:00, and
-    // the clip's YouTube post never goes before its Instagram post.
+  it('skip a slot that is too close, and go 10 minutes after another campaign on a shared account', () => {
+    const plan = planTimes(istInput({ now: at('2026-11-25T18:00:00Z'), booked: [{ channelId: 'ig', at: at('2026-11-26T00:00:00Z'), sameCampaign: false }], clipIds: ['01'] }));
+    // 23:30 IST now: 00:30 is inside the 2-hour lead. Another campaign holds Instagram at 05:30, so
+    // this one goes at 05:40; its YouTube post never goes before its Instagram post.
     assert.deepEqual(
       plan.map((e) => [e.channelId, e.at === null ? null : formatLocal(e.at, IST)]),
       [
-        ['ig', 'Thu 26 Nov 09:00'],
-        ['yt', 'Thu 26 Nov 09:00'],
+        ['ig', 'Thu 26 Nov 05:40'],
+        ['yt', 'Thu 26 Nov 05:40'],
       ],
     );
+  });
+
+  it('give every campaign its own three a day on a shared account', () => {
+    // Another campaign already holds all three Instagram slots of Thursday.
+    const theirs = ['2026-11-25T19:00:00Z', '2026-11-26T00:00:00Z', '2026-11-26T03:30:00Z'].map((t) => ({ channelId: 'ig', at: at(t), sameCampaign: false }));
+    const plan = planTimes(istInput({ booked: theirs, channels: [istInput().channels[0]!], clipIds: ['01', '02', '03', '04'] }));
+    assert.deepEqual(
+      plan.map((e) => (e.at === null ? null : formatLocal(e.at, IST))),
+      ['Thu 26 Nov 00:40', 'Thu 26 Nov 05:40', 'Thu 26 Nov 09:10', 'Fri 27 Nov 00:30'],
+    );
+    // This campaign's own posts fill its day: a fourth waits for the next day.
+    const mine = theirs.map((b) => ({ ...b, sameCampaign: true }));
+    assert.equal(formatLocal(planTimes(istInput({ booked: mine, channels: [istInput().channels[0]!], clipIds: ['01'] }))[0]?.at ?? 0, IST), 'Fri 27 Nov 00:30');
   });
 });

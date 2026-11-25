@@ -51,7 +51,7 @@ import {
   patchPieceBodySchema,
   pieceDetailResponseSchema,
 } from './deliveries';
-import { listMediaResponseSchema, mediaAssetResponseSchema, mediaFixBodySchema, mediaFixResponseSchema } from './media';
+import { mediaAssetResponseSchema, mediaFixBodySchema, mediaFixResponseSchema } from './media';
 import { meResponseSchema, workspacePatchResponseSchema, workspacePatchSchema } from './me';
 import {
   doctorResponseSchema,
@@ -129,7 +129,6 @@ export const endpoints = {
   connectSandbox: { method: 'POST', path: '/api/connect/sandbox', body: connectSandboxBodySchema, response: connectSandboxResponseSchema, status: 201 },
 
   // media.ts
-  listMedia: { method: 'GET', path: '/api/media', response: listMediaResponseSchema, status: 200, keyScope: 'read' },
   getMedia: { method: 'GET', path: '/api/media/:id', response: mediaAssetResponseSchema, status: 200, keyScope: 'read' },
   deleteMedia: { method: 'DELETE', path: '/api/media/:id', response: null, status: 204, keyScope: 'media' },
   fixMedia: { method: 'POST', path: '/api/media/:id/fix', body: mediaFixBodySchema, response: mediaFixResponseSchema, status: 202, keyScope: 'media' },
@@ -154,11 +153,12 @@ export const endpoints = {
   createCampaign: { method: 'POST', path: '/api/campaigns', body: createCampaignBodySchema, response: createCampaignResponseSchema, status: 201, keyScope: 'drafts' },
   deleteCampaign: { method: 'DELETE', path: '/api/campaigns/:id', response: null, status: 204 },
 
-  // campaign-details.ts (ADR 0012): users with Campaign tools only; 404 for anyone else
+  // campaign-details.ts (ADR 0012): users with Campaign tools only; 404 for anyone else. A key
+  // reads them with `read` and saves them, or flips Active, with `campaigns` (2026-11-26).
   listCampaignDetails: { method: 'GET', path: '/api/campaign-details', response: listCampaignDetailsResponseSchema, status: 200, keyScope: 'read' },
   getCampaignDetails: { method: 'GET', path: '/api/campaign-details/:id', response: campaignDetailResponseSchema, status: 200, keyScope: 'read' },
-  putCampaignDetails: { method: 'PUT', path: '/api/campaign-details/:id', body: putCampaignDetailsBodySchema, response: campaignDetailResponseSchema, status: 200 },
-  setCampaignActive: { method: 'PUT', path: '/api/campaign-details/:id/active', body: setCampaignActiveBodySchema, response: campaignDetailResponseSchema, status: 200 },
+  putCampaignDetails: { method: 'PUT', path: '/api/campaign-details/:id', body: putCampaignDetailsBodySchema, response: campaignDetailResponseSchema, status: 200, keyScope: 'campaigns' },
+  setCampaignActive: { method: 'PUT', path: '/api/campaign-details/:id/active', body: setCampaignActiveBodySchema, response: campaignDetailResponseSchema, status: 200, keyScope: 'campaigns' },
 
   // deliveries.ts
   listDeliveries: {

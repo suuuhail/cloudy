@@ -125,16 +125,19 @@ describe('posts.json and posting-rules.json', () => {
       channels: { '@second': { slots: ['12:00'] } },
     });
     assert.deepEqual(rules.attendedWindows, []);
+    // A slot may be taken up to 30 minutes after its time (slotSpreadMinutes), for a second campaign on the account.
+    assert.equal(rules.slotSpreadMinutes, 30);
+    assert.equal(rules.accountGapMinutes, 10);
     assert.deepEqual(timingFor(rules, 'instagram', { handle: 'main', displayName: 'Main' }).windows, [
-      { start: 30, end: 35 },
-      { start: 330, end: 335 },
-      { start: 540, end: 545 },
+      { start: 30, end: 60 },
+      { start: 330, end: 360 },
+      { start: 540, end: 570 },
     ]);
     assert.deepEqual(timingFor(rules, 'youtube', { handle: 'main', displayName: 'Main' }).windows, [
-      { start: 540, end: 545 },
+      { start: 540, end: 570 },
       { start: 1140, end: 1200 },
     ]);
-    assert.deepEqual(timingFor(rules, 'instagram', { handle: 'second', displayName: 'Second' }).windows, [{ start: 720, end: 725 }]);
+    assert.deepEqual(timingFor(rules, 'instagram', { handle: 'second', displayName: 'Second' }).windows, [{ start: 720, end: 750 }]);
     assert.equal(postingRulesSchema.safeParse({ ...rules, platforms: { ...rules.platforms, instagram: { maxPerDay: 3, minGapMinutes: 0 } } }).success, false);
   });
 });

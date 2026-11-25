@@ -10,7 +10,7 @@ import { apiKeysQuery, qk } from '../../lib/queries';
 import { useMe } from '../../lib/session';
 import { formatDateTime } from '../../lib/time';
 
-const SCOPE_LABEL: Record<ApiKeyScope, string> = { read: 'Read', media: 'Media', drafts: 'Drafts', schedule: 'Schedule' };
+const SCOPE_LABEL: Record<ApiKeyScope, string> = { read: 'Read', media: 'Media', drafts: 'Drafts', schedule: 'Schedule', campaigns: 'Campaigns' };
 const EXPIRY_OPTIONS = [{ value: 'never', label: 'Never' }, ...API_KEY_EXPIRY_DAYS.map((d) => ({ value: String(d), label: `In ${d} days` }))];
 
 /** The key itself, shown once: Cloudy keeps only a hash of it. */
@@ -33,7 +33,7 @@ function CreateKeyForm({ onCreated }: { onCreated: (secret: string) => void }) {
   const qc = useQueryClient();
   const toast = useToast();
   const [name, setName] = useState('');
-  const [scopes, setScopes] = useState<Record<ApiKeyScope, boolean>>({ read: true, media: true, drafts: true, schedule: false });
+  const [scopes, setScopes] = useState<Record<ApiKeyScope, boolean>>({ read: true, media: true, drafts: true, schedule: false, campaigns: false });
   const [expiry, setExpiry] = useState('90');
   const [errors, setErrors] = useState<Record<string, string>>({});
 

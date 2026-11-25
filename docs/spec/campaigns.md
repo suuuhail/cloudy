@@ -82,7 +82,7 @@ Rules:
 3. **Channels are checked against the user's own workspace when saved.** A channel removed later stays in the stored details, shown as removed, until the next save, which must leave it out.
 4. **Active** (a yes/no switch, on for a new campaign). Off means the PC's hand-offs and runs leave the campaign alone. Posts already scheduled in Cloudy still go out (the owner's choice, 2026-11-25); the switch is never read by the engine or by Compose. Cloudy records when it last changed.
 5. **Removing a campaign** (rule 4 above) takes its details out of the section with it. If posts still carry it, the details are kept and come back when the name is added again; if none do, they are deleted with the campaign.
-6. A key may read details; only the signed-in browser changes them or the switch.
+6. A key may read details (`read`). A key with the `campaigns` scope may also save them and set the switch, for a user with Campaign tools, through the same endpoints and checks as the browser (2026-11-26: the PC sets campaigns up from a campaign link). Removing a campaign needs the browser.
 
 **Clips left and the next-batch reminder** (the owner's request, 2026-11-25):
 
