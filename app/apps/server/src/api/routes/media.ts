@@ -4,6 +4,8 @@
  * POST   /api/media              multipart (field MEDIA_UPLOAD_FIELD = "file"), streamed with busboy into
  *                                deps.media.saveUpload() -> 201 mediaAssetResponseSchema (200 when the
  *                                workspace already had the identical file: deduplicated)
+ * GET    /api/media              -> listMediaResponseSchema (the Media page: every upload, its size
+ *                                with fixed copies, and whether it may be deleted; media/list.ts)
  * GET    /api/media/:id          -> mediaAssetResponseSchema (asset, renditions, validation matrix)
  * DELETE /api/media/:id          -> 204; 409 while a non-terminal delivery references it
  * POST   /api/media/:id/fix      body mediaFixBodySchema -> 202 mediaFixResponseSchema
@@ -16,6 +18,7 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { Hono } from 'hono';
 import {
   displaySize,
+  listMediaResponseSchema,
   MEDIA_UPLOAD_LIMITS,
   mediaAssetResponseSchema,
   mediaFixBodySchema,
@@ -27,6 +30,7 @@ import {
 import { isUuid, withWorkspaceOn } from '../../db/index';
 import type { AssetRow, RenditionRow } from '../../db/types';
 import { isMediaError } from '../../media/errors';
+import { listWorkspaceMedia } from '../../media/list';
 import { describeStorage, storageUse } from '../../media/storage-cap';
 import { serveMedia } from '../../media/http';
 import { mediaSourceFor } from '../../media/listener';
@@ -148,6 +152,12 @@ export function mediaRoutes(deps: AppDeps): Hono<AppEnv> {
     const data = await guard(() => assetResponse(workspaceId, saved.asset));
     if (saved.deduplicated) c.header('x-cloudclipp-deduplicated', 'true');
     return respond(c, mediaAssetResponseSchema, data, saved.deduplicated ? 200 : 201);
+  });
+
+  r.get('/api/media', async (c) => {
+    const workspaceId = c.var.workspaceId;
+    const data = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => listWorkspaceMedia(trx, workspaceId));
+    return respond(c, listMediaResponseSchema, data);
   });
 
   r.get('/api/media/:id', async (c) => {

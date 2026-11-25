@@ -4,6 +4,7 @@ import {
   CalendarDays,
   FlaskConical,
   Globe,
+  Images,
   Keyboard,
   LayoutDashboard,
   ListChecks,
@@ -29,7 +30,7 @@ import { zoneAbbrev } from '../../lib/time';
 import { clearStoredDrafts } from '../compose/draft';
 import { NotificationsBell } from './Notifications';
 
-type NavTo = '/' | '/compose' | '/calendar' | '/deliveries' | '/channels' | '/campaigns' | '/settings' | '/users' | '/sandbox';
+type NavTo = '/' | '/compose' | '/calendar' | '/deliveries' | '/channels' | '/media' | '/campaigns' | '/settings' | '/users' | '/sandbox';
 
 interface NavItem {
   to: NavTo;
@@ -44,6 +45,7 @@ const NAV: readonly NavItem[] = [
   { to: '/calendar', label: 'Calendar', icon: CalendarDays },
   { to: '/deliveries', label: 'Deliveries', icon: ListChecks },
   { to: '/channels', label: 'Channels', icon: RadioTower },
+  { to: '/media', label: 'Media', icon: Images },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 const SANDBOX_NAV: NavItem = { to: '/sandbox', label: 'Sandbox feed', icon: FlaskConical };
@@ -117,7 +119,7 @@ function MobileNav({ items }: { items: readonly NavItem[] }) {
           className="cc-focus flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-control py-1.5 text-[10px] font-semibold text-ink-2 data-[status=active]:bg-white data-[status=active]:text-tone-violet"
         >
           <item.icon size={19} strokeWidth={1.75} aria-hidden="true" />
-          <span className="truncate">{item.label.split(' ')[0]}</span>
+          <span className="max-w-full truncate">{item.label.split(' ')[0]}</span>
         </Link>
       ))}
     </nav>

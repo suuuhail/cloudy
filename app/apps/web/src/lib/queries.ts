@@ -18,6 +18,7 @@ export const qk = {
   delivery: (id: string) => ['delivery', id] as const,
   piece: (id: string) => ['piece', id] as const,
   media: (id: string) => ['media', id] as const,
+  mediaList: ['media-list'] as const,
   notifications: ['notifications'] as const,
   campaigns: ['campaigns'] as const,
   campaignDetails: ['campaign-details'] as const,
@@ -109,6 +110,13 @@ export function mediaQuery(id: string) {
     refetchInterval: (q) => (q.state.data?.renditions.some((r) => r.status === 'pending' || r.status === 'processing') ? 2_000 : false),
   });
 }
+
+/** GET /api/media: the Media page (every upload, its size and whether it may be deleted). */
+export const mediaListQuery = queryOptions({
+  queryKey: qk.mediaList,
+  queryFn: ({ signal }) => api.listMedia({ signal }),
+  staleTime: 15_000,
+});
 
 /** GET /api/campaigns: the names the owner can put on a post (docs/spec/campaigns.md). */
 export const campaignsQuery = queryOptions({

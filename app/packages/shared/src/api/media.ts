@@ -81,3 +81,50 @@ export const mediaFixResponseSchema = z.object({
   renditions: z.array(renditionSchema),
 });
 export type MediaFixResponse = z.infer<typeof mediaFixResponseSchema>;
+
+/**
+ * How an upload is used, which decides whether DELETE /api/media/:id accepts it (the rules of
+ * media/index.ts deleteAsset):
+ * - `unused`: no post has it; it may be deleted;
+ * - `in_use`: a post that is not finished has it (409 `asset_in_use`);
+ * - `kept`: only finished posts have it; it is kept for their history (409 `asset_in_history`).
+ */
+export const MEDIA_USES = ['unused', 'in_use', 'kept'] as const;
+export type MediaUse = (typeof MEDIA_USES)[number];
+
+/** Most uploads GET /api/media lists (the newest first). */
+export const MEDIA_LIST_LIMIT = 2000;
+
+/** One upload on the Media page, with what it takes in storage. */
+export const mediaListItemSchema = z.object({
+  id: uuidSchema,
+  kind: z.enum(ASSET_KINDS),
+  mime: z.string(),
+  originalName: z.string().nullable(),
+  width: z.number().int().nullable(),
+  height: z.number().int().nullable(),
+  durationMs: z.number().int().nullable(),
+  /** The upload itself. */
+  bytes: z.number().int(),
+  /** Its fixed copies (renditions) and what they take. */
+  copies: z.number().int(),
+  copiesBytes: z.number().int(),
+  /** Posts it is attached to. */
+  posts: z.number().int(),
+  use: z.enum(MEDIA_USES),
+  contentUrl: z.string(),
+  createdAt: isoDateTimeSchema,
+});
+export type MediaListItem = z.infer<typeof mediaListItemSchema>;
+
+/** GET /api/media */
+export const listMediaResponseSchema = z.object({
+  items: z.array(mediaListItemSchema),
+  /** Every upload of the workspace, including any past the list's limit. */
+  total: z.object({ count: z.number().int(), bytes: z.number().int() }),
+  /** True when older uploads were left out: only the newest MEDIA_LIST_LIMIT are listed. */
+  more: z.boolean(),
+  /** The storage meter (ADR 0009 §3): uploads plus fixed copies, against the cap (null: none). */
+  storage: z.object({ usedBytes: z.number().int(), limitMb: z.number().int().nullable() }),
+});
+export type ListMediaResponse = z.infer<typeof listMediaResponseSchema>;
