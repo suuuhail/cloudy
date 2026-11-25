@@ -6,7 +6,7 @@ Hands a finished clip batch to Cloudy from the PC: checks it, plans the posting 
 
 ## Setup (once)
 
-1. In Cloudy: **Settings → API keys → Make a key** with **Read, Media, Drafts and Schedule**. Your user needs **Campaign tools** (always on for the owner).
+1. In Cloudy: **Settings → API keys → Make a key** with **Read, Media, Drafts, Schedule and Campaigns**. Your user needs **Campaign tools** (always on for the owner).
 2. In **your own terminal** (never paste the key into a chat):
 
    ```
@@ -21,7 +21,8 @@ Hands a finished clip batch to Cloudy from the PC: checks it, plans the posting 
 
 | Command | What it does |
 |---|---|
-| `campaigns` | The campaigns in Cloudy: Active or not, channels, open questions |
+| `campaigns` | The campaigns in Cloudy: Active or not, clips left, channels, open questions |
+| `campaign <folder> [--save]` | Sets a campaign up in Cloudy from its PC profile (`<folder>/campaign.profile.json`): shows the details it would save; with `--save` makes the campaign if needed, saves them and sets Active (`post.active`). Needs a key with Read, Drafts and **Campaigns** |
 | `check <batch>` | The fixed checks: the campaign is Active with nothing open; each video exists, is vertical and short enough; titles and captions follow the campaign's rules (required lines, mentions, words and hashtags, hashtag count, emoji, banned words, no links) and the platform limits |
 | `plan <batch> [--replan]` | Picks a time for each clip on each channel and prints the table, in the audience's time and your PC's. Counts what Cloudy already has booked on those channels, from every campaign. Saves the plan; nothing is sent yet |
 | `stage <batch>` | Uploads each video once and makes one draft per clip per channel, each with its own `clientRef`, so nothing is ever made twice |
@@ -52,7 +53,7 @@ One per batch, next to its videos and POSTS.md. The clipping skill writes it.
 
 One for every campaign, in `<clips folder>\_cloudy\`. Times are in `timezone` (IST, `Asia/Kolkata`); `timezoneLabel` names it in the tables and `showZones` adds the audiences' clocks (UK, US East, US West) next to each planned time. `platforms` gives each platform's posts a day, minimum gap and its times: `slots` are exact posting times (`"00:30"`, on the 5-minute grid) and `windows` are ranges (`"HH:MM-HH:MM"`: a post may start from the first time and before the second); either or both. `channels` may override them for one channel, by `@handle`. `attendedWindows` (empty: no limit) are the hours when someone can submit a live link: if set, campaigns whose link is submitted after posting only get times inside them. `earliestLeadMinutes` keeps every post at least that far ahead; `staggerSameClipMinutes` keeps a clip's YouTube post that long after its Instagram post (0: the same slot). `horizonDays` is how far ahead a batch is planned. `youtube` sets privacy and made-for-kids for every upload. A `_note` key is ignored.
 
-The times in use (2026-11-25): **00:30, 05:30 and 09:00 IST** on Instagram and YouTube, three a day per channel counting every campaign, 21 days ahead.
+The times in use: **00:30, 05:30 and 09:00 IST** on Instagram and YouTube, 21 days ahead. `maxPerDay` is **per campaign** (owner, 2026-11-26): each campaign gets all three slots on each of its channels. Campaigns that share an account post `accountGapMinutes` (10) apart in the same slot, up to `slotSpreadMinutes` (30) after its time; `minGapMinutes` keeps one campaign's own posts apart.
 
 ### Clips left and the next-batch reminder
 

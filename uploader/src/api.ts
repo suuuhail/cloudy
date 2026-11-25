@@ -11,6 +11,7 @@ import { basename } from 'node:path';
 import {
   REPLAYED_HEADER,
   campaignDetailResponseSchema,
+  createCampaignResponseSchema,
   createPieceResponseSchema,
   deliveryActionResponseSchema,
   listCampaignDetailsResponseSchema,
@@ -19,6 +20,7 @@ import {
   mediaAssetResponseSchema,
   meResponseSchema,
   pieceDetailResponseSchema,
+  type CampaignDetailsInput,
   type CreatePieceRequest,
   type DeliveryActionBody,
   type PatchPieceBody,
@@ -100,6 +102,21 @@ export class CloudyApi {
 
   campaign(id: string) {
     return this.json(campaignDetailResponseSchema, 'GET', `/api/campaign-details/${id}`);
+  }
+
+  /** POST /api/campaigns (`drafts`). A removed campaign of the same name comes back with its details. */
+  createCampaign(name: string) {
+    return this.json(createCampaignResponseSchema, 'POST', '/api/campaigns', { body: { name } });
+  }
+
+  /** PUT /api/campaign-details/:id (`campaigns`): replaces the details as a whole. */
+  saveCampaignDetails(id: string, details: CampaignDetailsInput) {
+    return this.json(campaignDetailResponseSchema, 'PUT', `/api/campaign-details/${id}`, { body: { details } });
+  }
+
+  /** PUT /api/campaign-details/:id/active (`campaigns`). */
+  setCampaignActive(id: string, active: boolean) {
+    return this.json(campaignDetailResponseSchema, 'PUT', `/api/campaign-details/${id}/active`, { body: { active } });
   }
 
   channels() {

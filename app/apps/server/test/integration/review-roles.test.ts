@@ -171,6 +171,9 @@ describe('what the source must never do', () => {
       'db/migrations-mariadb/0006_invited_users.sql: DROP TABLE app_credential',
       // 0006 (ADR 0009 §1): user_insert_guard replaces the single-owner trigger; it is created first.
       'db/migrations-mariadb/0006_invited_users.sql: DROP TRIGGER IF EXISTS user_first_only',
+      // 0010 (ADR 0012 §3c, 2026-11-26): the check on api_key.scopes is re-made in the next
+      // statement, allowing the same scope names plus `campaigns` (and room for five).
+      'db/migrations-mariadb/0010_api_key_campaigns_scope.sql: ALTER TABLE api_key DROP CONSTRAINT api_key_scopes_ck',
     ];
     expect(flatHits(DESTRUCTIVE_DDL, runner)).toEqual(REVIEWED);
     expect(hits(/foreign_key_checks|unique_checks|check_constraint_checks/i)).toEqual([]);

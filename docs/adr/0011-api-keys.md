@@ -35,6 +35,7 @@ A program sends the key as `Authorization: Bearer <key>`. It then acts as its us
 | `media` | Upload, delete and fix media |
 | `drafts` | Create posts as drafts, edit posts that are still drafts, set campaign labels, create campaigns |
 | `schedule` | Give a post a time (or post now), move it, unschedule and cancel it, and edit a post that is no longer a draft |
+| `campaigns` | Save a campaign's details and set its Active switch, for a user with Campaign tools (added 2026-11-26, [ADR 0012](0012-campaigns-section-and-pc-runs.md) §3c, migration 0010). Removing a campaign still needs the app |
 
 - **Each endpoint names the scope it needs** in the shared endpoint table (`keyScope` in `packages/shared/src/api/endpoints.ts`). An endpoint without one refuses every key. Among them: sign-in and sign-up, the Users page, platform apps, connecting, refreshing or removing channels, workspace settings, marking notifications read, the doctor, media bytes, and the API keys page itself.
 - **The decisions the engine leaves to a person stay with a person.** A key may not mark an unclear post as live or as not posted, resume a missed post, or skip the rest of a thread (engine.md I11).

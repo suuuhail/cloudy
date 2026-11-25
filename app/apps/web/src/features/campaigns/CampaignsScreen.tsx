@@ -68,7 +68,8 @@ function CampaignCard({ campaign, onRemove }: { campaign: CampaignDetailView; on
   });
   const platforms = Object.entries(d.platforms) as [keyof typeof PLATFORM_TEXT, 'cloudy' | 'manual'][];
   const left = campaign.clipsLeft;
-  const low = campaign.active && d.remindAtClipsLeft > 0 && left.total <= d.remindAtClipsLeft;
+  // Only a campaign whose details were saved is reminded of (campaign-stock.ts).
+  const low = campaign.active && campaign.detailsUpdatedAt !== null && d.remindAtClipsLeft > 0 && left.total <= d.remindAtClipsLeft;
   return (
     <GlassPanel as="li" className="flex flex-col gap-4">
       <div className="flex flex-wrap items-start justify-between gap-3">

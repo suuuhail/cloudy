@@ -238,7 +238,7 @@ describe('the Active switch', () => {
 });
 
 describe('API keys', () => {
-  it('read the details with the read scope, never change them', async () => {
+  it('read the details with the read scope, and change nothing without the campaigns scope', async () => {
     const made = await send(owner, 'POST', '/api/api-keys', { name: 'runner', scopes: ['read'] });
     expect(made.status).toBe(201);
     const key = ((await made.json()) as CreateApiKeyResponse).secret;
@@ -254,14 +254,42 @@ describe('API keys', () => {
     ] as const) {
       const res = await program(key, 'PUT', path, body);
       expect(res.status).toBe(403);
-      expect(await problemCode(res)).toBe('key_not_allowed');
+      expect(await problemCode(res)).toBe('key_scope');
     }
   });
 
-  it('a key of a user without Campaign tools gets 404', async () => {
-    const made = await send(friend, 'POST', '/api/api-keys', { name: 'friend', scopes: ['read'] });
+  it('set a campaign up with the campaigns scope: make it, save its details, switch it off', async () => {
+    const made = await send(owner, 'POST', '/api/api-keys', { name: 'set up', scopes: ['read', 'drafts', 'campaigns'] });
+    expect(made.status).toBe(201);
+    const key = ((await made.json()) as CreateApiKeyResponse).secret;
+    const created = await program(key, 'POST', '/api/campaigns', { name: 'Key Made Campaign' });
+    expect(created.status).toBe(201);
+    const id = ((await created.json()) as { campaign: { id: string } }).campaign.id;
+    const saved = await program(key, 'PUT', `/api/campaign-details/${id}`, { details: details({ remindAtClipsLeft: 5 }) });
+    expect(saved.status, await saved.clone().text()).toBe(200);
+    const body = (await saved.json()) as CampaignDetailResponse;
+    expect(body.campaign.details.remindAtClipsLeft).toBe(5);
+    expect(body.campaign.detailsUpdatedAt).not.toBeNull();
+    const off = await program(key, 'PUT', `/api/campaign-details/${id}/active`, { active: false });
+    expect(off.status).toBe(200);
+    expect(((await off.json()) as CampaignDetailResponse).campaign.active).toBe(false);
+    // The same checks as the browser's: a channel of another user is refused.
+    const bad = await program(key, 'PUT', `/api/campaign-details/${id}`, { details: details({ platforms: { instagram: 'cloudy' }, channelIds: [randomUUID()] }) });
+    expect(bad.status).toBe(422);
+    // Removing a campaign still needs the browser.
+    expect((await program(key, 'DELETE', `/api/campaigns/${id}`)).status).toBe(403);
+  });
+
+  it('a key of a user without Campaign tools gets 404, whatever its scopes', async () => {
+    expect((await send(owner, 'PUT', `/api/users/${friendId}/campaign-tools`, { on: false })).status).toBe(204);
+    const made = await send(friend, 'POST', '/api/api-keys', { name: 'friend', scopes: ['read', 'drafts', 'campaigns'] });
     expect(made.status).toBe(201);
     const key = ((await made.json()) as CreateApiKeyResponse).secret;
     expect((await program(key, 'GET', '/api/campaign-details')).status).toBe(404);
+    const theirs = await program(key, 'POST', '/api/campaigns', { name: 'Friend Label' });
+    expect(theirs.status).toBe(201);
+    const id = ((await theirs.json()) as { campaign: { id: string } }).campaign.id;
+    expect((await program(key, 'PUT', `/api/campaign-details/${id}`, { details: details() })).status).toBe(404);
+    expect((await program(key, 'PUT', `/api/campaign-details/${id}/active`, { active: false })).status).toBe(404);
   });
 });

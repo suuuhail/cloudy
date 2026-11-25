@@ -18,7 +18,7 @@ export const API_KEY_PREFIX = 'cloudy_ak_';
  * What a key may do. Each is separate: a key with `drafts` but not `schedule` can prepare posts
  * that only the user (or a key with `schedule`) gives a time.
  */
-export const API_KEY_SCOPES = ['read', 'media', 'drafts', 'schedule'] as const;
+export const API_KEY_SCOPES = ['read', 'media', 'drafts', 'schedule', 'campaigns'] as const;
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 export const apiKeyScopeSchema = z.enum(API_KEY_SCOPES);
 
@@ -28,6 +28,7 @@ export const API_KEY_SCOPE_TEXT: Readonly<Record<ApiKeyScope, string>> = {
   media: 'Upload and delete media',
   drafts: 'Create and edit draft posts, set campaign labels, create campaigns',
   schedule: 'Give posts a time, move them, publish now and cancel',
+  campaigns: "Save campaigns' details and switch them on or off (needs Campaign tools)",
 };
 
 /** The most open keys one user may hold. */

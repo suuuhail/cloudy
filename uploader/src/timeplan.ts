@@ -28,16 +28,18 @@ export function parseWindow(text: string): Window {
 }
 
 /**
- * "HH:MM": one exact posting time (a slot). It is a window of one planning step, so a post takes
- * the slot exactly or not at all. Slots sit on the 5-minute grid.
+ * "HH:MM": one posting time (a slot). It is a window from that time, `spreadMinutes` long (one
+ * planning step by default, so a post takes the slot exactly or not at all). A longer spread lets
+ * two campaigns that share an account post in the same slot a few minutes apart. Slots sit on the
+ * 5-minute grid.
  */
-export function parseSlot(text: string): Window {
+export function parseSlot(text: string, spreadMinutes: number = SLOT_MINUTES): Window {
   const m = /^(\d{2}):(\d{2})$/.exec(text.trim());
   if (!m) throw new Error(`"${text}" is not a time like 00:30`);
   const start = Number(m[1]) * 60 + Number(m[2]);
   if (Number(m[2]) > 59 || start >= DAY_MINUTES) throw new Error(`"${text}" is not a time of day`);
   if (start % SLOT_MINUTES !== 0) throw new Error(`"${text}": a posting time must be on the ${SLOT_MINUTES}-minute grid (e.g. 00:30, 05:35)`);
-  return { start, end: start + SLOT_MINUTES };
+  return { start, end: Math.min(DAY_MINUTES, start + Math.max(SLOT_MINUTES, spreadMinutes)) };
 }
 
 /** Minutes the zone is ahead of UTC at this instant (Chicago in winter: -360). */
@@ -116,7 +118,9 @@ export interface PlanChannel {
   id: string;
   /** For the table only. */
   label: string;
+  /** Posts a day on this channel for this campaign (owner, 2026-11-26: the limit is per campaign). */
   maxPerDay: number;
+  /** Least time between two posts of this campaign on this channel. */
   minGapMinutes: number;
   windows: readonly Window[];
 }
@@ -134,8 +138,10 @@ export interface PlanInput {
   channels: readonly PlanChannel[];
   /** In posting order. */
   clipIds: readonly string[];
-  /** Times already taken on these channels (other posts in Cloudy, any campaign). */
-  booked: readonly { channelId: string; at: number }[];
+  /** Least time between any two posts on one channel, whatever their campaign (an account shared by campaigns). */
+  accountGapMinutes: number;
+  /** Times already taken on these channels (other posts in Cloudy); `sameCampaign`: one of this campaign's. */
+  booked: readonly { channelId: string; at: number; sameCampaign: boolean }[];
   /** Times this batch already holds (kept as they are): key `${clipId}|${channelId}`. */
   keep: ReadonlyMap<string, number>;
 }
@@ -157,23 +163,25 @@ function roundUp(utcMs: number): number {
  * Plans one time per clip per channel, clip by clip in order:
  * - inside the channel's windows (and the attended windows when given), in the zone's local time;
  * - no earlier than now + the lead, nor before the same clip's earlier channel + the stagger;
- * - at most `maxPerDay` on a channel's local day and `minGapMinutes` from any other post on it,
- *   counting what Cloudy already has booked;
+ * - at most `maxPerDay` of this campaign's posts on a channel's local day, `minGapMinutes` from
+ *   this campaign's other posts on it and `accountGapMinutes` from any other campaign's, counting
+ *   what Cloudy already has booked;
  * - never after the end date or beyond the horizon.
  */
 export function planTimes(input: PlanInput): PlanEntry[] {
   const horizonEnd = input.now + input.horizonDays * DAY_MINUTES * MINUTE;
-  const taken = new Map<string, number[]>();
-  const take = (channelId: string, at: number) => {
+  const taken = new Map<string, { at: number; mine: boolean }[]>();
+  const take = (channelId: string, at: number, mine: boolean) => {
     const list = taken.get(channelId) ?? [];
-    list.push(at);
+    list.push({ at, mine });
     taken.set(channelId, list);
   };
-  for (const b of input.booked) take(b.channelId, b.at);
-  for (const [key, at] of input.keep) take(key.split('|')[1] ?? '', at);
+  for (const b of input.booked) take(b.channelId, b.at, b.sameCampaign);
+  for (const [key, at] of input.keep) take(key.split('|')[1] ?? '', at, true);
 
   const perDay = (channelId: string, day: LocalDay): number =>
-    (taken.get(channelId) ?? []).filter((t) => dayKey(localOf(t, input.timeZone).day) === dayKey(day)).length;
+    (taken.get(channelId) ?? []).filter((t) => t.mine && dayKey(localOf(t.at, input.timeZone).day) === dayKey(day)).length;
+  const accountGap = input.accountGapMinutes * MINUTE;
 
   const out: PlanEntry[] = [];
   for (const clipId of input.clipIds) {
@@ -202,9 +210,9 @@ export function planTimes(input: PlanInput): PlanEntry[] {
           const winEnd = utcOf(day, w.end, input.timeZone);
           let t = roundUp(Math.max(utcOf(day, w.start, input.timeZone), earliest));
           while (t < winEnd && t <= horizonEnd) {
-            const clash = (taken.get(ch.id) ?? []).filter((b) => Math.abs(b - t) < gap);
+            const clash = (taken.get(ch.id) ?? []).map((b) => ({ at: b.at, need: b.mine ? gap : accountGap })).filter((b) => Math.abs(b.at - t) < b.need);
             if (clash.length === 0) break;
-            t = roundUp(Math.max(...clash) + gap);
+            t = roundUp(Math.max(...clash.map((b) => b.at + b.need)));
           }
           if (t < winEnd && t <= horizonEnd && dayKey(localOf(t, input.timeZone).day) === dayKey(day)) {
             found = t;
@@ -213,7 +221,7 @@ export function planTimes(input: PlanInput): PlanEntry[] {
         }
       }
       if (found !== null) {
-        take(ch.id, found);
+        take(ch.id, found, true);
         clipTimes.push(found);
       }
       out.push({ clipId, channelId: ch.id, at: found, kept: false });

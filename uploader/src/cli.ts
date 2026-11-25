@@ -3,6 +3,7 @@
  *
  *   cloudy-push login [--base URL] [--clips DIR]   paste the API key in your own terminal
  *   cloudy-push campaigns                          the campaigns Cloudy knows, Active or not
+ *   cloudy-push campaign <folder> [--save]         sets a campaign up in Cloudy from its PC profile
  *   cloudy-push check  <batch>                     fixed checks: campaign, videos, titles, captions
  *   cloudy-push plan   <batch> [--replan]          picks a time per clip per channel; prints the table
  *   cloudy-push stage  <batch>                     uploads each video once, makes one draft per clip per channel
@@ -21,6 +22,7 @@ import { loadBatch, loadPostingRules, timingFor, zoneLabel, type Batch, type Pos
 import { DEFAULT_BASE_URL, forgetKey, loadConfig, looksLikeKey, readKey, readSecretLine, saveConfig, storeKey, type Config } from './keystore';
 import { loadLedger, postKey, saveLedger, type Ledger, type LedgerPost } from './ledger';
 import { videoFacts, videoFindings, type VideoFacts } from './media';
+import { detailsFromProfile, loadProfile, resolveChannels } from './profile';
 import { campaignFindings, clipFindings, duplicateTitleFindings, type Finding } from './rules';
 import { formatLocal, parseWindow, planTimes } from './timeplan';
 
@@ -168,10 +170,12 @@ async function cmdPlan(ctx: Ctx, replan: boolean): Promise<void> {
   const from = new Date(now - 24 * 60 * MINUTE).toISOString();
   const to = new Date(now + (r.horizonDays + 1) * 24 * 60 * MINUTE).toISOString();
   const ours = new Set(Object.values(ctx.ledger.posts).map((p) => p.pieceId));
-  const booked: { channelId: string; at: number }[] = [];
+  const booked: { channelId: string; at: number; sameCampaign: boolean }[] = [];
   for (const t of ctx.targets) {
     const { items } = await ctx.api.deliveries({ from, to, channelId: t.channel.id });
-    for (const d of items) if (HOLDS_TIME.has(d.state) && !ours.has(d.pieceId)) booked.push({ channelId: t.channel.id, at: Date.parse(d.publishedAt ?? d.dueAt) });
+    for (const d of items) {
+      if (HOLDS_TIME.has(d.state) && !ours.has(d.pieceId)) booked.push({ channelId: t.channel.id, at: Date.parse(d.publishedAt ?? d.dueAt), sameCampaign: d.campaign?.id === ctx.campaign.id });
+    }
   }
   // Keep the times of posts already armed; and, unless --replan, the planned times still ahead.
   const keep = new Map<string, number>();
@@ -192,6 +196,7 @@ async function cmdPlan(ctx: Ctx, replan: boolean): Promise<void> {
     horizonDays: r.horizonDays,
     earliestLeadMinutes: r.earliestLeadMinutes,
     staggerSameClipMinutes: r.staggerSameClipMinutes,
+    accountGapMinutes: r.accountGapMinutes,
     attendedWindows: d.gate === 'submit-after-post' && r.attendedWindows.length > 0 ? r.attendedWindows.map(parseWindow) : null,
     endsOn: d.endsOn,
     channels: ctx.targets.map((t) => ({ id: t.channel.id, label: t.label, ...timingFor(r, t.platform, t.channel) })),
@@ -416,6 +421,67 @@ async function cmdLogin(flags: Map<string, string | true>): Promise<void> {
   if (!me.campaignTools) console.log('Note: this user has no Campaign tools in Cloudy yet (Users → Access); cloudy-push needs them.');
 }
 
+/** Shows, and with --save makes or updates, a campaign in Cloudy from its PC profile. */
+async function cmdCampaign(target: string, save: boolean): Promise<void> {
+  const cfg = loadConfig();
+  const client = api(cfg);
+  const profile = loadProfile(target);
+  const name = profile.post.cloudy_campaign.replace(/\s+/g, ' ').trim();
+  const [{ items: channels }, list] = await Promise.all([
+    client.channels(),
+    client.campaigns().catch((err: unknown) => {
+      if (err instanceof CloudyError && err.status === 404) throw new Error('This key’s user has no Campaign tools in Cloudy (Users → Access)');
+      throw err;
+    }),
+  ]);
+  const live = channels; // GET /api/channels lists connected channels only
+  const current = list.items.find((c) => c.name.toLowerCase() === name.toLowerCase()) ?? null;
+  const resolved = resolveChannels(profile.post, live);
+  const { details, problems } = detailsFromProfile(profile, resolved.ids, current && current.detailsUpdatedAt ? current.details : null);
+  problems.unshift(...resolved.problems);
+
+  const byId = new Map(live.map((c) => [c.id, c]));
+  const routes = Object.entries(details.platforms).map(([p, how]) => `${p}: ${how === 'cloudy' ? 'Cloudy posts it' : 'by hand'}`);
+  const active = profile.post.active ?? current?.active ?? true;
+  const rows: string[][] = [
+    ['Campaign', `${name} (${current ? 'in Cloudy: details updated' : 'new'})`],
+    ['Active', active ? 'yes' : 'no (switched off)'],
+    ['Marketplace', [details.marketplace ?? '-', details.submitUrl ?? ''].filter(Boolean).join(' · ')],
+    ['Submission', details.gate ? `${details.gate}${details.submitWithinMinutes ? `, within ${details.submitWithinMinutes} min` : ''}` : 'not set'],
+    ['Platforms', routes.join(', ') || 'none'],
+    ['Channels', details.channelIds.map((id) => { const c = byId.get(id); return c ? `${label(c)} (${c.connectorId})` : id; }).join(', ') || 'none'],
+    ['Title', details.title ? `up to ${details.title.maxChars} characters` : 'none (no YouTube)'],
+    ['Caption', `${details.caption.parts.join(', ')}; up to ${details.caption.maxChars}; emoji ${details.caption.emoji}`],
+    ['Must have', [...details.requiredLines, ...details.requiredMentions.map((m) => (Array.isArray(m) ? m.join(' or ') : m)), ...details.requiredWords, ...details.requiredHashtags].join(' | ') || '-'],
+    ['Hashtags', `${details.hashtagCount[0]} to ${details.hashtagCount[1]}`],
+    ['Banned / caution', `${details.bannedWords.length} / ${details.cautionWords.length} words`],
+    ['By hand', String(details.byHand.length)],
+    ['Open questions', details.open.length ? details.open.join(' | ') : 'none'],
+    ['PC folder', details.pcFolder ?? '-'],
+    ['Reminder at', String(details.remindAtClipsLeft)],
+  ];
+  console.log(table(rows));
+  if (problems.length) {
+    for (const p of problems) console.log(`  ERROR  ${p}`);
+    throw new Error('Nothing saved: fix the profile (or connect the channel) first');
+  }
+  if (!save) {
+    console.log('Nothing saved yet. Run it again with --save to put this into Cloudy.');
+    return;
+  }
+  const scopeHelp = (err: unknown): never => {
+    if (err instanceof CloudyError && err.code === 'key_scope') {
+      throw new Error('The API key may not do this: make one with Read, Drafts and Campaigns (Settings → API keys) and run cloudy-push login');
+    }
+    throw err;
+  };
+  const id = current?.id ?? (await client.createCampaign(name).catch(scopeHelp)).campaign.id;
+  const saved = await client.saveCampaignDetails(id, details).catch(scopeHelp);
+  let isActive = saved.campaign.active;
+  if (isActive !== active) isActive = (await client.setCampaignActive(id, active).catch(scopeHelp)).campaign.active;
+  console.log(`${current ? 'Updated' : 'Made'} "${saved.campaign.name}" in Cloudy: details saved, ${isActive ? 'Active' : 'switched off'}.`);
+}
+
 async function cmdCampaigns(): Promise<void> {
   const cfg = loadConfig();
   const { items } = await api(cfg).campaigns();
@@ -432,6 +498,7 @@ const HELP = `cloudy-push: hands a finished clip batch to Cloudy
   login [--base URL] [--clips DIR]   store your API key (asked for, never shown)
   logout                             forget the stored key
   campaigns                          the campaigns in Cloudy, Active or not
+  campaign <folder> [--save]         set a campaign up in Cloudy from its PC profile
   check  <batch>                     check a batch before anything is sent
   plan   <batch> [--replan]          pick the posting times and print them
   stage  <batch>                     upload the videos and make drafts
@@ -455,6 +522,9 @@ async function main(): Promise<void> {
       return;
     case 'campaigns':
       return cmdCampaigns();
+    case 'campaign':
+      need(1);
+      return cmdCampaign(pos[0] as string, flags.has('--save'));
     case 'check': {
       need(1);
       const ctx = await context(pos[0] as string);

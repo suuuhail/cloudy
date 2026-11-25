@@ -363,7 +363,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 - Create your LinkedIn app, **connect your LinkedIn profile**, and confirm the seven open points of the LinkedIn spec (§10 there) with the first real post (§5a).
 - **Facebook Login for Business** (Unified login) in place of the pasted Instagram token (ADR 0006).
 - SMTP email alerts and the daily digest.
-- **API keys for your own programs and AI** ([ADR 0011](adr/0011-api-keys.md), built 2026-11-20): each user makes keys on Settings → API keys with the scopes `read`, `media`, `drafts` and `schedule`. A key reads deliveries with their campaign, state, due time and permalink, and, with the scopes for it, uploads media and creates, schedules and cancels posts through the same routes as the app. `clientRef` makes a repeated request give back the first post instead of a second one. The upload automation plan (`docs/upload-automation-plan.md`) builds on it.
+- **API keys for your own programs and AI** ([ADR 0011](adr/0011-api-keys.md), built 2026-11-20): each user makes keys on Settings → API keys with the scopes `read`, `media`, `drafts` and `schedule` (and `campaigns` since 2026-11-26, ADR 0012). A key reads deliveries with their campaign, state, due time and permalink, and, with the scopes for it, uploads media and creates, schedules and cancels posts through the same routes as the app. `clientRef` makes a repeated request give back the first post instead of a second one. The upload automation plan (`docs/upload-automation-plan.md`) builds on it.
 - **Ops runbook:**
   - Hostinger's own backups, plus a nightly `mysqldump` and media backup copied off the server weekly, with the KEK kept separately;
   - a **restore drill** on a second Hostinger site.
