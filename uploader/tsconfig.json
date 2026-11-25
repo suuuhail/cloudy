@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "../app/tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "preserveSymlinks": true,
+    "typeRoots": ["../app/node_modules/@types"]
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "../app/packages/shared/src/**/*.ts"]
+}

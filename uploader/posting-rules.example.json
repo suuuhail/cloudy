@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "_note": "Three posting times a day, in IST, for every platform: 00:30 for the UK evening (7 PM London), 05:30 for the US East evening, 09:00 for the US West evening. The UK and US clocks move an hour in summer; the plan table shows each audience's real time.",
+  "timezone": "Asia/Kolkata",
+  "timezoneLabel": "IST",
+  "showZones": [
+    { "label": "UK", "zone": "Europe/London" },
+    { "label": "US East", "zone": "America/New_York" },
+    { "label": "US West", "zone": "America/Los_Angeles" }
+  ],
+  "horizonDays": 21,
+  "earliestLeadMinutes": 120,
+  "staggerSameClipMinutes": 0,
+  "attendedWindows": [],
+  "youtube": { "privacy": "public", "madeForKids": false },
+  "places": {
+    "houston": { "id": "115963528414384", "name": "Houston, Texas", "address": "Texas, United States" }
+  },
+  "platforms": {
+    "instagram": { "maxPerDay": 3, "minGapMinutes": 180, "slots": ["00:30", "05:30", "09:00"] },
+    "youtube": { "maxPerDay": 3, "minGapMinutes": 180, "slots": ["00:30", "05:30", "09:00"] }
+  },
+  "channels": {}
+}
