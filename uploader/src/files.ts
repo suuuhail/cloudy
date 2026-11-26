@@ -11,7 +11,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { z } from './zod';
-import { INSTAGRAM_LOCATION_ID_PATTERN, isValidTimeZone } from '../../app/packages/shared/src/index';
+import { INSTAGRAM_AUDIO_ID_PATTERN, INSTAGRAM_AUDIO_TYPES, INSTAGRAM_AUDIO_VOLUME, INSTAGRAM_LOCATION_ID_PATTERN, isValidTimeZone } from '../../app/packages/shared/src/index';
 import { parseSlot, parseWindow, type Window } from './timeplan';
 
 // ------------------------------------------------------------------------------------------------
@@ -30,15 +30,30 @@ export const postsFileSchema = z
       .string()
       .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/)
       .optional(),
+    /**
+     * A track from Instagram's audio library added to every Instagram reel of the batch (Cloudy's
+     * Instagram `audio` setting, spec §4b). Only for campaigns whose rules in Cloudy allow a track
+     * (Audio: track-ok). Volumes 1-100: e.g. the track at 1 and the clip's own sound at 100.
+     */
+    instagramAudio: z
+      .object({
+        id: z.string().regex(INSTAGRAM_AUDIO_ID_PATTERN, 'not an Instagram audio id'),
+        type: z.enum(INSTAGRAM_AUDIO_TYPES),
+        title: z.string().trim().min(1).max(300),
+        artist: z.string().max(300).optional(),
+        audioVolume: z.number().int().min(INSTAGRAM_AUDIO_VOLUME.min).max(INSTAGRAM_AUDIO_VOLUME.max),
+        videoVolume: z.number().int().min(INSTAGRAM_AUDIO_VOLUME.min).max(INSTAGRAM_AUDIO_VOLUME.max),
+      })
+      .optional(),
     clips: z
       .array(
         z.object({
           id: clipIdSchema,
           /** The video, relative to this file's folder. */
           file: z.string().min(1).max(260),
-          /** The YouTube title (needed when the campaign posts YouTube). */
+          /** The title: the YouTube title, and the first line of the Instagram caption. */
           title: z.string().max(200).nullable().optional(),
-          /** The post text: the Instagram caption and the YouTube description. */
+          /** The description with the mentions and hashtags: the YouTube description, and the Instagram caption under the title and an empty line. */
           caption: z.string().max(5000),
           /** Leave a clip out of every hand-off without deleting it (e.g. held back). */
           skip: z.boolean().optional(),

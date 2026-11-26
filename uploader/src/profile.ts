@@ -110,7 +110,14 @@ export function resolveChannels(post: ProfilePost, channels: readonly ChannelLik
   for (const entry of post.channels) {
     let matches: ChannelLike[];
     if (entry.startsWith('@')) {
-      matches = channels.filter((c) => c.handle !== null && norm(c.handle) === norm(entry));
+      // One handle may name one channel on each platform Cloudy posts (an Instagram and a YouTube of the same name).
+      const named = channels.filter((c) => c.handle !== null && norm(c.handle) === norm(entry) && post.route[c.connectorId] === 'cloudy');
+      const platforms = new Set(named.map((c) => c.connectorId));
+      if (named.length > 0 && platforms.size === named.length) {
+        for (const c of named) if (!ids.includes(c.id)) ids.push(c.id);
+        continue;
+      }
+      matches = named;
     } else {
       const m = /^(.+)-(instagram|youtube|tiktok|x)$/i.exec(entry.trim());
       if (!m) {

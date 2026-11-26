@@ -174,6 +174,9 @@ describe('what the source must never do', () => {
       // 0010 (ADR 0012 §3c, 2026-11-26): the check on api_key.scopes is re-made in the next
       // statement, allowing the same scope names plus `campaigns` (and room for five).
       'db/migrations-mariadb/0010_api_key_campaigns_scope.sql: ALTER TABLE api_key DROP CONSTRAINT api_key_scopes_ck',
+      // 0011 (ADR 0013 §10, 2026-11-26): the same check re-made in the next statement, allowing
+      // the same scope names plus `submissions` (and room for six).
+      'db/migrations-mariadb/0011_clip_submissions.sql: ALTER TABLE api_key DROP CONSTRAINT api_key_scopes_ck',
     ];
     expect(flatHits(DESTRUCTIVE_DDL, runner)).toEqual(REVIEWED);
     expect(hits(/foreign_key_checks|unique_checks|check_constraint_checks/i)).toEqual([]);
@@ -289,7 +292,8 @@ describe('what the source must never do', () => {
     expect(hits(/\b(createKysely|createPool)\b/, (rel) => rel === 'db/pool.ts' || rel === 'db/index.ts')).toEqual([]);
     // createDatabases: the server's entry point and the command-line tools, by name.
     const callers = [...new Set(hits(/\bcreateDatabases\s*\(/, (rel) => rel === 'db/index.ts').map((line) => line.split(':')[0]))].sort();
-    expect(callers).toEqual(['cli/doctor.ts', 'cron/publisher.ts', 'main.ts']);
+    // cron/submitter.ts: the Content Rewards submit job (ADR 0013), a cron program like the publisher.
+    expect(callers).toEqual(['cli/doctor.ts', 'cron/publisher.ts', 'cron/submitter.ts', 'main.ts']);
   });
 });
 

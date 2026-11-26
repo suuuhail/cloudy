@@ -4,6 +4,7 @@
  *   cloudy-push login [--base URL] [--clips DIR]   paste the API key in your own terminal
  *   cloudy-push campaigns                          the campaigns Cloudy knows, Active or not
  *   cloudy-push campaign <folder> [--save]         sets a campaign up in Cloudy from its PC profile
+ *   cloudy-push rules <folder>                     the campaign's rules as Cloudy has them now (they win over the PC profile)
  *   cloudy-push check  <batch>                     fixed checks: campaign, videos, titles, captions
  *   cloudy-push plan   <batch> [--replan]          picks a time per clip per channel; prints the table
  *   cloudy-push stage  <batch>                     uploads each video once, makes one draft per clip per channel
@@ -18,12 +19,13 @@
 import { join } from 'node:path';
 import type { CampaignDetailView, Channel } from '../../app/packages/shared/src/index';
 import { CloudyApi, CloudyError } from './api';
+import { cmdCrMap, cmdCrSession } from './cr';
 import { loadBatch, loadPostingRules, timingFor, zoneLabel, type Batch, type PostingRules } from './files';
 import { DEFAULT_BASE_URL, forgetKey, loadConfig, looksLikeKey, readKey, readSecretLine, saveConfig, storeKey, type Config } from './keystore';
 import { loadLedger, postKey, saveLedger, type Ledger, type LedgerPost } from './ledger';
 import { videoFacts, videoFindings, type VideoFacts } from './media';
 import { detailsFromProfile, loadProfile, resolveChannels } from './profile';
-import { campaignFindings, clipFindings, duplicateTitleFindings, type Finding } from './rules';
+import { campaignFindings, clipFindings, duplicateTitleFindings, instagramText, type Finding } from './rules';
 import { formatLocal, parseWindow, planTimes } from './timeplan';
 
 const MINUTE = 60_000;
@@ -130,6 +132,9 @@ async function runCheck(ctx: Ctx, quiet = false): Promise<{ findings: Finding[];
   const platforms = new Map(ctx.targets.map((t) => [t.channel.id, t.platform]));
   const findings: Finding[] = campaignFindings(ctx.campaign.name, ctx.campaign.active, d, platforms);
   if (d.place && !ctx.rules.places[d.place]) findings.push({ level: 'error', clipId: null, message: `The place "${d.place}" is not in posting-rules.json places` });
+  const track = ctx.batch.posts.instagramAudio;
+  if (track && d.audio !== 'track-ok') findings.push({ level: 'error', clipId: null, message: `posts.json adds the track "${track.title}", but the campaign's rules in Cloudy say the clip's own sound only (Audio: clip-only)` });
+  if (track && !ctx.targets.some((t) => t.platform === 'instagram')) findings.push({ level: 'warn', clipId: null, message: `The track "${track.title}" is for Instagram, and this campaign posts no Instagram` });
   for (const removed of ctx.campaign.channels.filter((c) => c.removed)) findings.push({ level: 'warn', clipId: null, message: `${label(removed)} is no longer connected; it is left out` });
   const facts = new Map<string, VideoFacts | null>();
   const youtube = d.platforms.youtube === 'cloudy';
@@ -227,7 +232,8 @@ async function cmdPlan(ctx: Ctx, replan: boolean): Promise<void> {
 function settingsFor(ctx: Ctx, t: Target, clip: { title?: string | null | undefined }): Record<string, unknown> {
   if (t.platform === 'youtube') return { title: (clip.title ?? '').trim(), privacy: ctx.rules.youtube.privacy, madeForKids: ctx.rules.youtube.madeForKids };
   const place = ctx.campaign.details.place ? ctx.rules.places[ctx.campaign.details.place] : undefined;
-  return { postType: 'reel', shareToFeed: true, ...(place ? { location: place } : {}) };
+  const track = ctx.campaign.details.audio === 'track-ok' ? ctx.batch.posts.instagramAudio : undefined;
+  return { postType: 'reel', shareToFeed: true, ...(place ? { location: place } : {}), ...(track ? { audio: track } : {}) };
 }
 
 async function cmdStage(ctx: Ctx): Promise<void> {
@@ -264,7 +270,7 @@ async function cmdStage(ctx: Ctx): Promise<void> {
       const res = await ctx.api
         .createPiece({
           title: `${clip.id} ${clip.title ?? ''}`.trim().slice(0, 120),
-          text: clip.caption.trim(),
+          text: t.platform === 'instagram' ? instagramText(clip) : clip.caption.trim(),
           assets: [{ assetId: asset.assetId }],
           targets: [{ channelId: t.channel.id, settings: settingsFor(ctx, t, clip) }],
           schedule: at ? { mode: 'draft', at } : { mode: 'draft' },
@@ -370,11 +376,13 @@ async function cmdArm(ctx: Ctx, only: readonly string[]): Promise<void> {
 
 async function cmdStatus(ctx: Ctx): Promise<void> {
   const d = ctx.campaign.details;
-  const rows = [['Clip', 'Channel', 'State', `Time (${zoneLabel(ctx.rules)})`, 'Link', d.gate === 'submit-after-post' ? 'Submit by' : '']];
+  const rows = [['Clip', 'Channel', 'State', `Time (${zoneLabel(ctx.rules)})`, 'Link', d.gate === 'submit-after-post' ? 'Submit by' : '', 'Content Rewards']];
   for (const p of Object.values(ctx.ledger.posts)) {
+    let submission = '';
     if (p.pieceId) {
       const piece = await ctx.api.piece(p.pieceId);
       const dl = piece.deliveries[0];
+      submission = dl?.submission ? `${dl.submission.state.replace('_', ' ')}${dl.submission.siteSubmissionId ? ` ${dl.submission.siteSubmissionId.slice(0, 8)}` : ''}` : '';
       if (dl) {
         p.state = dl.state;
         p.dueAt = dl.dueAt;
@@ -386,7 +394,7 @@ async function cmdStatus(ctx: Ctx): Promise<void> {
     }
     const when = p.publishedAt ?? p.dueAt ?? p.plannedAt;
     const submitBy = d.gate === 'submit-after-post' && p.publishedAt && d.submitWithinMinutes ? formatLocal(Date.parse(p.publishedAt) + d.submitWithinMinutes * MINUTE, ctx.rules.timezone) : '';
-    rows.push([p.clipId, p.channel, p.error ? `refused: ${p.error}` : (p.state ?? '-'), when ? formatLocal(Date.parse(when), ctx.rules.timezone) : '-', p.permalink ?? '', submitBy]);
+    rows.push([p.clipId, p.channel, p.error ? `refused: ${p.error}` : (p.state ?? '-'), when ? formatLocal(Date.parse(when), ctx.rules.timezone) : '-', p.permalink ?? '', submitBy, submission]);
   }
   saveLedger(ctx.batch.dir, ctx.ledger);
   console.log(rows.length > 1 ? table(rows) : 'Nothing handed off yet for this batch.');
@@ -422,7 +430,7 @@ async function cmdLogin(flags: Map<string, string | true>): Promise<void> {
 }
 
 /** Shows, and with --save makes or updates, a campaign in Cloudy from its PC profile. */
-async function cmdCampaign(target: string, save: boolean): Promise<void> {
+async function cmdCampaign(target: string, save: boolean, overwrite: boolean): Promise<void> {
   const cfg = loadConfig();
   const client = api(cfg);
   const profile = loadProfile(target);
@@ -465,6 +473,13 @@ async function cmdCampaign(target: string, save: boolean): Promise<void> {
     for (const p of problems) console.log(`  ERROR  ${p}`);
     throw new Error('Nothing saved: fix the profile (or connect the channel) first');
   }
+  // Once saved, a campaign's details are the user's to change on its Cloudy page: the profile
+  // never overwrites them unless asked to.
+  const edited = current !== null && current.detailsUpdatedAt !== null;
+  if (edited && !overwrite) {
+    console.log(`"${current.name}" already has details in Cloudy (saved ${current.detailsUpdatedAt}), and they win over this profile. Nothing saved. To replace them with the profile's: --save --overwrite`);
+    return;
+  }
   if (!save) {
     console.log('Nothing saved yet. Run it again with --save to put this into Cloudy.');
     return;
@@ -480,6 +495,26 @@ async function cmdCampaign(target: string, save: boolean): Promise<void> {
   let isActive = saved.campaign.active;
   if (isActive !== active) isActive = (await client.setCampaignActive(id, active).catch(scopeHelp)).campaign.active;
   console.log(`${current ? 'Updated' : 'Made'} "${saved.campaign.name}" in Cloudy: details saved, ${isActive ? 'Active' : 'switched off'}.`);
+}
+
+/**
+ * The campaign's rules as they are in Cloudy now, as JSON: what titles and captions must follow.
+ * The user edits them on the campaign's page, so they win over the PC profile's `post` block.
+ * `<target>` is the campaign's folder (its profile names the campaign) or the campaign's name.
+ */
+async function cmdRules(target: string): Promise<void> {
+  const cfg = loadConfig();
+  let name = target;
+  try {
+    name = loadProfile(target).post.cloudy_campaign;
+  } catch {
+    /* not a campaign folder: a campaign name */
+  }
+  const { items } = await api(cfg).campaigns();
+  const c = items.find((x) => x.name.toLowerCase() === name.replace(/\s+/g, ' ').trim().toLowerCase());
+  if (!c) throw new Error(`Cloudy has no campaign named "${name}": ${items.map((x) => x.name).join(', ') || 'none yet'}`);
+  const channels = c.channels.map((ch) => `${label(ch)} (${ch.connectorId ?? 'removed'})${ch.removed ? ' REMOVED' : ''}`);
+  console.log(JSON.stringify({ campaign: c.name, active: c.active, detailsSavedAt: c.detailsUpdatedAt, clipsLeft: c.clipsLeft, channels, details: { ...c.details, channelIds: undefined } }, null, 2));
 }
 
 async function cmdCampaigns(): Promise<void> {
@@ -498,13 +533,21 @@ const HELP = `cloudy-push: hands a finished clip batch to Cloudy
   login [--base URL] [--clips DIR]   store your API key (asked for, never shown)
   logout                             forget the stored key
   campaigns                          the campaigns in Cloudy, Active or not
-  campaign <folder> [--save]         set a campaign up in Cloudy from its PC profile
+  campaign <folder> [--save]         set a campaign up in Cloudy from its PC profile (never over details
+                                     already saved in Cloudy, unless --overwrite)
+  rules  <folder or name>            the campaign's rules as Cloudy has them now
   check  <batch>                     check a batch before anything is sent
   plan   <batch> [--replan]          pick the posting times and print them
   stage  <batch>                     upload the videos and make drafts
   arm    <batch> [clip ...]          give the drafts their times
   status <batch>                     states and live links
   cancel <batch> <clip> [--channel @handle]
+
+  cr-session [--send] [--forget]     sign in to Content Rewards in a Chrome window of its own, keep the
+                                     session encrypted (never your password) and send it to Cloudy;
+                                     needs your US VPN. --send sends the saved one again
+  cr-map <campaign> [post link ...]  read Content Rewards' pages for the site map; never submits
+         [--show] [--images]         (<campaign>: its Cloudy name or folder, or its Content Rewards link)
 
 <batch> is a posts.json or a folder holding one. Default Cloudy: ${DEFAULT_BASE_URL}.`;
 
@@ -524,7 +567,10 @@ async function main(): Promise<void> {
       return cmdCampaigns();
     case 'campaign':
       need(1);
-      return cmdCampaign(pos[0] as string, flags.has('--save'));
+      return cmdCampaign(pos[0] as string, flags.has('--save'), flags.has('--overwrite'));
+    case 'rules':
+      need(1);
+      return cmdRules(pos[0] as string);
     case 'check': {
       need(1);
       const ctx = await context(pos[0] as string);
@@ -549,6 +595,11 @@ async function main(): Promise<void> {
       const ch = flags.get('--channel');
       return cmdCancel(await context(pos[0] as string), pos[1] as string, typeof ch === 'string' ? ch : undefined);
     }
+    case 'cr-session':
+      return cmdCrSession(flags);
+    case 'cr-map':
+      need(1);
+      return cmdCrMap(pos[0] as string, pos.slice(1), flags);
     default:
       console.log(HELP);
   }

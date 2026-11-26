@@ -12,6 +12,7 @@
  * scheduled in Cloudy (the owner's choice, 2026-11-25).
  */
 import { z } from 'zod';
+import { autoSubmitViewSchema } from './clip-submissions';
 import { isoDateTimeSchema, uuidSchema } from './common';
 import { CONNECTOR_IDS } from '../platforms/types';
 
@@ -235,6 +236,8 @@ export const campaignDetailViewSchema = z.object({
   detailsUpdatedAt: isoDateTimeSchema.nullable(),
   channels: z.array(campaignChannelSchema),
   clipsLeft: clipsLeftSchema,
+  /** "Submit automatically" to Content Rewards (ADR 0013). Older servers send none. */
+  autoSubmit: autoSubmitViewSchema.default({ on: false, since: null, dryRun: false, possible: false }),
   createdAt: isoDateTimeSchema,
 });
 export type CampaignDetailView = z.infer<typeof campaignDetailViewSchema>;

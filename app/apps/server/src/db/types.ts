@@ -22,6 +22,7 @@ import type {
   AttemptOutcome,
   ChannelHealth,
   CredentialKind,
+  ClipSubmissionState,
   CredentialOwnerKind,
   DeliveryState,
   ErrorKind,
@@ -269,6 +270,10 @@ export interface CampaignTable {
   details_updated_at: NullableTimestamp;
   /** The next-batch reminder (campaign-stock.ts): set while more clips are left than the reminder level. */
   reminder_armed_at: NullableTimestamp;
+  /** "Submit automatically" (ADR 0013): since when it is on; NULL: off. Only posts live at or after it are submitted. */
+  auto_submit_from: NullableTimestamp;
+  /** Dry run (ADR 0013): every step but the final press. */
+  auto_submit_dry_run: WithDefault<boolean>;
   /** Set when the owner removes it from the selector; pieces keep the label. */
   archived_at: NullableTimestamp;
   created_at: CreatedAt;
@@ -306,6 +311,64 @@ export interface PieceClientRefTable {
   piece_id: string;
   body_hash: string;
   created_at: CreatedAt;
+}
+
+/**
+ * One post's submission to its Content Rewards campaign (ADR 0013, docs/spec/clip-submissions.md).
+ * One per delivery, ever. Outside the engine: it never reads it, and it never changes a delivery.
+ */
+export interface ClipSubmissionTable {
+  id: Generated<string>;
+  workspace_id: string;
+  delivery_id: string;
+  campaign_id: string;
+  platform: 'instagram' | 'youtube';
+  post_url: string;
+  campaign_url: string;
+  state: WithDefault<ClipSubmissionState>;
+  dry_run: WithDefault<boolean>;
+  attempts: WithDefault<number>;
+  message: string | null;
+  /** File name of the last screenshot, in the data folder's `submissions/`. */
+  screenshot: string | null;
+  /** Content Rewards' own id for the submission ("Copy Submission ID"). */
+  site_submission_id: string | null;
+  live_at: Timestamp;
+  deadline_at: Timestamp;
+  next_try_at: TimestampDefault;
+  claimed_until: NullableTimestamp;
+  sent_at: NullableTimestamp;
+  confirmed_at: NullableTimestamp;
+  /** When the 15-minute "not submitted yet" alert was written. */
+  alerted_at: NullableTimestamp;
+  finished_at: NullableTimestamp;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+/**
+ * The user's Content Rewards session (ADR 0013 §7): the site's cookies and stored data, sealed by
+ * the vault like a credential (aad `marketplace-session:<id>`). Never a password; never returned.
+ */
+export interface MarketplaceSessionTable {
+  id: Generated<string>;
+  workspace_id: string;
+  site: 'contentrewards.com';
+  ciphertext: Buffer;
+  nonce: Buffer;
+  wrapped_dek: Buffer;
+  dek_nonce: Buffer;
+  key_id: string;
+  /** When the site's session cookie ends; NULL: not known. */
+  ends_at: NullableTimestamp;
+  saved_at: Timestamp;
+  last_used_at: NullableTimestamp;
+  /** When a run found the site signed it out. */
+  signed_out_at: NullableTimestamp;
+  /** When the "ends soon" reminder was written. */
+  reminded_at: NullableTimestamp;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
 }
 
 export interface VariantTable {
@@ -625,6 +688,8 @@ export interface DB {
   campaign: CampaignTable;
   api_key: ApiKeyTable;
   piece_client_ref: PieceClientRefTable;
+  clip_submission: ClipSubmissionTable;
+  marketplace_session: MarketplaceSessionTable;
   variant: VariantTable;
   delivery: DeliveryTable;
   delivery_state_change: DeliveryStateChangeTable;
@@ -675,6 +740,8 @@ export const TENANT_TABLES = [
   'queue_job',
   'api_key',
   'piece_client_ref',
+  'clip_submission',
+  'marketplace_session',
 ] as const satisfies readonly (keyof DB)[];
 export type TenantTable = (typeof TENANT_TABLES)[number];
 
@@ -711,6 +778,8 @@ export const TENANT_WORKSPACE_KEYS: Readonly<Record<TenantTable, { readonly name
   queue_job: { name: 'queue_job_ws_id_uq', columns: 'workspace_id,id' },
   api_key: { name: 'api_key_ws_id_uq', columns: 'workspace_id,id' },
   piece_client_ref: { name: 'piece_client_ref_ws_id_uq', columns: 'workspace_id,id' },
+  clip_submission: { name: 'clip_submission_ws_id_uq', columns: 'workspace_id,id' },
+  marketplace_session: { name: 'marketplace_session_ws_id_uq', columns: 'workspace_id,id' },
 };
 
 /** One foreign key of the schema: its name, the child table and columns, the parent table and columns, and ON DELETE. */
@@ -738,6 +807,9 @@ export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['channel_credential_fk', 'channel', 'workspace_id,credential_id', 'credential', 'workspace_id,id', 'RESTRICT'],
   ['channel_platform_app_fk', 'channel', 'app_credential_id', 'platform_app', 'id', 'RESTRICT'],
   ['channel_workspace_fk', 'channel', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['clip_submission_campaign_fk', 'clip_submission', 'workspace_id,campaign_id', 'campaign', 'workspace_id,id', 'CASCADE'],
+  ['clip_submission_delivery_fk', 'clip_submission', 'workspace_id,delivery_id', 'delivery', 'workspace_id,id', 'CASCADE'],
+  ['clip_submission_workspace_fk', 'clip_submission', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['credential_workspace_fk', 'credential', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['delivery_channel_fk', 'delivery', 'workspace_id,channel_id', 'channel', 'workspace_id,id', 'RESTRICT'],
   ['delivery_piece_fk', 'delivery', 'workspace_id,piece_id', 'piece', 'workspace_id,id', 'RESTRICT'],
@@ -752,6 +824,7 @@ export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['install_owner_user_fk', 'install_owner', 'user_id', 'user', 'id', 'CASCADE'],
   ['invite_created_by_fk', 'invite', 'created_by', 'user', 'id', 'CASCADE'],
   ['invite_used_by_fk', 'invite', 'used_by', 'user', 'id', 'SET NULL'],
+  ['marketplace_session_workspace_fk', 'marketplace_session', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['member_user_fk', 'member', 'user_id', 'user', 'id', 'CASCADE'],
   ['member_workspace_fk', 'member', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['notification_event_fk', 'notification', 'workspace_id,event_id', 'event', 'workspace_id,id', 'CASCADE'],
@@ -811,6 +884,8 @@ export type NewChannel = Insertable<ChannelTable>;
 export type ChannelUpdate = Updateable<ChannelTable>;
 export type PieceRow = Selectable<PieceTable>;
 export type CampaignRow = Selectable<CampaignTable>;
+export type ClipSubmissionRow = Selectable<ClipSubmissionTable>;
+export type MarketplaceSessionRow = Selectable<MarketplaceSessionTable>;
 export type VariantRow = Selectable<VariantTable>;
 export type DeliveryRow = Selectable<DeliveryTable>;
 export type NewDelivery = Insertable<DeliveryTable>;

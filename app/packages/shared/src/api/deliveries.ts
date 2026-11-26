@@ -5,6 +5,7 @@ import { DELIVERY_ACTIONS, DELIVERY_STATES, TRANSITION_ACTORS } from '../states'
 import { isoDateTimeSchema, jsonObjectSchema, nullableIsoDateTime, uuidSchema, validationResultSchema } from './common';
 import { assetSchema } from './media';
 import { campaignRefSchema } from './campaigns';
+import { deliverySubmissionSchema } from './clip-submissions';
 import { channelSchema } from './channels';
 
 export const deliveryStateSchema = z.enum(DELIVERY_STATES);
@@ -182,6 +183,8 @@ export const deliverySummarySchema = z.object({
   allowedActions: z.array(deliveryActionSchema),
   /** The piece's campaign label, if any. */
   campaign: campaignRefSchema.nullable(),
+  /** Its Content Rewards submission (ADR 0013), if any. Absent from older servers and from the engine's own summaries. */
+  submission: deliverySubmissionSchema.nullish(),
   createdAt: isoDateTimeSchema,
   updatedAt: isoDateTimeSchema,
 });

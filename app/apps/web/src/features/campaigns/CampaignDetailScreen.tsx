@@ -20,7 +20,7 @@ import {
 } from '@cloudclipp/shared';
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { ArrowLeft, BellRing, CircleAlert, ClipboardList, FileText, FolderOpen, Hash, Megaphone, RadioTower, Save, Store } from 'lucide-react';
+import { ArrowLeft, BellRing, CircleAlert, ClipboardList, FileText, FolderOpen, Hash, Megaphone, RadioTower, Save, Send, Store } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
 import { ChannelAvatar, channelLabel } from '../../components/ChannelAvatar';
 import { PageHeader } from '../../components/PageHeader';
@@ -255,6 +255,53 @@ function ClipsLeftLine({ campaign }: { campaign: CampaignDetailView }) {
  * One campaign's details (ADR 0012 §2): posting rules, channels and the Active switch. Saved as a
  * whole; the PC reads them before it hands a batch off.
  */
+/** "Submit automatically" to Content Rewards and its Dry run (ADR 0013). Saved at once, apart from the details. */
+function AutoSubmitSection({ id, campaign }: { id: string; campaign: CampaignDetailView }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const tz = useTimeZone();
+  const auto = campaign.autoSubmit;
+  const setAuto = useMutation({
+    mutationFn: (body: { on: boolean; dryRun: boolean }) => api.setCampaignAutoSubmit({ params: { id }, body }),
+    onSuccess: (res) => {
+      qc.setQueryData(qk.campaignDetail(id), (old: { campaign: CampaignDetailView } | undefined) => (old ? { campaign: { ...old.campaign, autoSubmit: res.campaign.autoSubmit } } : res));
+      void qc.invalidateQueries({ queryKey: qk.campaignDetails });
+      const a = res.campaign.autoSubmit;
+      toast.success(a.on ? (a.dryRun ? 'Dry run on' : 'Submitting automatically') : 'Not submitting automatically', a.on ? 'Posts that go live from now on are handled.' : 'Posts are no longer submitted by Cloudy.');
+    },
+    onError: (err) => toast.problem(err, 'Could not change the switch'),
+  });
+  return (
+    <Section
+      id="submit"
+      icon={<Send size={16} strokeWidth={2} className="text-tone-violet" aria-hidden="true" />}
+      title="Content Rewards submissions"
+      hint={
+        auto.possible
+          ? 'Cloudy submits each post of this campaign that goes live, Active or Stopped, to its Content Rewards page within the site’s minutes, and checks it shows on Submissions. Open Submissions in the menu to follow them.'
+          : 'Save the details first: marketplace "Content Rewards", its campaign link, "link submitted after posting", and Instagram or YouTube set to "Cloudy posts it".'
+      }
+    >
+      <Switch
+        className={wide}
+        checked={auto.on}
+        disabled={setAuto.isPending || (!auto.possible && !auto.on)}
+        onCheckedChange={(on) => setAuto.mutate({ on, dryRun: auto.dryRun })}
+        label="Submit automatically"
+        description={auto.on && auto.since ? `On since ${formatDateTime(auto.since, tz)}: posts live from then on are submitted.` : 'Off: Cloudy submits nothing for this campaign.'}
+      />
+      <Switch
+        className={wide}
+        checked={auto.dryRun}
+        disabled={setAuto.isPending}
+        onCheckedChange={(dryRun) => setAuto.mutate({ on: auto.on, dryRun })}
+        label="Dry run"
+        description="Every step but the final press, with a screenshot. For trying it out."
+      />
+    </Section>
+  );
+}
+
 export function CampaignDetailScreen({ id }: { id: string }) {
   const { data } = useSuspenseQuery(campaignDetailQuery(id));
   const { data: channelData } = useSuspenseQuery(channelsQuery);
@@ -437,6 +484,8 @@ export function CampaignDetailScreen({ id }: { id: string }) {
           />
         </Field>
       </Section>
+
+      <AutoSubmitSection id={id} campaign={campaign} />
 
       <Section id="copy" icon={<FileText size={16} strokeWidth={2} className="text-tone-violet" aria-hidden="true" />} title="Titles and captions">
         <Switch className={wide} checked={draft.titleOn} onCheckedChange={(on) => set('titleOn', on)} label="YouTube title rules" description="Off when the campaign posts no YouTube." />

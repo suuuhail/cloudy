@@ -22,14 +22,17 @@ Hands a finished clip batch to Cloudy from the PC: checks it, plans the posting 
 | Command | What it does |
 |---|---|
 | `campaigns` | The campaigns in Cloudy: Active or not, clips left, channels, open questions |
-| `campaign <folder> [--save]` | Sets a campaign up in Cloudy from its PC profile (`<folder>/campaign.profile.json`): shows the details it would save; with `--save` makes the campaign if needed, saves them and sets Active (`post.active`). Needs a key with Read, Drafts and **Campaigns** |
+| `campaign <folder> [--save]` | Sets a campaign up in Cloudy from its PC profile (`<folder>/campaign.profile.json`): shows the details it would save; with `--save` makes the campaign if needed, saves them and sets Active (`post.active`). Needs a key with Read, Drafts and **Campaigns**. Once a campaign's details are saved, you edit them on its Cloudy page and they win: `--save` then changes nothing unless you add `--overwrite` |
+| `rules <folder or name>` | The campaign's rules as Cloudy has them now (JSON): what titles and captions follow, read before writing them |
 | `check <batch>` | The fixed checks: the campaign is Active with nothing open; each video exists, is vertical and short enough; titles and captions follow the campaign's rules (required lines, mentions, words and hashtags, hashtag count, emoji, banned words, no links) and the platform limits |
 | `plan <batch> [--replan]` | Picks a time for each clip on each channel and prints the table, in the audience's time and your PC's. Counts what Cloudy already has booked on those channels, from every campaign. Saves the plan; nothing is sent yet |
 | `stage <batch>` | Uploads each video once and makes one draft per clip per channel, each with its own `clientRef`, so nothing is ever made twice |
 | `arm <batch> [clip …]` | Gives the drafts their planned times. Campaigns that approve clips first only arm the clips you name |
-| `status <batch>` | Each post's state, time and live link (and the submission deadline for "link submitted after posting" campaigns) |
+| `status <batch>` | Each post's state, time and live link (and the submission deadline for "link submitted after posting" campaigns, and its Content Rewards submission once Cloudy has one) |
 | `cancel <batch> <clip> [--channel @handle]` | Cancels a post before it goes out |
 | `logout` | Forgets the stored key |
+| `cr-session [--send] [--forget]` | Content Rewards sign-in for the automatic submissions (below) |
+| `cr-map <campaign> [post link …] [--show] [--images]` | Reads Content Rewards' pages for the site map (below). Never submits |
 
 `<batch>` is a `posts.json`, or a folder with one under it. Every command can be run again: the batch's `cloudy-ledger.json` and the `clientRef`s pick up where the last run stopped. A campaign switched off in Cloudy (Active = No) is refused by `check`, `plan`, `stage` and `arm`; posts already scheduled still go out.
 
@@ -58,6 +61,13 @@ The times in use: **00:30, 05:30 and 09:00 IST** on Instagram and YouTube, 21 da
 ### Clips left and the next-batch reminder
 
 Cloudy counts each campaign's clips that have not gone out yet (a clip on Instagram and YouTube counts once) and shows it on the Campaigns page; `campaigns` and `status` print it too. When the count falls to the campaign's reminder level (3 unless changed on its page), Cloudy's bell says to make the next batch. That happens in Cloudy, so the PC may be off.
+
+### Content Rewards (ADR 0013)
+
+For the automatic Content Rewards submissions (`docs/content-rewards-plan.md`, ADR 0013): Cloudy itself submits, from its own cron job. **Neither command ever submits a clip.**
+
+- **`cr-session`**, in **your own terminal**, with your **US VPN on** (it checks the connection's country; `--any-country` skips that). It opens Content Rewards in Chrome (or Edge, or Brave; `BROWSER_EXECUTABLE_PATH` picks another) with a fresh profile of its own, never your everyday one. Sign in **in that window**, with your e-mail and password, then press Enter in the terminal. It keeps the session the site gave (its cookies and stored data, **never your password**), encrypted for your Windows account in `%APPDATA%\cloudy-push\cr-session.bin`, prints which cookies it holds and until when (names and dates only), and **sends it to Cloudy**, which keeps it encrypted for its submit job. Sending needs a key with **Submissions** (Settings → API keys). `--send` sends the saved one again without signing in. Run it again whenever Cloudy's bell says the sign-in ends or ended. `--forget` deletes the PC's copy (Cloudy's copy is removed on its Submissions page).
+- **`cr-map <campaign> [post link …]`**: `<campaign>` is its Cloudy name or folder (its Content Rewards link comes from Cloudy) or the Content Rewards campaign link itself. With the saved session, a Chrome without a window opens the campaign's page, its submit window empty, with each post link pasted and with the agreement box ticked, the window's list of posts it refuses, then Submissions, one submission's details and the campaign filter. Old links are best (their checks fail, which is what the map needs to see); without links it takes Cloudy's newest live Instagram and YouTube posts. It presses no button that sends, and never Enter. Everything goes to `%APPDATA%\cloudy-push\cr-map\<time>\`: `report.md`, and per step a screenshot, the page outline (`.outline.yml`), its words and its HTML without scripts. `--show` shows the window; `--images` loads pictures and video (the server will not).
 
 ## Tests
 

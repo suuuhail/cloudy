@@ -11,6 +11,7 @@ Status: rehearsed on a PC with the real build (2026-11-13). **Not yet run on Hos
 |---|---|---|
 | `dist/server.js` | Hostinger, on demand | The website: sign-in, API, the web app, signed media at `/m/…`. It does no publishing |
 | `dist/engine-tick.js` | Cron, every minute | The publisher. Takes a lock, works for 55 seconds, then finishes any upload or conversion still running (at most 20 minutes). A run that finds the lock taken ends at once |
+| `dist/submit-tick.js` | Cron, every minute | Content Rewards submissions (ADR 0013). Takes its own lock; starts Chrome only when a post is due and none is being published, for at most 4 minutes |
 | `dist/migrate.js` | You, once per database change | Creates or updates the tables. The website and the publisher refuse to start until it has run |
 
 ## 1. Environment variables (hPanel → the website → Environment variables)
@@ -250,5 +251,46 @@ channels, and the title and caption rules → **Save details**. Your PC's progra
 API key before they hand clips off.
 
 **The Active switch.** Turn it off when a campaign is on hold or has ended: your PC stops handing
-its clips off (and, later, starting runs for it). Posts already scheduled in Cloudy still go out;
-unschedule one on its delivery page if it must not.
+its clips off (and, later, starting runs for it). Posts already scheduled in Cloudy still go out,
+and are still submitted to Content Rewards when Submit automatically is on; unschedule one on its
+delivery page if it must not.
+
+## Content Rewards submissions (ADR 0013, migration 0011)
+
+This release lets Cloudy submit your live posts to their Content Rewards campaigns by itself, from
+a cron job with a Chrome of its own ([content-rewards-plan.md](content-rewards-plan.md)). It also
+puts back the Media page's list, which the second upload folder 20 had dropped. It adds two
+tables and changes nothing that exists, so:
+
+1. A database backup is still good practice before any migration.
+2. Push, and check the build log's last line ends with `"browser":{"playwright":"ok","chrome":"ok"}`.
+3. **Run `migrate.js` once** (section 3). It should say `applied 1 migration(s)` (0011). The
+   website and the publisher refuse to start until it has run.
+4. **Add a second every-minute cron job**, next to the publisher's, with the same command and the
+   file name changed:
+
+   ```
+   node --env-file=<the same .env path as before> <the same folder as before>/dist/submit-tick.js
+   ```
+
+   It needs no new variable: it reads the same `.env` (database, `CLOUDCLIPP_KEK`, `AUTH_SECRET`,
+   `DATA_DIR`). Its Chrome is the one the hosting test unpacked into `cloudy-data/browser/`.
+
+**Your sign-in.** In Cloudy, **Settings → API keys**, make a key with Read, Media, Drafts,
+Schedule, Campaigns **and Submissions**, then on your PC run `cloudy-push login` with it (it
+replaces the old key). Then, with your US VPN on, `cloudy-push cr-session --send` sends the
+sign-in saved on 2026-11-26 (or `cloudy-push cr-session` signs in again and sends it). The
+**Submissions** page then shows "Signed in … until …". Cloudy keeps the session encrypted; it never
+holds your password.
+
+**Switching it on.** Campaigns → a campaign → **Content Rewards submissions** → **Submit
+automatically**. Start with **Dry run** on: Cloudy goes through every step but the final press and
+keeps a screenshot on the Submissions page. When the screenshots look right, turn Dry run off.
+Only posts that go live after you switched it on are submitted; **Submit to Content Rewards now**
+on a post's page takes one within its window by hand.
+
+**What you will see.** The Submissions page lists each post: submitted (with Content Rewards'
+submission ID, copied with one click, also on Deliveries), waiting, needs you, not taken (with the
+site's own words) or missed. The bell tells you when a post is not in after 15 minutes, when one
+needs you, and 3 days before your sign-in ends.
+

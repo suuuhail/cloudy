@@ -55,6 +55,17 @@ export interface ClipText {
   caption: string;
 }
 
+/**
+ * The Instagram caption (the owner's format, 2026-11-26): the clip's title (the YouTube title),
+ * one empty line, then the caption (the description with the mentions and hashtags). YouTube
+ * takes the title as its title and the caption alone as its description.
+ */
+export function instagramText(clip: { title?: string | null | undefined; caption: string }): string {
+  const title = (clip.title ?? '').trim();
+  const cap = clip.caption.trim();
+  return title ? `${title}\n\n${cap}` : cap;
+}
+
 /** The checks on one clip's title and caption. */
 export function clipFindings(d: CampaignDetails, clip: ClipText): Finding[] {
   const out: Finding[] = [];
@@ -68,8 +79,14 @@ export function clipFindings(d: CampaignDetails, clip: ClipText): Finding[] {
     err('The caption is empty');
     return out;
   }
-  const capMax = Math.min(d.caption.maxChars, instagram ? INSTAGRAM_LIMITS.captionMaxChars : Number.POSITIVE_INFINITY);
-  if ([...cap].length > capMax) err(`The caption has ${[...cap].length} characters; the most is ${capMax}`);
+  // The campaign's limit is for the caption itself; Instagram's own limit is for the whole post
+  // text, the title line included.
+  if ([...cap].length > d.caption.maxChars) err(`The caption has ${[...cap].length} characters; the most is ${d.caption.maxChars}`);
+  if (instagram) {
+    const ig = instagramText(clip);
+    if ([...ig].length > INSTAGRAM_LIMITS.captionMaxChars) err(`The Instagram caption (title, empty line, caption) has ${[...ig].length} characters; the most is ${INSTAGRAM_LIMITS.captionMaxChars}`);
+    if (!youtube && !(clip.title ?? '').trim()) warn('No title: the Instagram caption starts straight with the description');
+  }
   for (const line of d.requiredLines) if (!cap.includes(line)) err(`Required line missing: ${line}`);
   for (const m of d.requiredMentions) {
     const any = Array.isArray(m) ? m : [m];
@@ -82,6 +99,7 @@ export function clipFindings(d: CampaignDetails, clip: ClipText): Finding[] {
   if (tags.length < fewest || tags.length > most) err(`${tags.length} hashtags; the rule is ${fewest} to ${most}`);
   if (d.disclosure.inCaption && !cap.startsWith(d.disclosure.inCaption)) err(`The caption must start with ${d.disclosure.inCaption}`);
 
+  // The emoji rule is for the caption; the title line on top may carry its 💀 or 😭.
   let rest = cap;
   if (d.caption.emoji === 'cta-only') for (const line of d.requiredLines) rest = rest.split(line).join('');
   if (d.caption.emoji !== 'some' && EMOJI.test(rest)) err(d.caption.emoji === 'none' ? 'Emoji are not allowed in the caption' : 'Emoji are allowed only in the call to action');
@@ -91,15 +109,16 @@ export function clipFindings(d: CampaignDetails, clip: ClipText): Finding[] {
   for (const b of d.bannedWords) if (hasPhrase(both, b)) err(`Banned word: ${b}`);
   for (const c of d.cautionWords) if (hasPhrase(both, c)) warn(`Look before posting: "${c}"`);
 
-  if (youtube) {
-    const title = (clip.title ?? '').trim();
+  const title = (clip.title ?? '').trim();
+  if (title) {
     const max = Math.min(d.title?.maxChars ?? YOUTUBE_LIMITS.titleMaxChars, YOUTUBE_LIMITS.titleMaxChars);
+    if ([...title].length > max) err(`The title has ${[...title].length} characters; the most is ${max}`);
+    if (/[<>]/.test(title)) err('The title may not contain < or >');
+    if (/[\r\n]/.test(title)) err('The title must be one line');
+    if (HAS_HASHTAG.test(title)) warn('The title has a hashtag (they belong in the caption)');
+  }
+  if (youtube) {
     if (!title) err('A YouTube title is needed');
-    else {
-      if ([...title].length > max) err(`The title has ${[...title].length} characters; the most is ${max}`);
-      if (/[<>]/.test(title)) err('The title may not contain < or >');
-      if (HAS_HASHTAG.test(title) || EMOJI.test(title)) warn('The title has a hashtag or an emoji');
-    }
     if (utf8Bytes(cap) > YOUTUBE_LIMITS.descriptionMaxBytes) err(`The YouTube description is over ${YOUTUBE_LIMITS.descriptionMaxBytes} bytes`);
     if (/[<>]/.test(cap)) err('YouTube refuses < or > in the description');
   }

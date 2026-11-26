@@ -1,0 +1,194 @@
+/**
+ * A local stand-in for Content Rewards' pages, built from the owner's recording and the read-only
+ * map of 2026-11-26 (docs/spec/content-rewards-site.md): the campaign page with its submit window,
+ * the Submissions page with its cards and "Payout details", and a sign-in page. Used by the steps
+ * test, the submit job's test and cloudy-push's cr-map test.
+ *
+ * What a pasted link does in the window (by a word in the link):
+ * - `FRESH`: every check passes, and Submit clip can be pressed once the box is ticked;
+ * - `HERE`: "This clip is already in <this campaign>. A clip can only earn once.";
+ * - `ELSEWHERE`: "This clip is already in Another Campaign. A clip can only earn once.";
+ * - anything else: "Posted yesterday. Clips can be submitted for 30 minutes after posting."
+ *
+ * The window's send button counts its presses in `window.sent` and with a POST to `/__sent`
+ * carrying the link, so a test can prove what was sent, and how often.
+ */
+
+export const STANDIN_CAMPAIGN_ID = '40046522-56d9-45ad-9198-faea8eca90c6';
+export const STANDIN_CAMPAIGN_NAME = 'GTA 6 Clipping Campaign - Tokyo Girl';
+
+/** The stand-in's own address for "a clip was sent". */
+export const STANDIN_SENT_PATH = '/__sent';
+
+/** A submission the stand-in's Submissions page shows. */
+export interface StandinSubmission {
+  link: string;
+  id: string;
+}
+
+/** What the Submissions page shows before anything is sent: one reel submitted by hand. */
+export const STANDIN_EXISTING: readonly StandinSubmission[] = [{ link: 'https://www.instagram.com/reel/DRabc123/', id: 'bd5d069d-538d-4fc8-836f-2f778153ee93' }];
+
+export const STANDIN_CAMPAIGN_PAGE = `<!doctype html>
+<html><head><title>${STANDIN_CAMPAIGN_NAME} | Content Rewards</title></head>
+<body>
+<main>
+  <h1>${STANDIN_CAMPAIGN_NAME}</h1>
+  <button id="open" type="button">Submit clip</button>
+</main>
+<div id="dlg" role="dialog" aria-modal="true" aria-label="Submit clip" hidden>
+  <div id="form">
+    <h2>No new clips yet</h2>
+    <p>Post your clip, then come back. You have 30 minutes to submit it.</p>
+    <a href="https://www.instagram.com/">Open Instagram</a>
+    <button id="cant" type="button">42 posts can't be submitted ›</button>
+    <div id="cantlist" hidden><p>Posted more than 30 minutes ago</p></div>
+    <input id="link" type="text" placeholder="Paste a link" aria-label="Clip link">
+    <p id="reason" hidden></p>
+    <ul id="checks" hidden>
+      <li>Posted from one of your linked accounts <span id="c1"></span></li>
+      <li>Not already submitted to a campaign <span id="c2"></span></li>
+      <li>Posted within the last 30 minutes <span id="c3"></span></li>
+    </ul>
+    <label><input id="agree" type="checkbox"> I've read the requirements and accept that non-compliant clips may be auto-rejected.</label>
+    <button id="send" type="button" disabled>Submit clip</button>
+  </div>
+  <div id="thanks" hidden><h2>Clip submitted</h2><p>We will review it soon.</p></div>
+</div>
+<script>
+  window.sent = 0;
+  const $ = (id) => document.getElementById(id);
+  let fresh = false;
+  $('open').addEventListener('click', () => { $('dlg').hidden = false; });
+  $('cant').addEventListener('click', () => { $('cantlist').hidden = false; });
+  $('link').addEventListener('input', () => {
+    const v = $('link').value;
+    fresh = v.includes('FRESH');
+    const reason = fresh ? ''
+      : v.includes('ELSEWHERE') ? 'This clip is already in Another Campaign. A clip can only earn once.'
+      : v.includes('HERE') ? 'This clip is already in ${STANDIN_CAMPAIGN_NAME}. A clip can only earn once.'
+      : 'Posted yesterday. Clips can be submitted for 30 minutes after posting.';
+    $('reason').textContent = reason;
+    $('reason').hidden = v === '' || reason === '';
+    $('checks').hidden = v === '';
+    // As on the site, a check shows passed or failed by its icon only, never in words.
+    $('c1').dataset.ok = 'yes';
+    $('c2').dataset.ok = v.includes('HERE') ? 'no' : 'yes';
+    $('c3').dataset.ok = fresh ? 'yes' : 'no';
+    fetch('/api/check-link', { method: 'POST' }).catch(() => {});
+    update();
+  });
+  $('agree').addEventListener('change', update);
+  function update() { $('send').disabled = !(fresh && $('agree').checked); }
+  $('send').addEventListener('click', () => {
+    window.sent += 1;
+    fetch('${STANDIN_SENT_PATH}', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ link: $('link').value }) })
+      .catch(() => {})
+      .finally(() => { $('form').hidden = true; $('thanks').hidden = false; });
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('dlg').hidden = true; });
+</script>
+</body></html>`;
+
+function card(s: StandinSubmission, i: number): string {
+  return `<article data-i="${i}"><h3>${STANDIN_CAMPAIGN_NAME.slice(0, 25)}... CPM</h3><a href="${s.link}">Open on Instagram</a><p>136 views</p><button type="button" class="details" data-id="${s.id}">View details</button></article>`;
+}
+
+/** The Submissions page, newest first. */
+export function standinSubmissionsPage(submitted: readonly StandinSubmission[] = STANDIN_EXISTING): string {
+  return `<!doctype html>
+<html><head><title>Submissions | Content Rewards</title></head>
+<body>
+<h1>Your submissions</h1>
+<button id="filter" type="button">All campaigns</button>
+<div id="options" role="listbox" aria-label="Campaigns" hidden><div role="option">${STANDIN_CAMPAIGN_NAME}</div></div>
+${[...submitted].reverse().map(card).join('\n')}
+<div id="sheet" role="dialog" aria-label="Payout details" hidden><h2>Payout details</h2><button id="copy" type="button"></button><p>Post: <span id="post"></span></p></div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  $('filter').addEventListener('click', () => { $('options').hidden = false; });
+  for (const b of document.querySelectorAll('.details')) {
+    b.addEventListener('click', () => {
+      const id = b.getAttribute('data-id');
+      $('copy').setAttribute('aria-label', 'Copy Submission ID ' + id);
+      $('copy').textContent = id.slice(0, 8);
+      $('post').textContent = b.parentElement.querySelector('a').getAttribute('href');
+      $('sheet').hidden = false;
+    });
+  }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { $('sheet').hidden = true; $('options').hidden = true; } });
+</script>
+</body></html>`;
+}
+
+/** The Submissions page as it is before anything is sent. */
+export const STANDIN_SUBMISSIONS_PAGE = standinSubmissionsPage();
+
+export const STANDIN_SIGN_IN_PAGE = `<!doctype html><html><head><title>Log in | Content Rewards</title></head>
+<body><h1>Log in</h1><form><input type="email" placeholder="Email"><input type="password" placeholder="Password"><button>Log in</button></form></body></html>`;
+
+export interface StandinOptions {
+  signedIn?: boolean;
+  submitted?: readonly StandinSubmission[];
+}
+
+/** The stand-in page for a path of contentrewards.com, or null. Signed out, every account page is the sign-in page. */
+export function standinPage(path: string, opts: StandinOptions = {}): string | null {
+  const signedIn = opts.signedIn ?? true;
+  const p = path.split('?')[0] ?? '';
+  if (p === '/login') return STANDIN_SIGN_IN_PAGE;
+  if (p === `/c/campaigns/${STANDIN_CAMPAIGN_ID}`) return signedIn ? STANDIN_CAMPAIGN_PAGE : STANDIN_SIGN_IN_PAGE;
+  if (p === '/c/submissions') return signedIn ? standinSubmissionsPage(opts.submitted ?? STANDIN_EXISTING) : STANDIN_SIGN_IN_PAGE;
+  return null;
+}
+
+/** The smallest shape of a Playwright route this needs (no Playwright types in a helper both apps import). */
+export interface StandinRoute {
+  request(): { url(): string; method(): string; postData(): string | null };
+  fulfill(response: { status: number; contentType?: string; body?: string }): Promise<void>;
+}
+
+/**
+ * A stand-in site with a memory: what was sent, and the Submissions page that then shows it.
+ * `handle` answers every request to https://contentrewards.com/** (context.route).
+ */
+export class StandinSite {
+  submitted: StandinSubmission[] = [...STANDIN_EXISTING];
+  /** Every link the window's send button sent, in order. */
+  readonly sends: string[] = [];
+  signedIn = true;
+  /** When true, sending records the press but the post never shows on Submissions. */
+  hideNewSubmissions = false;
+
+  async handle(route: StandinRoute): Promise<void> {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname === STANDIN_SENT_PATH && req.method() === 'POST') {
+      let link = '';
+      try {
+        const body: unknown = JSON.parse(req.postData() ?? '{}');
+        link = typeof body === 'object' && body !== null && typeof (body as { link?: unknown }).link === 'string' ? (body as { link: string }).link : '';
+      } catch {
+        link = '';
+      }
+      this.sends.push(link);
+      if (!this.hideNewSubmissions) this.submitted.push({ link, id: `0000${String(this.sends.length).padStart(4, '0')}-1111-4222-8333-444455556666` });
+      await route.fulfill({ status: 204 });
+      return;
+    }
+    if (req.method() !== 'GET') {
+      await route.fulfill({ status: 204 });
+      return;
+    }
+    const body = standinPage(url.pathname + url.search, { signedIn: this.signedIn, submitted: this.submitted });
+    await route.fulfill({ status: body ? 200 : 404, contentType: 'text/html; charset=utf-8', body: body ?? 'not found' });
+  }
+}
+
+/** A Chromium browser on this computer for the tests, if any: Chrome, Edge, or a Linux Chrome. */
+export const STANDIN_CHROME_PATHS = [
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+];

@@ -52,6 +52,7 @@ export const WORKSPACE_DELETE_ORDER = [
   'engine_job',
   'queue_job',
   'delivery_state_change',
+  'clip_submission',
   'part',
   'delivery',
   'variant',
@@ -64,6 +65,7 @@ export const WORKSPACE_DELETE_ORDER = [
   'credential',
   'campaign',
   'api_key',
+  'marketplace_session',
 ] as const satisfies readonly TenantTable[];
 
 /** Tenant tables that steps 5 and 6 handle instead of step 4. */

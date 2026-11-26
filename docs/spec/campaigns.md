@@ -1,6 +1,6 @@
 # Campaigns
 
-*Status: v1, 2026-11-12; campaign details added 2026-11-25 (proposed with ADR 0012). Owner: founder. Written from first principles for Cloudy; it contains nothing from any other scheduler.*
+*Status: v1, 2026-11-12; campaign details added 2026-11-25 (proposed with ADR 0012); rule 8 rewritten 2026-11-26 (proposed with ADR 0013, which replaces ADR 0010). Owner: founder. Written from first principles for Cloudy; it contains nothing from any other scheduler.*
 
 ## Purpose
 
@@ -19,6 +19,7 @@ A **campaign** is a name the owner puts on a post, so that reports and tools (in
 5. **A removed campaign cannot be newly chosen.** A post that already carries it may keep it when edited.
 6. **The campaign can be set at any time**, including after the post is published, because it is only a label.
 7. A workspace may hold up to 200 campaigns in the selector.
+8. **A campaign may be submitted to Content Rewards.** Its details hold the campaign link (`details.submitUrl`, ADR 0012); with **Submit automatically** on (`campaign.auto_submit_from`), Cloudy submits its live posts there itself ([clip-submissions.md](clip-submissions.md), ADR 0013). This never changes what is published, when, or a delivery's state, and the engine never reads it.
 
 ## Engine guarantees it must not touch
 
@@ -47,7 +48,7 @@ Errors: 404 for an unknown piece or campaign; 422 `campaign_not_found` or `campa
 
 ## Data
 
-- `campaign (workspace_id, id, name, name_key, archived_at, …)`, one row per name in a workspace (`name_key` is the lower-cased name).
+- `campaign (workspace_id, id, name, name_key, archived_at, …, auto_submit_from, auto_submit_dry_run)`, one row per name in a workspace (`name_key` is the lower-cased name). The last two are rule 8's switch (ADR 0013).
 - `piece.campaign_id`, nullable, with a composite `(workspace_id, campaign_id)` foreign key.
 - Row-level security and the workspace rules apply as for every tenant table.
 
@@ -80,7 +81,7 @@ Rules:
 1. **Details are labels too.** The engine never reads them, and they never change what is published, when, or a delivery's state. Programs on the user's PC read them with an API key (`read`) before handing clips off.
 2. **They are saved whole** and checked when saved: every key is always present, an unset value is null or empty. A campaign whose details were never saved shows the empty set.
 3. **Channels are checked against the user's own workspace when saved.** A channel removed later stays in the stored details, shown as removed, until the next save, which must leave it out.
-4. **Active** (a yes/no switch, on for a new campaign). Off means the PC's hand-offs and runs leave the campaign alone. Posts already scheduled in Cloudy still go out (the owner's choice, 2026-11-25); the switch is never read by the engine or by Compose. Cloudy records when it last changed.
+4. **Active** (a yes/no switch, on for a new campaign). Off means the PC's hand-offs and runs leave the campaign alone. Posts already scheduled in Cloudy still go out (the owner's choice, 2026-11-25), and are still submitted to Content Rewards when the campaign's Submit automatically is on (ADR 0013, the owner's choice, 2026-11-26); the switch is never read by the engine, by Compose or by the submit job. Cloudy records when it last changed.
 5. **Removing a campaign** (rule 4 above) takes its details out of the section with it. If posts still carry it, the details are kept and come back when the name is added again; if none do, they are deleted with the campaign.
 6. A key may read details (`read`). A key with the `campaigns` scope may also save them and set the switch, for a user with Campaign tools, through the same endpoints and checks as the browser (2026-11-26: the PC sets campaigns up from a campaign link). Removing a campaign needs the browser.
 

@@ -13,7 +13,9 @@ One file per decision: dated, in plain language, written or reviewed by the owne
 | [0007](0007-bundled-video-tools.md) | Bundled ffmpeg and ffprobe for video checks and fixes (closes plan decision D4) | Proposed |
 | [0008](0008-outbound-proxy.md) | An outbound proxy for platform requests, so posts leave from another country | Proposed |
 | [0009](0009-invited-users.md) | Invited users, each with their own workspace, connecting through the owner's platform apps (replaces 0004) | Proposed |
+| [0010](0010-clip-submissions-helper.md) | Clip submissions to Content Rewards through a helper on the owner's PC | Superseded by 0013; never built |
 | [0011](0011-api-keys.md) | API keys for the user's own programs, with scopes, and a `clientRef` guard against duplicate posts | Proposed |
 | [0012](0012-campaigns-section-and-pc-runs.md) | A Campaigns section (details, channels, an Active switch) for approved users, and PC runs started from Cloudy | Proposed |
+| [0013](0013-content-rewards-submissions-in-cloudy.md) | Content Rewards submissions run inside Cloudy, from cron with a Chrome of its own, in fixed steps without AI (replaces 0010) | Proposed |
 
 CloudClipp's records 0002 (Postgres only) and 0003 (first-run scope) are not copied: 0002 is replaced here by 0003, and the first-run scope is described in `docs/spec/first-run.md`.

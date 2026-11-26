@@ -7,16 +7,17 @@
  * - The key goes only into the Authorization header; no error message ever contains it.
  */
 import { openAsBlob } from 'node:fs';
+import { z } from './zod';
 import { basename } from 'node:path';
 import {
   REPLAYED_HEADER,
   campaignDetailResponseSchema,
-  createCampaignResponseSchema,
   createPieceResponseSchema,
   deliveryActionResponseSchema,
   listCampaignDetailsResponseSchema,
   listChannelsResponseSchema,
   listDeliveriesResponseSchema,
+  marketplaceSessionResponseSchema,
   mediaAssetResponseSchema,
   meResponseSchema,
   pieceDetailResponseSchema,
@@ -24,6 +25,7 @@ import {
   type CreatePieceRequest,
   type DeliveryActionBody,
   type PatchPieceBody,
+  type SessionState,
 } from '../../app/packages/shared/src/index';
 /** Any of Cloudy's response schemas: only `safeParse` is used, so cloudy-push needs none of zod's types here. */
 interface Parser<T> {
@@ -42,6 +44,8 @@ export class CloudyError extends Error {
     this.name = 'CloudyError';
   }
 }
+
+const createdCampaignSchema = z.object({ campaign: z.object({ id: z.string().uuid(), name: z.string() }) });
 
 const TIMEOUT_MS = 60_000;
 const UPLOAD_TIMEOUT_MS = 15 * 60_000;
@@ -104,9 +108,13 @@ export class CloudyApi {
     return this.json(campaignDetailResponseSchema, 'GET', `/api/campaign-details/${id}`);
   }
 
-  /** POST /api/campaigns (`drafts`). A removed campaign of the same name comes back with its details. */
+  /**
+   * POST /api/campaigns (`drafts`). A removed campaign of the same name comes back with its details.
+   * Only the new campaign's id and name are read: a campaign's other fields differ between Cloudy
+   * versions (the parked clip-submissions change adds one), and none of them is needed here.
+   */
   createCampaign(name: string) {
-    return this.json(createCampaignResponseSchema, 'POST', '/api/campaigns', { body: { name } });
+    return this.json(createdCampaignSchema, 'POST', '/api/campaigns', { body: { name } });
   }
 
   /** PUT /api/campaign-details/:id (`campaigns`): replaces the details as a whole. */
@@ -121,6 +129,14 @@ export class CloudyApi {
 
   channels() {
     return this.json(listChannelsResponseSchema, 'GET', '/api/channels');
+  }
+
+  /**
+   * PUT /api/marketplace-session (`submissions`, ADR 0013): sends the Content Rewards session made by
+   * `cr-session`. Cloudy keeps it encrypted and answers with its dates only.
+   */
+  putMarketplaceSession(state: SessionState) {
+    return this.json(marketplaceSessionResponseSchema, 'PUT', '/api/marketplace-session', { body: { site: 'contentrewards.com', state } });
   }
 
   deliveries(q: { from: string; to: string; channelId?: string }) {

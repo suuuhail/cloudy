@@ -30,6 +30,41 @@ export interface AllowedCrossWorkspaceUse {
 
 export const CROSS_WORKSPACE_ALLOWED: readonly AllowedCrossWorkspaceUse[] = [
   {
+    file: 'submissions/store.ts',
+    reason: 'submissions: finds the workspaces with Submit automatically on for a campaign',
+    tables: ['campaign'],
+    statements: 1,
+    why: 'workspacesToTend() (ADR 0013) runs from the submit job, which serves every workspace, so it cannot name one. It reads only the workspace ids of campaigns with the switch on; everything after it runs per workspace, inside withWorkspaceOn(), and names that workspace in every statement (test/integration/clip-submissions.test.ts).',
+  },
+  {
+    file: 'submissions/store.ts',
+    reason: 'submissions: finds the workspaces with submissions that are not finished',
+    tables: ['clip_submission'],
+    statements: 1,
+    why: 'workspacesToTend() (ADR 0013): the submit job looks after submissions still waiting, being tried or sent, in every workspace. It reads only their workspace ids; the work itself runs per workspace.',
+  },
+  {
+    file: 'submissions/store.ts',
+    reason: 'submissions: is a post being published in any workspace, so Chrome waits',
+    tables: ['delivery'],
+    statements: 1,
+    why: 'postingBusy() (ADR 0013 §6): Chrome shares the plan with the publisher, so it never starts while any post is being published, in any workspace. It reads one id, whether one exists; nothing is changed.',
+  },
+  {
+    file: 'submissions/store.ts',
+    reason: 'submissions: is an attempt open (a post being sent or uploaded) in any workspace, so Chrome waits',
+    tables: ['attempt'],
+    statements: 1,
+    why: 'postingBusy() (ADR 0013 §6): as above, for an attempt that is still open (an upload or a send under way). It reads one id, whether one exists; nothing is changed.',
+  },
+  {
+    file: 'submissions/session.ts',
+    reason: 'submissions: finds the Content Rewards sign-ins that end within three days, in every workspace',
+    tables: ['marketplace_session'],
+    statements: 1,
+    why: 'remindSessionsEnding() (ADR 0013 §7) runs from the submit job for every workspace. It reads only the workspace and id of sessions about to end; each reminder is then written in a transaction that names that workspace in every statement. The sealed session itself is not read.',
+  },
+  {
     file: 'campaign-stock.ts',
     reason: 'next-batch reminder: finds the active campaigns with saved details in every workspace',
     tables: ['campaign'],

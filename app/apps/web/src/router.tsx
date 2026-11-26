@@ -14,6 +14,7 @@
  *   - /media                Media: every upload kept on the server, its size, delete the unused ones
  *   - /campaigns            Campaigns: details, channels, Active switch (Campaign tools only, ADR 0012)
  *   - /campaigns/$id        One campaign's details
+ *   - /submissions          Content Rewards submissions and the saved sign-in (Campaign tools only, ADR 0013)
  *   - /settings             Settings (platform apps and system checks: the owner only)
  *   - /users                Users and invites (the owner only; anyone else gets "not found")
  *   - /sandbox              Sandbox feed (dev only)
@@ -31,6 +32,7 @@ import { ToastProvider } from './components/ui';
 import { AuthScreen } from './features/auth/AuthScreen';
 import { CampaignDetailScreen } from './features/campaigns/CampaignDetailScreen';
 import { CampaignsScreen } from './features/campaigns/CampaignsScreen';
+import { SubmissionsScreen } from './features/submissions/SubmissionsScreen';
 import { JoinScreen } from './features/auth/JoinScreen';
 import { ResetPasswordScreen } from './features/auth/ResetPasswordScreen';
 import { ChannelsScreen } from './features/channels/ChannelsScreen';
@@ -42,7 +44,7 @@ import { SandboxFeedScreen } from './features/sandbox/SandboxFeedScreen';
 import { SettingsScreen } from './features/settings/SettingsScreen';
 import { AppShell } from './features/shell/AppShell';
 import { UsersScreen } from './features/users/UsersScreen';
-import { appCredentialsQuery, campaignDetailQuery, campaignDetailsQuery, channelsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, mediaListQuery, meQuery, pieceQuery, sandboxFeedQuery, usersQuery } from './lib/queries';
+import { appCredentialsQuery, campaignDetailQuery, campaignDetailsQuery, channelsQuery, clipSubmissionsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, mediaListQuery, meQuery, pieceQuery, sandboxFeedQuery, usersQuery } from './lib/queries';
 import { queryClient } from './lib/query';
 import type { CalendarSearch, ChannelsSearch, DeliveriesSearch } from './lib/search';
 
@@ -255,6 +257,18 @@ const campaignRoute = createRoute({
   },
 });
 
+// Content Rewards submissions (ADR 0013): the same users as the Campaigns section.
+const submissionsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/submissions',
+  loader: async ({ context }) => {
+    const me = await context.queryClient.ensureQueryData(meQuery);
+    if (!me.campaignTools) throw notFound();
+    await context.queryClient.ensureQueryData(clipSubmissionsQuery);
+  },
+  component: SubmissionsScreen,
+});
+
 const settingsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/settings',
@@ -296,7 +310,7 @@ export const routeTree = rootRoute.addChildren([
   signInRoute,
   joinRoute,
   resetPasswordRoute,
-  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, mediaRoute, campaignsRoute, campaignRoute, settingsRoute, usersRoute, sandboxRoute]),
+  appRoute.addChildren([dashboardRoute, composeRoute, calendarRoute, deliveriesRoute, deliveryRoute, channelsRoute, mediaRoute, campaignsRoute, campaignRoute, submissionsRoute, settingsRoute, usersRoute, sandboxRoute]),
 ]);
 
 export const router = createRouter({

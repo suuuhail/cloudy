@@ -23,6 +23,7 @@ export const qk = {
   campaigns: ['campaigns'] as const,
   campaignDetails: ['campaign-details'] as const,
   campaignDetail: (id: string) => ['campaign-details', id] as const,
+  clipSubmissions: ['clip-submissions'] as const,
   doctor: ['doctor'] as const,
   users: ['users'] as const,
   apiKeys: ['api-keys'] as const,
@@ -140,6 +141,14 @@ export function campaignDetailQuery(id: string) {
     staleTime: 0,
   });
 }
+
+/** GET /api/clip-submissions: Content Rewards submissions (ADR 0013). 404 without Campaign tools. Refreshed while open. */
+export const clipSubmissionsQuery = queryOptions({
+  queryKey: qk.clipSubmissions,
+  queryFn: ({ signal }) => api.listClipSubmissions({ signal }),
+  staleTime: 10_000,
+  refetchInterval: 30_000,
+});
 
 export const notificationsQuery = queryOptions({
   queryKey: qk.notifications,
