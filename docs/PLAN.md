@@ -271,6 +271,7 @@ Built 2026-11-12; the rules are in [spec/campaigns.md](spec/campaigns.md).
 - Removing a campaign keeps the label on posts that already carry it.
 - Every piece and delivery in the API carries `campaign: { id, name, removed }` or `null`. Your AI reads it with an API key ([ADR 0011](adr/0011-api-keys.md)).
 - **The Campaigns section** (2026-11-25, [ADR 0012](adr/0012-campaigns-section-and-pc-runs.md)): each campaign's posting rules, channels and an Active switch, for the owner and the users the owner switches **Campaign tools** on for (Users → Access). The PC's programs read them before handing clips off. Still labels for the engine: Active = No stops the PC's hand-offs and runs, never posts already scheduled. Starting PC runs from Cloudy comes later (ADR 0012 §4).
+- **Content Rewards submissions** (2026-11-26, [ADR 0013](adr/0013-content-rewards-submissions-in-cloudy.md), proposed): with **Submit automatically** on for a campaign, Cloudy submits each of its live posts to the campaign's Content Rewards page within the site's 30 minutes, from a cron job with a Chrome of its own, and checks it shows on the Submissions page. Outside the engine: it never changes what is published or when.
 
 ---
 
@@ -419,7 +420,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 - Open sign-up, teams or shared workspaces, roles beyond owner and user (Campaign tools is a switch for one section, not a role: ADR 0012), the owner viewing other users' posts, and per-user YouTube upload shares. Invited users, the Users page and storage caps **are** in scope (ADR 0009).
 - Billing, plans or payments.
 - Agency features: clients, approvals, reports.
-- Analytics or AI features inside Cloudy. Your own AI and programs work with Cloudy from outside, through API keys ([ADR 0011](adr/0011-api-keys.md)). Runs started from the Campaigns page (ADR 0012 §4, later) keep to this: Cloudy only stores the request and shows the result; the AI and the video work run on the user's PC.
+- Analytics or AI features inside Cloudy. Your own AI and programs work with Cloudy from outside, through API keys ([ADR 0011](adr/0011-api-keys.md)). Runs started from the Campaigns page (ADR 0012 §4, later) keep to this: Cloudy only stores the request and shows the result; the AI and the video work run on the user's PC. Content Rewards submissions ([ADR 0013](adr/0013-content-rewards-submissions-in-cloudy.md)) run inside Cloudy, from their own cron job with a Chrome of their own, in fixed steps and **without AI**; Cloudy never holds the user's Content Rewards password.
 - Posting adapters.
 - Platforms beyond YouTube, Instagram, LinkedIn and Sandbox, until Phase 6.
 - LinkedIn company pages (LinkedIn does not grant that access to individuals).

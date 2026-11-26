@@ -7,14 +7,16 @@
  * PUT /api/campaign-details/:id          body putCampaignDetailsBodySchema -> campaignDetailResponseSchema
  *                                          (422 channel_not_found, channel_not_routed, one_per_platform)
  * PUT /api/campaign-details/:id/active   body setCampaignActiveBodySchema -> campaignDetailResponseSchema
+ * PUT /api/campaign-details/:id/auto-submit body setAutoSubmitBodySchema -> campaignDetailResponseSchema
+ *                                          (ADR 0013; 422 not_submittable when the details do not allow it)
  *
  * Adding and removing a campaign stay POST and DELETE /api/campaigns. API keys may read (scope
  * `read`); only the signed-in browser changes details or the Active switch.
  */
 import { Hono, type Context } from 'hono';
-import { campaignDetailResponseSchema, listCampaignDetailsResponseSchema, putCampaignDetailsBodySchema, setCampaignActiveBodySchema } from '@cloudclipp/shared';
+import { campaignDetailResponseSchema, listCampaignDetailsResponseSchema, putCampaignDetailsBodySchema, setAutoSubmitBodySchema, setCampaignActiveBodySchema } from '@cloudclipp/shared';
 import { hasCampaignTools } from '../../auth/campaign-tools';
-import { getCampaignDetails, listCampaignDetails, saveCampaignDetails, setCampaignActive } from '../../campaign-details';
+import { getCampaignDetails, listCampaignDetails, saveCampaignDetails, setCampaignActive, setCampaignAutoSubmit } from '../../campaign-details';
 import { withWorkspaceOn } from '../../db/index';
 import { problems } from '../problem';
 import { parseJson, respond, uuidParam } from '../validate';
@@ -67,6 +69,22 @@ export function campaignDetailRoutes(deps: AppDeps): Hono<AppEnv> {
     if (!campaign) throw problems.notFound('Campaign');
     c.var.log.info({ campaign_id: id, active: body.active }, 'campaign active switch set');
     return respond(c, campaignDetailResponseSchema, { campaign });
+  });
+
+  r.put('/api/campaign-details/:id/auto-submit', async (c) => {
+    await requireCampaignTools(c, deps);
+    const id = uuidParam(c, 'id');
+    const body = await parseJson(c, setAutoSubmitBodySchema);
+    const workspaceId = c.var.workspaceId;
+    const res = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => setCampaignAutoSubmit(trx, workspaceId, id, body, deps.now()));
+    if (res === null) throw problems.notFound('Campaign');
+    if (res === 'not_submittable') {
+      throw problems.unprocessable('Its details must say marketplace "Content Rewards", give its Content Rewards campaign link and the gate "link submitted after posting", and list Instagram or YouTube as "Cloudy posts it".', {
+        code: 'not_submittable',
+      });
+    }
+    c.var.log.info({ campaign_id: id, on: body.on, dry_run: body.dryRun }, 'campaign submit automatically set');
+    return respond(c, campaignDetailResponseSchema, { campaign: res });
   });
 
   return r;

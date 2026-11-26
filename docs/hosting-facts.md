@@ -2,7 +2,7 @@
 
 Answers to the open questions in [PLAN.md](PLAN.md) §2, measured on the real plan with the test app in [`spike/`](../spike/README.md). Each answer carries the date it was measured. Update this file, not the plan, when a fact changes.
 
-**Status: first probe run 2026-11-12.** The test app is deployed at `cloudy.vernatix.com`. Most questions are answered. Still open: how late cron starts over a longer period (1), the cold-start delay (8), the 30-minute cron limit, SSH (9), mail sign-in (10) and Chrome (11, added 2026-11-17).
+**Status: first probe run 2026-11-12.** The test app is deployed at `cloudy.vernatix.com`. Most questions are answered. Still open: how late cron starts over a longer period (1), the cold-start delay (8), the 30-minute cron limit, SSH (9) and mail sign-in (10). Chrome (11, added 2026-11-17) was answered on 2026-11-26.
 
 ## Answers
 
@@ -18,7 +18,7 @@ Answers to the open questions in [PLAN.md](PLAN.md) §2, measured on the real pl
 | 8 | Cold-start delay; how long until an idle app is stopped | **Stopped after roughly 4.5 to 8 minutes without requests** (270 s, 431 s, 446 s, 481 s seen), with a SIGTERM the app can catch. Cold-start delay not measured yet: the app was already awake when the probe ran | 2026-11-12 |
 | 9 | Is SSH enabled on the plan? | Not known. The app's own user has no login shell (`/sbin/nologin`), which does not settle it. Check hPanel → Advanced → SSH Access | — |
 | 10 | Can Node send mail through a Hostinger mailbox? | Ports 465 and 587 on `smtp.hostinger.com` are open from the server. Sign-in not tested (no mailbox set) | 2026-11-12 |
-| 11 | Can a Chrome started from cron run here, how much memory does it use, and does contentrewards.com let it in? | **Not measured yet.** The test is `dist/browser-check.js`, run once from a temporary cron job ([browser-test.md](browser-test.md)). It decides whether Content Rewards submissions can run on Hostinger itself (option A) | — |
+| 11 | Can a Chrome started from cron run here, how much memory does it use, and does contentrewards.com let it in? | **Yes** (Phoenix server, one run of `dist/browser-check.js` from cron, [browser-test.md](browser-test.md)). Chrome 153 started in 1.4 s with the server's own libraries. contentrewards.com loaded in 19.3 s with no bot check. Chrome used at most 550 MB in one process, and the test program 148 MB. **Closing Chrome took over 20 s** and it had to be stopped by force. The account's memory limit is still not readable from inside: the shared machine shows 256 GB and 48 CPUs. Hostinger's support pages give the Business plan 3 GB of memory and 120 processes *and threads* for all its websites. Thread use was not measured. hPanel's resource usage showed **CPU at 100% during the run**, and no process or memory limit reached (owner). So Content Rewards submissions can run on Hostinger itself (option A) | 2026-11-26 |
 
 **Also measured (2026-11-12):**
 

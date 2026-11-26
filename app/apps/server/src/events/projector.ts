@@ -81,6 +81,29 @@ export function describeEvent(event: Pick<EventRow, 'type' | 'payload'>, ctx: { 
       if (left === 0) return { title: `${name}: no clips left to post`, body: 'Everything handed off has gone out. Make the next batch.', level: 'warning' };
       return { title: `${name}: ${left} clip${left === 1 ? '' : 's'} left to post`, body: 'Make the next batch now, so posting does not stop.', level: 'warning' };
     }
+    // Content Rewards submissions (submissions/, ADR 0013).
+    case 'submission.overdue': {
+      const name = str(p, 'campaignName') ?? 'A campaign';
+      return { title: `${name}: not submitted to Content Rewards yet`, body: `Submit it by hand while there is time: ${str(p, 'postUrl') ?? 'the post'} to ${str(p, 'campaignUrl') ?? 'its campaign'}`, level: 'warning' };
+    }
+    case 'submission.needs_you': {
+      const name = str(p, 'campaignName') ?? 'A campaign';
+      return { title: `${name}: a submission needs you`, body: str(p, 'reason') || 'Open Submissions to see why.', level: 'error' };
+    }
+    case 'submission.failed': {
+      const name = str(p, 'campaignName') ?? 'A campaign';
+      return { title: `${name}: Content Rewards did not take a clip`, body: str(p, 'reason') || 'Open Submissions to see why.', level: 'error' };
+    }
+    case 'submission.missed': {
+      const name = str(p, 'campaignName') ?? 'A campaign';
+      return { title: `${name}: a submission window was missed`, body: str(p, 'reason') || 'The post did not go in within its minutes.', level: 'error' };
+    }
+    case 'submission.signed_out':
+      return { title: 'Sign in to Content Rewards again', body: 'Content Rewards signed Cloudy out. Run `cloudy-push cr-session` on your PC; submissions wait until then.', level: 'error' };
+    case 'submission.session_ending': {
+      const ends = str(p, 'endsAt');
+      return { title: 'Your Content Rewards sign-in ends soon', body: `It ends ${ends ? `on ${ends.slice(0, 10)}` : 'in a few days'}. Run \`cloudy-push cr-session\` on your PC before then.`, level: 'warning' };
+    }
     default:
       return null;
   }

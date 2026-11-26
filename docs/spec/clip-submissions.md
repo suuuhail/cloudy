@@ -1,0 +1,136 @@
+# Clip submissions
+
+*Status: v2, 2026-11-26, proposed with [ADR 0013](../adr/0013-content-rewards-submissions-in-cloudy.md), which replaces ADR 0010 and this spec's v1 (a helper on the user's PC, never built). Written from first principles for Cloudy. The site's pages: [content-rewards-site.md](content-rewards-site.md).*
+
+## Purpose
+
+When a post of a Content Rewards campaign goes live, Cloudy submits its link to that campaign on contentrewards.com and checks that it went in, within the site's 30 minutes. Cloudy does it itself, from a cron job, with a Chrome of its own and the user's saved Content Rewards session.
+
+Nothing here changes what is published, when, or the state of a delivery. The engine never reads any of it.
+
+## Words
+
+| Word | Meaning |
+|---|---|
+| **Campaign link** | The campaign's page on Content Rewards, kept in the campaign's details (`details.submitUrl`, ADR 0012): `https://contentrewards.com/c/campaigns/<id>` |
+| **Submission** | One post's submission to its campaign (`clip_submission`). One per delivery, ever |
+| **Session** | The user's signed-in Content Rewards session (the site's cookies and stored data), made on the PC with `cloudy-push cr-session` and kept encrypted (`marketplace_session`) |
+| **Run** | One pass of the cron job `dist/submit-tick.js`, with one Chrome, submitting everything due |
+| **Site id** | Content Rewards' own id for a submission ("Copy Submission ID" in its Payout details) |
+
+## When a post becomes a submission
+
+A delivery becomes a submission when **all** of these hold:
+
+1. its state is `published`, its `verification` is `verified`, and its first part has a link (`part.permalink`);
+2. its channel is Instagram or YouTube, and its campaign's details set that platform to "Cloudy posts it";
+3. its piece's campaign is not removed (Active or Stopped alike: the Active switch is not read here, so posts of a Stopped campaign that still go out are submitted too; owner, 2026-11-26) and has details with marketplace "Content Rewards", a campaign link that is a Content Rewards campaign page, and the gate "link submitted after posting";
+4. the campaign's **Submit automatically** switch is on (`campaign.auto_submit_from` is set) and the delivery went live (`delivery.published_at`) at or after that moment;
+5. it has no submission yet (unique on workspace and delivery).
+
+Rule 4 keeps old posts from being sent when the switch is first turned on. **Submit now** on a post's page queues one by hand: it skips rule 4, not the others, and only while the post's deadline has not passed.
+
+A submission keeps a copy of what it needs (campaign link, platform, post link, live time, deadline), so later changes to the campaign do not change one already made. Submissions are made by the run (below), never by the engine.
+
+**Deadline** = live time + the campaign's "submission deadline in minutes" (`details.submitWithinMinutes`; 30 when not set, the site's own limit).
+
+## States
+
+| State | Meaning | Next |
+|---|---|---|
+| `waiting` | Due now, or at `next_try_at` | `working` |
+| `working` | A run holds it until `claimed_until` (5 minutes) | `sent`, `done`, `rehearsed`, `needs_you`, `failed`, `waiting` (a temporary problem) |
+| `sent` | The send button was pressed; the post is not yet seen on Submissions | `done` (seen), `waiting` (not seen after 10 minutes: check, never press again blind) |
+| `done` | Its link is on the Submissions page. The site id is kept when found | none |
+| `rehearsed` | Dry run: every step but the final press worked | none (a dry run is never sent) |
+| `needs_you` | A person is needed: signed out, a code, a captcha, a page Cloudy does not recognise, or the 15-minute mark passed without success | `waiting` by **Try again** (before the deadline) |
+| `failed` | The site refused the link, with its reason (for example "This clip is already in *another campaign*. A clip can only earn once.", or not from a linked account) | `waiting` by **Try again** (before the deadline) |
+| `missed` | The deadline passed before it was done | none |
+
+A `working` submission whose claim ran out, or a `sent` one not yet seen, goes back to `waiting`; its `attempts` count goes up, and the next try **checks first** (below). After 4 attempts it becomes `needs_you`.
+
+## A run
+
+The cron job `dist/submit-tick.js`, every minute:
+
+1. Takes the database lock `cloudy_submit_run` (none taken: another run is going; stop). Keeps its connection busy every few seconds.
+2. Makes the submissions that are due (rules above), and marks `missed` the ones past their deadline.
+3. Stops without starting Chrome when nothing is `waiting` and due, or when any delivery is `publishing` or any part has an attempt in flight (posting comes first; the next minute tries again).
+4. Per workspace with something due: opens its session. A workspace without a session, or with one the site signed out, gets its submissions `needs_you` ("Sign in to Content Rewards again: `cloudy-push cr-session`").
+5. Starts Chrome (pictures and video never loaded), and handles the due submissions oldest deadline first, one at a time, each claimed before its first step.
+6. After each submission saves the session the site renewed (encrypted again), and its end date.
+7. Stops after 4 minutes in all, whatever is left (the next minute goes on). Closes Chrome, and stops it by force after 5 seconds.
+
+## The steps of one submission
+
+From the owner's recording and the site map; things are found by their words (`src/submissions/content-rewards/`):
+
+1. **Check first.** Open Submissions. If a link there holds the post's id (Instagram code, YouTube video id): `done` (with the site id when its details show it). For a `sent` submission this is the only step until it is seen or 10 minutes pass.
+2. Open the campaign link. A sign-in page, a code, a captcha or a bot check: stop the run, `needs_you`.
+3. Press the campaign page's **Submit clip** (only when it is the one control with those words and no submit window is open).
+4. Paste the post link into **Clip link** ("Paste a link"). Never press Enter.
+5. Read the window. Its red reason, if any, decides:
+   - "already in *this* campaign": go to step 1 (done once seen);
+   - any other reason: `failed`, with the reason word for word.
+6. Tick the agreement box.
+7. If the window's own **Submit clip** is still greyed out: `failed` with the window's words.
+8. Dry run: close the window (Escape), `rehearsed`, keep the screenshot. Otherwise press **Submit clip** and mark `sent` at once (before anything else can fail).
+9. Close whatever the site shows next (Escape), then step 1. Seen: `done`.
+
+Every stop keeps a screenshot of the page (in the data folder, 14 days) and the page's words in the message.
+
+## Alerts (the bell)
+
+| When | Says |
+|---|---|
+| 15 minutes after going live, not `done` | "<campaign>: <post> is not submitted yet" with the post link and the campaign link, to submit by hand |
+| `needs_you` or `failed` | the reason |
+| `missed` | "<campaign>: <post> missed its submission deadline" |
+| The session is signed out | "Sign in to Content Rewards again" (once until a new session arrives) |
+| 3 days before the session's end date | "Your Content Rewards sign-in ends on <date>" |
+
+## The session
+
+- Sent from the PC (`cloudy-push cr-session`, key scope `submissions`, or the signed-in browser). Checked (site, shape) and kept encrypted with the vault, like channel tokens. Never returned by any endpoint, never logged.
+- Opened only inside a run, only for contentrewards.com.
+- Its **end date** is the latest end of the site's session cookie (`__Host-cr-session`), refreshed after every run.
+- Removing it (the Submissions page) stops submissions for that workspace; waiting ones become `needs_you` on the next run.
+
+## API
+
+Users with Campaign tools; 404 for anyone else, as for the Campaigns section.
+
+| Method and path | Who | Body | Result |
+|---|---|---|---|
+| `GET /api/clip-submissions` | browser; key `read` or `submissions` | | `{ items, session, lastRunAt }`: the latest 200, newest first. `session` is `{ savedAt, endsAt, signedOutAt, lastUsedAt } \| null`, never its cookies |
+| `POST /api/clip-submissions` | browser | `{ deliveryId }` | 201 `{ submission }`: Submit now; 409 `already_queued`; 422 with the rule that fails (`deadline_passed` among them) |
+| `POST /api/clip-submissions/:id/retry` | browser; key `submissions` | | `{ submission }`: a `needs_you` or `failed` one back to `waiting`; 422 `deadline_passed`, and 422 `not_submittable` for one whose send button Cloudy already pressed |
+| `GET /api/clip-submissions/:id/screenshot` | browser | | `image/png`: what Content Rewards showed at the last stop; 404 when there is none |
+| `PUT /api/campaign-details/:id/auto-submit` | browser | `{ on: boolean, dryRun: boolean }` | `{ campaign }`. Turning on sets `auto_submit_from` to now |
+| `PUT /api/marketplace-session` | browser; key `submissions` | `{ site: 'contentrewards.com', state }` | `{ session }` (dates only) |
+| `DELETE /api/marketplace-session` | browser | | 204 |
+
+A delivery in the API (list and detail) gains `submission: { state, siteId, message } | null`.
+
+## Screens
+
+- **Campaigns → a campaign:** "Submit automatically" and "Dry run" switches, shown only when its marketplace is Content Rewards with a campaign link and the gate "link submitted after posting".
+- **Submissions** (menu, after Campaigns): each submission with post, campaign, state, message and screenshot; **Try again**; the submission ID with a copy button; the last run; the saved sign-in with its end date (amber in its last 3 days) and **Remove**.
+- **Deliveries:** a submitted post shows its **site id**, with a copy button (one click copies it). The post's page shows its submission and **Submit now** while allowed.
+
+## Data
+
+- `clip_submission (workspace_id, id, delivery_id, campaign_id, platform, post_url, campaign_url, state, dry_run, attempts, message, screenshot, site_submission_id, live_at, deadline_at, next_try_at, claimed_until, sent_at, confirmed_at, alerted_at, finished_at, created_at, updated_at)`, unique `(workspace_id, delivery_id)`, composite foreign keys to the delivery and the campaign.
+- `marketplace_session (workspace_id, id, site, secret, ends_at, saved_at, last_used_at, signed_out_at, reminded_at)`, unique `(workspace_id, site)`; `secret` is vault-encrypted.
+- `campaign.auto_submit_from` (nullable time) and `campaign.auto_submit_dry_run` (boolean).
+- All are tenant tables: `workspace_id` on every row and in every query, and the workspace rules apply.
+
+## Tests
+
+- A post becomes a submission only when every rule holds; one per delivery when two runs race; switching on never picks up older posts; Submit now within the deadline only.
+- States move only as the table says; `sent` is never pressed again without the check; a claim that runs out returns with a higher attempt count; the fourth attempt ends `needs_you`; deadlines make `missed`.
+- A run starts no Chrome when nothing is due or a post is publishing; runs never overlap; the 4-minute limit.
+- The steps, against the local stand-in of the site (`test/helpers/content-rewards-standin.ts`): done when already on Submissions; the reasons; greyed-out send; dry run never presses; the send button pressed exactly once otherwise; sign-in page and bot check stop the run.
+- The session: never in an answer, a log or an error; encrypted at rest; signed-out and end-date alerts.
+- Keys: `submissions` and `read` can do only what the table says; another workspace's submissions are never seen.
+- Nothing in the engine changes.

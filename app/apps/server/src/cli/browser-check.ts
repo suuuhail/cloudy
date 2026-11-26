@@ -25,7 +25,8 @@ import { chromeSourceFrom, chromeVersion, connectChrome, isMissingLibrary, isNot
 import { isMainModule } from './is-main';
 
 /** Under the data folder: where the bundled Chrome is unpacked, and what the check leaves behind. */
-const CHROME_FOLDER = 'browser';
+/** The bundled Chrome's folder inside the data folder (also used by the submit job, cron/submitter.ts). */
+export const CHROME_FOLDER = 'browser';
 const REPORT_FILE = 'browser-check.json';
 const PICTURE_FILE = 'browser-check-contentrewards.png';
 
@@ -201,7 +202,8 @@ function startSampling(exe: string | null): { stop(): MemoryPeaks } {
 }
 
 /** Stops whatever Chrome left running. Returns how many it stopped. */
-function stopLeftovers(exe: string | null): number {
+/** Stops every process started from `exe` that is still running (Linux). Returns how many. */
+export function stopLeftovers(exe: string | null): number {
   const left = exe ? chromeProcesses(exe) : null;
   if (!left) return 0;
   for (const pid of left.pids) {

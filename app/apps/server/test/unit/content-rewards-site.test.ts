@@ -1,0 +1,78 @@
+/**
+ * Content Rewards' addresses and words (src/submissions/content-rewards/site.ts): the pure parts.
+ * The pages themselves are tried in content-rewards-steps.test.ts, on a stand-in served locally.
+ */
+import { describe, expect, it } from 'vitest';
+import { campaignIdFromUrl, campaignUrl, linkForms, looksSignedOut, postFromLink, scrubHtml, WORDS } from '../../src/submissions/content-rewards/site';
+
+const ID = '40046522-56d9-45ad-9198-faea8eca90c6';
+
+describe('campaign links', () => {
+  it('takes only https campaign pages on contentrewards.com', () => {
+    expect(campaignIdFromUrl(`https://contentrewards.com/c/campaigns/${ID}`)).toBe(ID);
+    expect(campaignIdFromUrl(` https://www.contentrewards.com/c/campaigns/${ID.toUpperCase()}/ `)).toBe(ID);
+    expect(campaignIdFromUrl(`http://contentrewards.com/c/campaigns/${ID}`)).toBeNull();
+    expect(campaignIdFromUrl(`https://contentrewards.com.evil.example/c/campaigns/${ID}`)).toBeNull();
+    expect(campaignIdFromUrl(`https://contentrewards.com/c/campaigns/${ID}/submit`)).toBeNull();
+    expect(campaignIdFromUrl('https://contentrewards.com/c/campaigns/not-an-id')).toBeNull();
+    expect(campaignIdFromUrl('not a link')).toBeNull();
+    expect(campaignUrl(ID)).toBe(`https://contentrewards.com/c/campaigns/${ID}`);
+  });
+});
+
+describe('post links', () => {
+  it('reads the platform and the post id of Instagram, YouTube and TikTok links', () => {
+    expect(postFromLink('https://www.instagram.com/reel/DRabc123_-x/')).toEqual({ platform: 'instagram', id: 'DRabc123_-x' });
+    expect(postFromLink('https://instagram.com/p/DRabc123/?igsh=xyz')).toEqual({ platform: 'instagram', id: 'DRabc123' });
+    expect(postFromLink('https://www.instagram.com/gigaholics/reel/DRabc123/')).toEqual({ platform: 'instagram', id: 'DRabc123' });
+    expect(postFromLink('https://youtu.be/dQw4w9WgXcQ')).toEqual({ platform: 'youtube', id: 'dQw4w9WgXcQ' });
+    expect(postFromLink('https://www.youtube.com/shorts/dQw4w9WgXcQ')).toEqual({ platform: 'youtube', id: 'dQw4w9WgXcQ' });
+    expect(postFromLink('https://m.youtube.com/watch?v=dQw4w9WgXcQ&t=3')).toEqual({ platform: 'youtube', id: 'dQw4w9WgXcQ' });
+    expect(postFromLink('https://www.tiktok.com/@someone/video/7312345678901234567')).toEqual({ platform: 'tiktok', id: '7312345678901234567' });
+  });
+
+  it('refuses links that are not one post', () => {
+    expect(postFromLink('https://www.instagram.com/gigaholics/')).toBeNull();
+    expect(postFromLink('https://www.youtube.com/@gigaholics')).toBeNull();
+    expect(postFromLink('https://youtu.be/short')).toBeNull();
+    expect(postFromLink('https://example.com/reel/DRabc123/')).toBeNull();
+    expect(postFromLink('ftp://youtu.be/dQw4w9WgXcQ')).toBeNull();
+  });
+
+  it('tries both forms of a YouTube link, and other links as given', () => {
+    expect(linkForms('https://youtu.be/dQw4w9WgXcQ')).toEqual(['https://youtu.be/dQw4w9WgXcQ', 'https://www.youtube.com/shorts/dQw4w9WgXcQ']);
+    expect(linkForms('https://www.youtube.com/shorts/dQw4w9WgXcQ')).toEqual(['https://www.youtube.com/shorts/dQw4w9WgXcQ', 'https://youtu.be/dQw4w9WgXcQ']);
+    expect(linkForms(' https://www.instagram.com/reel/DRabc123/ ')).toEqual(['https://www.instagram.com/reel/DRabc123/']);
+  });
+});
+
+describe('what a page shows', () => {
+  it('knows a sign-in page by its password field, its address, or an e-mail field with sign-in words', () => {
+    expect(looksSignedOut('https://contentrewards.com/c/campaigns', { password: true, email: false }, '')).toBe(true);
+    expect(looksSignedOut('https://contentrewards.com/login?next=/c/campaigns', { password: false, email: false }, '')).toBe(true);
+    expect(looksSignedOut('https://contentrewards.com/sign-in', { password: false, email: false }, '')).toBe(true);
+    expect(looksSignedOut('https://contentrewards.com/c/campaigns', { password: false, email: true }, 'Log in to Content Rewards\nEmail')).toBe(true);
+    expect(looksSignedOut('https://contentrewards.com/c/campaigns', { password: false, email: false }, 'Your campaigns\nSign in with Google')).toBe(false);
+    expect(looksSignedOut('https://contentrewards.com/c/submissions', { password: false, email: false }, 'Your submissions')).toBe(false);
+  });
+
+  it('matches the words of the recording', () => {
+    expect(WORDS.submitClip.test('Submit clip')).toBe(true);
+    expect(WORDS.submitClip.test('Submit clips now')).toBe(false);
+    expect(WORDS.agreement.test("I've read the requirements and accept that non-compliant clips may be auto-rejected.")).toBe(true);
+    expect(WORDS.agreement.test('I’ve read the requirements')).toBe(true);
+    expect(WORDS.checkRecent.test('Posted within the last 30 minutes')).toBe(true);
+    expect(WORDS.cantSubmit.test("42 posts can't be submitted ›")).toBe(true);
+    expect(WORDS.cantSubmit.test('1 post can’t be submitted')).toBe(true);
+  });
+
+  it('keeps a page\'s structure and drops its scripts, styles, inline pictures and field values', () => {
+    const html = '<div class="x"><script>window.__DATA__={"token":"secret"}</script><style>.a{}</style><img src="data:image/png;base64,AAAA"><input value="https://youtu.be/x" placeholder="Paste a link"><svg><path d="M0"/></svg></div>';
+    const out = scrubHtml(html);
+    expect(out).not.toContain('secret');
+    expect(out).not.toContain('base64');
+    expect(out).not.toContain('youtu.be');
+    expect(out).toContain('placeholder="Paste a link"');
+    expect(out).toContain('<div class="x">');
+  });
+});

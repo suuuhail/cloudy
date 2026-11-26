@@ -92,6 +92,16 @@ describe('a campaign profile in Cloudy', () => {
     assert.ok(bad.problems.some((m) => /hashtagCount/.test(m)));
   });
 
+  it('lets one @handle name the same account on Instagram and YouTube', () => {
+    const both: ChannelLike[] = [
+      { id: IG1, connectorId: 'instagram', displayName: 'Same', handle: 'samename' },
+      { id: YT1, connectorId: 'youtube', displayName: 'Same', handle: '@samename' },
+    ];
+    assert.deepEqual(resolveChannels(loadProfile(folder(post({ channels: ['@samename'] }))).post, both), { ids: [IG1, YT1], problems: [] });
+    // Only the platforms Cloudy posts: with YouTube by hand, just the Instagram one.
+    assert.deepEqual(resolveChannels(loadProfile(folder(post({ route: { instagram: 'cloudy', youtube: 'manual' }, channels: ['@samename'] }))).post, both).ids, [IG1]);
+  });
+
   it('refuses a profile that is not layout 2', () => {
     assert.throws(() => loadProfile(folder({ schema: 1 })), /not layout 2/);
   });

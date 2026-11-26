@@ -1,24 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
-import {
-  CalendarDays,
-  FlaskConical,
-  Globe,
-  Images,
-  Keyboard,
-  LayoutDashboard,
-  ListChecks,
-  LogOut,
-  Megaphone,
-  PanelLeftClose,
-  PanelLeftOpen,
-  RadioTower,
-  Rocket,
-  Settings,
-  SquarePen,
-  Users,
-  type LucideIcon,
-} from 'lucide-react';
+import { CalendarDays, FlaskConical, Globe, Images, Keyboard, LayoutDashboard, ListChecks, LogOut, Megaphone, PanelLeftClose, PanelLeftOpen, RadioTower, Rocket, Send, Settings, SquarePen, Users, type LucideIcon } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Logo } from '../../components/Brand';
 import { Avatar, buttonClass, Chip, Dialog, IconButton, Kbd, Popover, useToast } from '../../components/ui';
@@ -30,7 +12,7 @@ import { zoneAbbrev } from '../../lib/time';
 import { clearStoredDrafts } from '../compose/draft';
 import { NotificationsBell } from './Notifications';
 
-type NavTo = '/' | '/compose' | '/calendar' | '/deliveries' | '/channels' | '/media' | '/campaigns' | '/settings' | '/users' | '/sandbox';
+type NavTo = '/' | '/compose' | '/calendar' | '/deliveries' | '/channels' | '/media' | '/campaigns' | '/submissions' | '/settings' | '/users' | '/sandbox';
 
 interface NavItem {
   to: NavTo;
@@ -51,6 +33,8 @@ const NAV: readonly NavItem[] = [
 const SANDBOX_NAV: NavItem = { to: '/sandbox', label: 'Sandbox feed', icon: FlaskConical };
 /** The Campaigns section (ADR 0012): only for users with Campaign tools. Sits before Settings. */
 const CAMPAIGNS_NAV: NavItem = { to: '/campaigns', label: 'Campaigns', icon: Megaphone };
+/** Content Rewards submissions (ADR 0013): with Campaign tools, after Campaigns. */
+const SUBMISSIONS_NAV: NavItem = { to: '/submissions', label: 'Submissions', icon: Send };
 /** The owner's Users page (ADR 0009); nobody else sees it. */
 const USERS_NAV: NavItem = { to: '/users', label: 'Users', icon: Users };
 
@@ -241,7 +225,7 @@ function ShortcutSheet({ open, onClose }: { open: boolean; onClose: () => void }
 export function AppShell() {
   const sandbox = useSandboxEnabled();
   const { isOwner, campaignTools } = useMe();
-  const main = campaignTools ? [...NAV.slice(0, -1), CAMPAIGNS_NAV, ...NAV.slice(-1)] : NAV;
+  const main = campaignTools ? [...NAV.slice(0, -1), CAMPAIGNS_NAV, SUBMISSIONS_NAV, ...NAV.slice(-1)] : NAV;
   const items = [...main, ...(isOwner ? [USERS_NAV] : []), ...(sandbox ? [SANDBOX_NAV] : [])];
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [help, setHelp] = useState(false);

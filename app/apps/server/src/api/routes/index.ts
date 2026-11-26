@@ -17,6 +17,7 @@
  * | users.ts            | invited users (ADR 0009), the owner only |
  * | password-reset.ts   | invited users (ADR 0009), public |
  * | api-keys.ts         | API keys (ADR 0011), the signed-in browser only |
+ * | clip-submissions.ts | Content Rewards submissions (ADR 0013), Campaign tools only |
  */
 import type { Hono } from 'hono';
 import type { AppDeps, AppEnv } from '../types';
@@ -25,6 +26,7 @@ import { appCredentialRoutes } from './app-credentials';
 import { campaignRoutes } from './campaigns';
 import { campaignDetailRoutes } from './campaign-details';
 import { channelRoutes } from './channels';
+import { clipSubmissionRoutes } from './clip-submissions';
 import { connectRoutes } from './connect';
 import { deliveryRoutes } from './deliveries';
 import { meRoutes } from './me';
@@ -48,6 +50,7 @@ export function mountRoutes(app: Hono<AppEnv>, deps: AppDeps): void {
   app.route('/', notificationRoutes(deps));
   app.route('/', campaignRoutes(deps));
   app.route('/', campaignDetailRoutes(deps));
+  app.route('/', clipSubmissionRoutes(deps));
   app.route('/', userRoutes(deps));
   app.route('/', passwordResetRoutes(deps));
   app.route('/', apiKeyRoutes(deps));

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { emptyCampaignDetails, type CampaignDetails } from '../../app/packages/shared/src/index';
 import { loadBatch, postingRulesSchema, timingFor } from '../src/files';
-import { campaignFindings, clipFindings, duplicateTitleFindings, hasPhrase } from '../src/rules';
+import { campaignFindings, clipFindings, duplicateTitleFindings, hasPhrase, instagramText } from '../src/rules';
 
 function details(over: Partial<CampaignDetails> = {}): CampaignDetails {
   return {
@@ -51,7 +51,24 @@ describe('clip rules', () => {
 
   it('need a title only when YouTube is posted by Cloudy', () => {
     assert.ok(codes(clipFindings(details(), { id: '01', title: null, caption: good })).includes('error: A YouTube title is needed'));
-    assert.deepEqual(clipFindings(details({ platforms: { instagram: 'cloudy' } }), { id: '01', title: null, caption: good }), []);
+    assert.deepEqual(codes(clipFindings(details({ platforms: { instagram: 'cloudy' } }), { id: '01', title: null, caption: good })), ['warn: No title: the Instagram caption starts straight with the description']);
+  });
+
+  it('put the title, an empty line, then the caption on Instagram', () => {
+    assert.equal(instagramText({ title: ' he really said that 💀 ', caption: ' The caption.\n#Brand ' }), 'he really said that 💀\n\nThe caption.\n#Brand');
+    assert.equal(instagramText({ title: null, caption: 'Only the caption' }), 'Only the caption');
+  });
+
+  it('allow 💀 and 😭 in the title even when the caption takes no emoji', () => {
+    const d = details({ caption: { parts: ['hook', 'hashtags'], maxChars: 300, emoji: 'none', style: '' }, requiredLines: [] });
+    assert.deepEqual(codes(clipFindings(d, { id: '01', title: 'bro did NOT see that coming 😭💀', caption: 'Plain caption.\n@brand @b\n#Brand #clips' })), []);
+    assert.ok(codes(clipFindings(d, { id: '01', title: 'ok', caption: 'Plain caption 😭\n@brand @b\n#Brand #clips' })).includes('error: Emoji are not allowed in the caption'));
+  });
+
+  it("count the title line against Instagram's own limit, not the campaign's caption limit", () => {
+    const d = details({ platforms: { instagram: 'cloudy' }, caption: { parts: ['hook'], maxChars: 2200, emoji: 'some', style: '' }, requiredLines: [], requiredMentions: [], requiredHashtags: [], hashtagCount: [0, 5] });
+    const out = codes(clipFindings(d, { id: '01', title: 'x'.repeat(50), caption: 'y'.repeat(2190) }));
+    assert.ok(out.some((m) => m.startsWith('error: The Instagram caption (title, empty line, caption) has 2242 characters')));
   });
 
   it('refuse an empty caption, a missing disclosure and repeated titles', () => {

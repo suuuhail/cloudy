@@ -1,0 +1,367 @@
+/**
+ * Content Rewards submissions (ADR 0013, docs/spec/clip-submissions.md), in the database and
+ * through the HTTP app, without a browser (the runs are in submit-run.test.ts):
+ *
+ * - who may use it (Campaign tools; keys by scope), and the "Submit automatically" switch;
+ * - which live posts become submissions, one per post ever, and the missed ones;
+ * - the states: claims, the sent mark, the attempt limit, the 15-minute alert, Try again;
+ * - the Content Rewards session: kept sealed, never answered back, removed;
+ * - each delivery carries its submission, with Content Rewards' own id.
+ */
+import { randomUUID } from 'node:crypto';
+import { emptyCampaignDetails, type CampaignDetailResponse, type CampaignDetails, type CreateApiKeyResponse, type DeliveryState, type ListClipSubmissionsResponse, type ListDeliveriesResponse } from '@cloudclipp/shared';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { withWorkspaceOn } from '../../src/db/index';
+import { openSession } from '../../src/submissions/session';
+import { claimNext, endTry, makeSubmissions, markSent, tend } from '../../src/submissions/store';
+import { useTestDatabase } from '../helpers/db';
+import { createTestApp, jsonInit, signUp, type TestApp } from '../helpers/fixtures';
+import { makeInvite, meOf, problemCode } from '../helpers/users';
+
+const tdb = useTestDatabase();
+let ta: TestApp;
+let owner = '';
+let ws = '';
+let friend = '';
+let ig = '';
+let yt = '';
+const CR = 'https://contentrewards.com/c/campaigns/cc01471a-0dd5-471d-95b7-90955b037974';
+const MIN = 60_000;
+
+const send = (cookie: string, method: string, path: string, body?: unknown): Promise<Response> => Promise.resolve(ta.app.request(path, jsonInit(ta.deps, method, body, cookie)));
+const program = (key: string, method: string, path: string, body?: unknown): Promise<Response> =>
+  Promise.resolve(
+    ta.app.request(path, {
+      method,
+      headers: { authorization: `Bearer ${key}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    }),
+  );
+
+async function addChannel(workspaceId: string, connectorId: 'instagram' | 'youtube', displayName: string): Promise<string> {
+  const id = randomUUID();
+  await tdb().dbs.owner.insertInto('channel').values({ id, workspace_id: workspaceId, connector_id: connectorId, external_id: `ext-${id}`, display_name: displayName, handle: displayName.toLowerCase().replace(/\s+/g, '') }).execute();
+  return id;
+}
+
+function details(over: Partial<CampaignDetails> = {}): CampaignDetails {
+  return {
+    ...emptyCampaignDetails(),
+    marketplace: 'Content Rewards',
+    submitUrl: CR,
+    gate: 'submit-after-post',
+    submitWithinMinutes: 30,
+    platforms: { instagram: 'cloudy', youtube: 'manual' },
+    channelIds: [ig],
+    ...over,
+  };
+}
+
+async function campaign(name: string, d: CampaignDetails | null = details()): Promise<string> {
+  const res = await send(owner, 'POST', '/api/campaigns', { name });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const id = ((await res.json()) as { campaign: { id: string } }).campaign.id;
+  if (d) {
+    const put = await send(owner, 'PUT', `/api/campaign-details/${id}`, { details: d });
+    expect(put.status, await put.clone().text()).toBe(200);
+  }
+  return id;
+}
+
+async function switchOn(id: string, on = true, dryRun = false): Promise<CampaignDetailResponse['campaign']> {
+  const res = await send(owner, 'PUT', `/api/campaign-details/${id}/auto-submit`, { on, dryRun });
+  expect(res.status, await res.clone().text()).toBe(200);
+  return ((await res.json()) as CampaignDetailResponse).campaign;
+}
+
+let postNo = 0;
+/** A post on one channel: its piece (with the campaign), delivery and root part. */
+async function post(campaignId: string | null, channelId: string, opts: { state?: DeliveryState; verified?: boolean; liveAt?: Date; link?: string | null } = {}): Promise<string> {
+  const db = tdb().dbs.owner;
+  postNo++;
+  const liveAt = opts.liveAt ?? new Date();
+  const piece = await db.insertInto('piece').values({ workspace_id: ws, base_text: 'clip', campaign_id: campaignId }).returning('id').executeTakeFirstOrThrow();
+  const d = await db
+    .insertInto('delivery')
+    .values({
+      workspace_id: ws,
+      piece_id: piece.id,
+      channel_id: channelId,
+      occurrence_at: liveAt,
+      prepare_at: liveAt,
+      due_at: liveAt,
+      state: opts.state ?? 'published',
+      verification: opts.verified === false ? 'pending' : 'verified',
+      published_at: (opts.state ?? 'published') === 'published' ? liveAt : null,
+    })
+    .returning('id')
+    .executeTakeFirstOrThrow();
+  const link = opts.link === undefined ? (channelId === yt ? `https://youtu.be/Vid${String(postNo).padStart(8, '0')}` : `https://www.instagram.com/reel/Reel${String(postNo).padStart(7, '0')}/`) : opts.link;
+  await db.insertInto('part').values({ workspace_id: ws, delivery_id: d.id, seq: 1, kind: 'root', permalink: link }).execute();
+  return d.id;
+}
+
+const make = (now = new Date()) => withWorkspaceOn(tdb().dbs.worker, ws, (trx) => makeSubmissions(trx, ws, now));
+const submissionOf = (deliveryId: string) => tdb().dbs.owner.selectFrom('clip_submission').selectAll().where('delivery_id', '=', deliveryId).executeTakeFirst();
+const eventsOf = (type: string, subjectId: string) => tdb().dbs.owner.selectFrom('event').select(['type', 'payload']).where('type', '=', type).where('subject_id', '=', subjectId).execute();
+
+async function key(scopes: string[]): Promise<string> {
+  const res = await send(owner, 'POST', '/api/api-keys', { name: `k-${scopes.join('-')}-${randomUUID().slice(0, 4)}`, scopes, expiresInDays: null });
+  expect(res.status, await res.clone().text()).toBe(201);
+  return ((await res.json()) as CreateApiKeyResponse).secret;
+}
+
+const SESSION = {
+  site: 'contentrewards.com',
+  state: {
+    cookies: [
+      { name: '__Host-cr-session', value: 'SECRET-COOKIE-VALUE', domain: 'contentrewards.com', path: '/', expires: Date.UTC(2026, 11, 26, 8, 20, 21) / 1000, httpOnly: true, secure: true, sameSite: 'Lax' },
+      { name: '__Host-cr-access-token', value: 'SECRET-ACCESS-VALUE', domain: 'contentrewards.com', path: '/', expires: Date.UTC(2026, 10, 27) / 1000, httpOnly: true, secure: true, sameSite: 'Lax' },
+    ],
+    origins: [{ origin: 'https://contentrewards.com', localStorage: [{ name: 'auth', value: 'SECRET-STORED-VALUE' }] }],
+  },
+};
+
+beforeAll(async () => {
+  ta = createTestApp(tdb());
+  owner = await signUp(ta, { email: 'owner-submit@example.com', name: 'Owner' });
+  ws = (await meOf(ta, owner)).workspace.id;
+  ig = await addChannel(ws, 'instagram', 'Brand IG');
+  yt = await addChannel(ws, 'youtube', 'Brand YT');
+  const inv = await makeInvite(ta, owner, 'submit');
+  friend = await signUp(ta, { email: 'friend-submit@example.com', name: 'Friend', invite: inv.code });
+});
+
+describe('who may use it', () => {
+  it('only users with Campaign tools: anyone else gets 404', async () => {
+    expect((await send(friend, 'GET', '/api/clip-submissions')).status).toBe(404);
+    expect((await send(friend, 'PUT', '/api/marketplace-session', SESSION)).status).toBe(404);
+    const res = await send(owner, 'GET', '/api/clip-submissions');
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as ListClipSubmissionsResponse).session).toBeNull();
+  });
+
+  it('keys: read lists, submissions sends the session; neither switches a campaign on', async () => {
+    const reader = await key(['read']);
+    expect((await program(reader, 'GET', '/api/clip-submissions')).status).toBe(200);
+    const refused = await program(reader, 'PUT', '/api/marketplace-session', SESSION);
+    expect(refused.status).toBe(403);
+    expect(await problemCode(refused)).toBe('key_scope');
+    const sender = await key(['read', 'submissions']);
+    const id = await campaign('Key Campaign');
+    const sw = await program(sender, 'PUT', `/api/campaign-details/${id}/auto-submit`, { on: true, dryRun: false });
+    expect(sw.status).toBe(403);
+    expect(await problemCode(sw)).toBe('key_not_allowed');
+  });
+});
+
+describe('the Content Rewards session', () => {
+  it('is kept sealed, answered with its dates only, and opens for the submit job', async () => {
+    const sender = await key(['submissions']);
+    const res = await program(sender, 'PUT', '/api/marketplace-session', SESSION);
+    expect(res.status, await res.clone().text()).toBe(200);
+    const text = await res.text();
+    expect(text).not.toMatch(/SECRET-/);
+    expect(JSON.parse(text)).toEqual({ session: expect.objectContaining({ site: 'contentrewards.com', endsAt: '2026-12-26T08:20:21.000Z', signedOutAt: null }) });
+
+    const row = await tdb().dbs.owner.selectFrom('marketplace_session').selectAll().where('workspace_id', '=', ws).executeTakeFirstOrThrow();
+    expect(Buffer.from(row.ciphertext).toString('latin1')).not.toMatch(/SECRET-/);
+    const opened = await withWorkspaceOn(tdb().dbs.worker, ws, (trx) => openSession(trx, ta.deps.vault, ws));
+    expect(opened?.state.cookies[0]?.value).toBe('SECRET-COOKIE-VALUE');
+
+    const list = await send(owner, 'GET', '/api/clip-submissions');
+    const body = await list.text();
+    expect(body).not.toMatch(/SECRET-/);
+    expect((JSON.parse(body) as ListClipSubmissionsResponse).session?.endsAt).toBe('2026-12-26T08:20:21.000Z');
+  });
+
+  it('is refused when it is not a browser session, and removed on request', async () => {
+    expect((await send(owner, 'PUT', '/api/marketplace-session', { site: 'contentrewards.com', state: { cookies: 'nope' } })).status).toBe(400);
+    expect((await send(owner, 'PUT', '/api/marketplace-session', { ...SESSION, site: 'example.com' })).status).toBe(400);
+    expect((await send(owner, 'DELETE', '/api/marketplace-session')).status).toBe(204);
+    expect(((await (await send(owner, 'GET', '/api/clip-submissions')).json()) as ListClipSubmissionsResponse).session).toBeNull();
+    expect((await send(owner, 'PUT', '/api/marketplace-session', SESSION)).status).toBe(200);
+  });
+});
+
+describe('"Submit automatically"', () => {
+  it('is refused until the details allow it, then records when it was switched on', async () => {
+    const bare = await campaign('Bare Campaign', null);
+    const res = await send(owner, 'PUT', `/api/campaign-details/${bare}/auto-submit`, { on: true, dryRun: false });
+    expect(res.status).toBe(422);
+    expect(await problemCode(res)).toBe('not_submittable');
+    const other = await campaign('Other Market', details({ marketplace: 'Another Market' }));
+    expect((await send(owner, 'PUT', `/api/campaign-details/${other}/auto-submit`, { on: true, dryRun: false })).status).toBe(422);
+
+    const id = await campaign('Switch Campaign');
+    const before = await send(owner, 'GET', `/api/campaign-details/${id}`);
+    expect(((await before.json()) as CampaignDetailResponse).campaign.autoSubmit).toEqual({ on: false, since: null, dryRun: false, possible: true });
+    const on = await switchOn(id, true, true);
+    expect(on.autoSubmit).toMatchObject({ on: true, dryRun: true, possible: true });
+    expect(on.autoSubmit.since).not.toBeNull();
+    const again = await switchOn(id, true, false);
+    expect(again.autoSubmit.since).toBe(on.autoSubmit.since);
+    expect((await switchOn(id, false)).autoSubmit).toMatchObject({ on: false, since: null });
+  });
+});
+
+describe('which posts become submissions', () => {
+  it('live, verified, linked posts on a platform Cloudy posts, live after the switch: one each, ever', async () => {
+    const id = await campaign('Rules Campaign');
+    const old = await post(id, ig, { liveAt: new Date(Date.now() - 10 * MIN) });
+    await switchOn(id);
+    const good = await post(id, ig);
+    const draft = await post(id, ig, { state: 'scheduled' });
+    const unverified = await post(id, ig, { verified: false });
+    const noLink = await post(id, ig, { link: null });
+    const notRouted = await post(id, yt);
+    const noCampaign = await post(null, ig);
+    expect(await make()).toBe(1);
+    expect(await make()).toBe(0);
+    const made = await submissionOf(good);
+    expect(made).toMatchObject({ state: 'waiting', platform: 'instagram', campaign_url: CR, dry_run: false, attempts: 0 });
+    expect(made?.deadline_at.getTime()).toBe((made?.live_at.getTime() ?? 0) + 30 * MIN);
+    for (const d of [old, draft, unverified, noLink, notRouted, noCampaign]) expect(await submissionOf(d)).toBeUndefined();
+  });
+
+  it('a post first seen after its window closed is recorded as missed, with one alert', async () => {
+    const id = await campaign('Late Campaign');
+    await tdb().dbs.owner.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 120 * MIN) }).where('id', '=', id).execute();
+    const late = await post(id, ig, { liveAt: new Date(Date.now() - 60 * MIN) });
+    await make();
+    expect(await submissionOf(late)).toMatchObject({ state: 'missed' });
+    expect(await eventsOf('submission.missed', late)).toHaveLength(1);
+  });
+
+  it('a dry-run campaign makes dry-run submissions that never alert', async () => {
+    const id = await campaign('Dry Campaign');
+    await switchOn(id, true, true);
+    const d = await post(id, ig, { liveAt: new Date(Date.now() - 20 * MIN) });
+    await tdb().dbs.owner.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 30 * MIN) }).where('id', '=', id).execute();
+    await make();
+    expect(await submissionOf(d)).toMatchObject({ dry_run: true, state: 'waiting' });
+    await withWorkspaceOn(tdb().dbs.worker, ws, (trx) => tend(trx, ws, new Date()));
+    expect(await eventsOf('submission.overdue', d)).toHaveLength(0);
+  });
+
+  it('a Stopped campaign still has its posts that go out submitted (owner, 2026-11-26)', async () => {
+    const id = await campaign('Stopped Campaign');
+    await switchOn(id);
+    const stop = await send(owner, 'PUT', `/api/campaign-details/${id}/active`, { active: false });
+    expect(stop.status, await stop.clone().text()).toBe(200);
+    expect(((await stop.json()) as CampaignDetailResponse).campaign.active).toBe(false);
+    const d = await post(id, ig);
+    expect(await make()).toBe(1);
+    expect(await submissionOf(d)).toMatchObject({ state: 'waiting', campaign_url: CR });
+  });
+});
+
+describe('states', () => {
+  it('claims, the sent mark, never pressing a sent one again, and the attempt limit', async () => {
+    const id = await campaign('State Campaign');
+    await switchOn(id);
+    const d = await post(id, ig);
+    await make();
+    const s = await submissionOf(d);
+    if (!s) throw new Error('no submission');
+    const now = new Date(Date.now() + 1000);
+    const w = tdb().dbs.worker;
+
+    const claimed = await withWorkspaceOn(w, ws, async (trx) => {
+      let c = await claimNext(trx, ws, now);
+      while (c && c.id !== s.id) {
+        await endTry(trx, ws, c.id, { state: 'needs_you', message: 'not this test' }, now);
+        c = await claimNext(trx, ws, now);
+      }
+      return c;
+    });
+    expect(claimed).toMatchObject({ id: s.id, state: 'working', attempts: 1 });
+    await withWorkspaceOn(w, ws, (trx) => markSent(trx, ws, s.id, now));
+    await expect(withWorkspaceOn(w, ws, (trx) => markSent(trx, ws, s.id, now))).rejects.toThrow(/not held/);
+    await expect(withWorkspaceOn(w, ws, (trx) => endTry(trx, ws, s.id, { state: 'failed', message: 'x' }, now))).rejects.toThrow(/may not go from sent to failed/);
+    // A sent one is claimed only to be checked: it stays sent.
+    await withWorkspaceOn(w, ws, (trx) => endTry(trx, ws, s.id, { state: 'sent', nextTryAt: now }, now));
+    const again = await withWorkspaceOn(w, ws, (trx) => claimNext(trx, ws, now));
+    expect(again).toMatchObject({ id: s.id, state: 'sent', attempts: 1 });
+    await withWorkspaceOn(w, ws, (trx) => endTry(trx, ws, s.id, { state: 'done', siteSubmissionId: 'bd5d069d-538d-4fc8-836f-2f778153ee93' }, now));
+    expect(await submissionOf(d)).toMatchObject({ state: 'done', site_submission_id: 'bd5d069d-538d-4fc8-836f-2f778153ee93' });
+
+    // A post that keeps failing waits for a person after the fourth try.
+    const d2 = await post(id, ig);
+    await make();
+    const s2 = await submissionOf(d2);
+    if (!s2) throw new Error('no submission');
+    await tdb().dbs.owner.updateTable('clip_submission').set({ attempts: 4, state: 'working' }).where('id', '=', s2.id).execute();
+    await withWorkspaceOn(w, ws, (trx) => endTry(trx, ws, s2.id, { state: 'waiting', message: 'Chrome broke' }, now));
+    expect(await submissionOf(d2)).toMatchObject({ state: 'needs_you' });
+    expect(await eventsOf('submission.needs_you', d2)).toHaveLength(1);
+  });
+
+  it('tending: a waiting one past its window is missed, a lapsed claim waits again, and the 15-minute alert comes once', async () => {
+    const id = await campaign('Tend Campaign');
+    await tdb().dbs.owner.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 60 * MIN) }).where('id', '=', id).execute();
+    const overdue = await post(id, ig, { liveAt: new Date(Date.now() - 20 * MIN) });
+    const lapsed = await post(id, ig, { liveAt: new Date(Date.now() - 2 * MIN) });
+    await make();
+    await tdb().dbs.owner.updateTable('clip_submission').set({ state: 'working', claimed_until: new Date(Date.now() - MIN) }).where('delivery_id', '=', lapsed).execute();
+    const w = tdb().dbs.worker;
+    await withWorkspaceOn(w, ws, (trx) => tend(trx, ws, new Date()));
+    await withWorkspaceOn(w, ws, (trx) => tend(trx, ws, new Date()));
+    expect(await eventsOf('submission.overdue', overdue)).toHaveLength(1);
+    expect((await eventsOf('submission.overdue', overdue))[0]?.payload).toMatchObject({ campaignName: 'Tend Campaign', campaignUrl: CR });
+    expect(await submissionOf(lapsed)).toMatchObject({ state: 'waiting', claimed_until: null });
+    await withWorkspaceOn(w, ws, (trx) => tend(trx, ws, new Date(Date.now() + 15 * MIN)));
+    expect(await submissionOf(overdue)).toMatchObject({ state: 'missed' });
+  });
+});
+
+describe('Submit now and Try again', () => {
+  it('Submit now takes a live post of a set-up campaign within its window, once', async () => {
+    const id = await campaign('Hand Campaign');
+    const d = await post(id, ig, { liveAt: new Date(Date.now() - 5 * MIN) });
+    const res = await send(owner, 'POST', '/api/clip-submissions', { deliveryId: d });
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect((await send(owner, 'POST', '/api/clip-submissions', { deliveryId: d })).status).toBe(409);
+    const late = await post(id, ig, { liveAt: new Date(Date.now() - 45 * MIN) });
+    const refused = await send(owner, 'POST', '/api/clip-submissions', { deliveryId: late });
+    expect(refused.status).toBe(422);
+    expect(await problemCode(refused)).toBe('deadline_passed');
+    const yours = await post(id, yt);
+    expect(await problemCode(await send(owner, 'POST', '/api/clip-submissions', { deliveryId: yours }))).toBe('not_submittable');
+    expect((await send(owner, 'POST', '/api/clip-submissions', { deliveryId: randomUUID() })).status).toBe(404);
+  });
+
+  it('Try again: a needs_you one waits again; never one Cloudy already pressed', async () => {
+    const id = await campaign('Retry Campaign');
+    const d = await post(id, ig);
+    const made = await send(owner, 'POST', '/api/clip-submissions', { deliveryId: d });
+    const sid = ((await made.json()) as { submission: { id: string } }).submission.id;
+    await tdb().dbs.owner.updateTable('clip_submission').set({ state: 'needs_you', attempts: 3, message: 'sign in' }).where('id', '=', sid).execute();
+    const ok = await send(owner, 'POST', `/api/clip-submissions/${sid}/retry`);
+    expect(ok.status, await ok.clone().text()).toBe(200);
+    expect(await submissionOf(d)).toMatchObject({ state: 'waiting', attempts: 0 });
+    await tdb().dbs.owner.updateTable('clip_submission').set({ state: 'needs_you', sent_at: new Date() }).where('id', '=', sid).execute();
+    expect(await problemCode(await send(owner, 'POST', `/api/clip-submissions/${sid}/retry`))).toBe('not_submittable');
+  });
+});
+
+describe('deliveries carry their submission', () => {
+  it('in the list and on a post\'s page, with Content Rewards\' own id', async () => {
+    const id = await campaign('Shown Campaign');
+    await switchOn(id);
+    const d = await post(id, ig);
+    await make();
+    await tdb().dbs.owner.updateTable('clip_submission').set({ state: 'done', site_submission_id: 'bd5d069d-538d-4fc8-836f-2f778153ee93' }).where('delivery_id', '=', d).execute();
+    const from = new Date(Date.now() - 60 * MIN).toISOString();
+    const to = new Date(Date.now() + 60 * MIN).toISOString();
+    const list = (await (await send(owner, 'GET', `/api/deliveries?from=${from}&to=${to}`)).json()) as ListDeliveriesResponse;
+    expect(list.items.find((x) => x.id === d)?.submission).toMatchObject({ state: 'done', siteSubmissionId: 'bd5d069d-538d-4fc8-836f-2f778153ee93' });
+    const page = (await (await send(owner, 'GET', `/api/deliveries/${d}`)).json()) as { delivery: { submission: unknown } };
+    expect(page.delivery.submission).toMatchObject({ state: 'done' });
+    const { piece_id } = await tdb().dbs.owner.selectFrom('delivery').select('piece_id').where('id', '=', d).executeTakeFirstOrThrow();
+    const piece = (await (await send(owner, 'GET', `/api/pieces/${piece_id}`)).json()) as { deliveries: { id: string; submission?: unknown }[] };
+    expect(piece.deliveries.find((x) => x.id === d)?.submission).toMatchObject({ state: 'done', siteSubmissionId: 'bd5d069d-538d-4fc8-836f-2f778153ee93' });
+    const other = list.items.find((x) => x.id !== d && !x.submission);
+    if (other) expect(other.submission ?? null).toBeNull();
+  });
+});

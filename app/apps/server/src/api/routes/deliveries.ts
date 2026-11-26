@@ -7,6 +7,9 @@
  *                                               (every action through the transition guard;
  *                                               summaries carry allowedActions())
  *
+ * Each summary carries the post's Content Rewards submission, if any (ADR 0013; read from outside
+ * the engine, by submissions/store.ts).
+ *
  * An API key (ADR 0011) reads with `read`. With `schedule` it may publish now, reschedule,
  * unschedule and cancel. The other actions settle what the engine leaves to a person (a post
  * whose outcome is unclear, a missed one to resume, the rest of a thread to skip: engine.md I11),
@@ -26,6 +29,7 @@ import type { JsonObject } from '../../db/types';
 import { applyDeliveryAction } from '../../engine/actions';
 import { serviceCore } from '../../engine/service';
 import { attemptDto, channelDto, deliverySummaries, deliverySummary, partDto, stateChangeDto, validationList } from '../../engine/views';
+import { withSubmissions } from '../../submissions/store';
 import { problems } from '../problem';
 import type { AppDeps, AppEnv } from '../types';
 import { parseJson, parseQuery, respond, uuidParam } from '../validate';
@@ -48,7 +52,8 @@ export function deliveryRoutes(deps: AppDeps): Hono<AppEnv> {
       if (q.state?.length) query = query.where('state', 'in', q.state);
       if (q.channelId) query = query.where('channel_id', '=', q.channelId);
       const rows = await query.orderBy('due_at').orderBy('id').limit(q.limit).execute();
-      return deliverySummaries(trx, workspaceId, rows);
+      // Each post's Content Rewards submission (ADR 0013), from outside the engine.
+      return withSubmissions(trx, workspaceId, await deliverySummaries(trx, workspaceId, rows));
     });
     return respond(c, listDeliveriesResponseSchema, { items });
   });
@@ -74,8 +79,9 @@ export function deliveryRoutes(deps: AppDeps): Hono<AppEnv> {
         ? await trx.selectFrom('credential').select(['expires_at']).where('workspace_id', '=', workspaceId).where('id', '=', channel.credential_id).executeTakeFirst()
         : undefined;
       const overrides = (variant?.overrides ?? {}) as JsonObject;
+      const [withSubmission] = await withSubmissions(trx, workspaceId, [summary]);
       return {
-        delivery: summary,
+        delivery: withSubmission ?? summary,
         piece: { id: piece.id, title: piece.title, text: typeof overrides.text === 'string' ? overrides.text : piece.base_text },
         channel: channelDto(channel, cred?.expires_at ?? null),
         parts: parts.map(partDto),

@@ -1,5 +1,5 @@
 import { allowedActions, isSafePermalink, isTerminalState, type DeliveryAction, type DeliveryActionBody, type DeliveryDetailResponse } from '@cloudclipp/shared';
-import { useSuspenseQuery } from '@tanstack/react-query';
+import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import {
   ArrowLeft,
@@ -14,6 +14,7 @@ import {
   PencilLine,
   Play,
   RotateCcw,
+  Send,
   SkipForward,
   Undo2,
   Zap,
@@ -23,13 +24,16 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useState } from 'react';
 import { PieceCampaign } from '../../components/CampaignField';
 import { ChannelAvatar, channelLabel } from '../../components/ChannelAvatar';
+import { CopyButton } from '../../components/CopyButton';
 import { DateTimeField, type DateTimeValue } from '../../components/DateTimeField';
-import { Button, buttonClass, Chip, ConfirmDialog, Countdown, Dialog, Field, GlassPanel, Input, PanelTitle, StateChip } from '../../components/ui';
+import { Button, buttonClass, Chip, ConfirmDialog, Countdown, Dialog, Field, GlassPanel, Input, PanelTitle, StateChip, useToast } from '../../components/ui';
+import { SUBMISSION_LOOK } from '../submissions/SubmissionsScreen';
 import { cn } from '../../lib/cn';
 import { useDeliveryAction } from '../../lib/delivery-actions';
 import { slideIn } from '../../lib/motion';
-import { deliveryQuery } from '../../lib/queries';
-import { useTimeZone } from '../../lib/session';
+import { api } from '../../lib/api';
+import { deliveryQuery, qk } from '../../lib/queries';
+import { useMe, useTimeZone } from '../../lib/session';
 import { ACTION_LABEL, humanize, OUTCOME_LOOK, STATE_LOOK, toneColor, VERIFICATION_LOOK } from '../../lib/states';
 import { formatDateTime, formatStamp, fromZoneInputs, toZoneInputs, zoneAbbrev } from '../../lib/time';
 import { buildTimeline, type TimelineEntry } from './timeline';
@@ -237,6 +241,54 @@ function ActionBar({ data, tz }: { data: DeliveryDetailResponse; tz: string }) {
 }
 
 /** Delivery detail (ui.md §3.5): header with actions, quest-log timeline, parts and verification. */
+/**
+ * The post's Content Rewards submission (ADR 0013): its state, message and submission ID (copied in
+ * one click); "Submit now" for a live post of a campaign set up for it, while its window is open.
+ * Users with Campaign tools only.
+ */
+function SubmissionPanel({ delivery }: { delivery: DeliveryDetailResponse['delivery'] }) {
+  const { campaignTools } = useMe();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const submit = useMutation({
+    mutationFn: () => api.createClipSubmission({ body: { deliveryId: delivery.id } }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.delivery(delivery.id) });
+      void qc.invalidateQueries({ queryKey: qk.clipSubmissions });
+      toast.success('Queued for Content Rewards', 'Cloudy submits it on its next run, within a minute or two.');
+    },
+    onError: (err) => toast.problem(err, 'Cannot submit this post'),
+  });
+  if (!campaignTools) return null;
+  const sub = delivery.submission ?? null;
+  if (!sub && (delivery.state !== 'published' || !delivery.campaign)) return null;
+  const look = sub ? SUBMISSION_LOOK[sub.state] : null;
+  return (
+    <div className="mt-3 space-y-2 border-t border-hairline pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-bold text-ink-2">Content Rewards</span>
+        {look ? <Chip tone={look.tone}>{look.label}</Chip> : <span className="text-xs text-ink-2">Not submitted by Cloudy</span>}
+      </div>
+      {sub?.siteSubmissionId ? (
+        <div className="flex items-center gap-1 text-xs text-ink-2">
+          Submission ID <code className="font-mono">{sub.siteSubmissionId}</code>
+          <CopyButton value={sub.siteSubmissionId} label="Copy the Content Rewards submission ID" />
+        </div>
+      ) : null}
+      {sub?.message ? <p className="text-xs text-ink-2">{sub.message}</p> : null}
+      {sub ? (
+        <Link to="/submissions" className="cc-focus text-xs font-semibold text-tone-indigo hover:underline">
+          Open Submissions
+        </Link>
+      ) : (
+        <Button variant="secondary" size="sm" icon={<Send size={15} />} onClick={() => submit.mutate()} disabled={submit.isPending}>
+          Submit to Content Rewards now
+        </Button>
+      )}
+    </div>
+  );
+}
+
 export function DeliveryDetailScreen({ id }: { id: string }) {
   const tz = useTimeZone();
   const { data } = useSuspenseQuery(deliveryQuery(id));
@@ -366,6 +418,7 @@ export function DeliveryDetailScreen({ id }: { id: string }) {
             <div className="mt-3 border-t border-hairline pt-3">
               <PieceCampaign pieceId={data.piece.id} campaign={data.delivery.campaign} />
             </div>
+            <SubmissionPanel delivery={data.delivery} />
           </GlassPanel>
         </div>
       </div>

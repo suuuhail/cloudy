@@ -24,8 +24,9 @@ import {
 } from '@cloudclipp/shared';
 import { toJson, type Queryable, type Trx } from './db/index';
 import type { CampaignRow } from './db/types';
+import { submitTarget } from './submissions/rules';
 
-const COLUMNS = ['id', 'name', 'active', 'active_changed_at', 'details', 'details_updated_at', 'created_at'] as const;
+const COLUMNS = ['id', 'name', 'active', 'active_changed_at', 'details', 'details_updated_at', 'auto_submit_from', 'auto_submit_dry_run', 'created_at'] as const;
 type DetailRow = Pick<CampaignRow, (typeof COLUMNS)[number]>;
 
 /**
@@ -148,6 +149,12 @@ async function views(trx: Queryable, workspaceId: string, rows: readonly DetailR
       return ch ? [ch] : [];
     }),
     clipsLeft: left.get(row.id) ?? { total: 0, drafts: 0 },
+    autoSubmit: {
+      on: row.auto_submit_from !== null,
+      since: row.auto_submit_from ? row.auto_submit_from.toISOString() : null,
+      dryRun: row.auto_submit_dry_run,
+      possible: saved && submitTarget(details) !== null,
+    },
     createdAt: row.created_at.toISOString(),
   }));
 }
@@ -242,5 +249,32 @@ export async function setCampaignActive(trx: Trx, workspaceId: string, campaignI
   if (row.active !== active) {
     await trx.updateTable('campaign').set({ active, active_changed_at: now }).where('workspace_id', '=', workspaceId).where('id', '=', campaignId).execute();
   }
+  return getCampaignDetails(trx, workspaceId, campaignId);
+}
+
+/**
+ * "Submit automatically" to Content Rewards (ADR 0013). Turning it on records the moment: only
+ * posts that go live from then on are submitted by themselves. Refused when the campaign's saved
+ * details do not allow it. Returns null when there is no such campaign in the selector.
+ */
+export async function setCampaignAutoSubmit(
+  trx: Trx,
+  workspaceId: string,
+  campaignId: string,
+  want: { on: boolean; dryRun: boolean },
+  now: Date,
+): Promise<CampaignDetailView | 'not_submittable' | null> {
+  const row = await trx
+    .selectFrom('campaign')
+    .select(['id', 'details', 'details_updated_at', 'auto_submit_from'])
+    .where('workspace_id', '=', workspaceId)
+    .where('id', '=', campaignId)
+    .where('archived_at', 'is', null)
+    .executeTakeFirst();
+  if (!row) return null;
+  const { details, saved } = readDetails(row);
+  if (want.on && !(saved && submitTarget(details))) return 'not_submittable';
+  const from = want.on ? (row.auto_submit_from ?? now) : null;
+  await trx.updateTable('campaign').set({ auto_submit_from: from, auto_submit_dry_run: want.dryRun }).where('workspace_id', '=', workspaceId).where('id', '=', campaignId).execute();
   return getCampaignDetails(trx, workspaceId, campaignId);
 }

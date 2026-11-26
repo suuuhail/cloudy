@@ -17,6 +17,14 @@ import {
 } from './users';
 import { campaignDetailResponseSchema, listCampaignDetailsResponseSchema, putCampaignDetailsBodySchema, setCampaignActiveBodySchema } from './campaign-details';
 import {
+  clipSubmissionResponseSchema,
+  createClipSubmissionBodySchema,
+  listClipSubmissionsResponseSchema,
+  marketplaceSessionResponseSchema,
+  putMarketplaceSessionBodySchema,
+  setAutoSubmitBodySchema,
+} from './clip-submissions';
+import {
   createCampaignBodySchema,
   createCampaignResponseSchema,
   listCampaignsResponseSchema,
@@ -51,7 +59,7 @@ import {
   patchPieceBodySchema,
   pieceDetailResponseSchema,
 } from './deliveries';
-import { mediaAssetResponseSchema, mediaFixBodySchema, mediaFixResponseSchema } from './media';
+import { listMediaResponseSchema, mediaAssetResponseSchema, mediaFixBodySchema, mediaFixResponseSchema } from './media';
 import { meResponseSchema, workspacePatchResponseSchema, workspacePatchSchema } from './me';
 import {
   doctorResponseSchema,
@@ -129,6 +137,7 @@ export const endpoints = {
   connectSandbox: { method: 'POST', path: '/api/connect/sandbox', body: connectSandboxBodySchema, response: connectSandboxResponseSchema, status: 201 },
 
   // media.ts
+  listMedia: { method: 'GET', path: '/api/media', response: listMediaResponseSchema, status: 200, keyScope: 'read' },
   getMedia: { method: 'GET', path: '/api/media/:id', response: mediaAssetResponseSchema, status: 200, keyScope: 'read' },
   deleteMedia: { method: 'DELETE', path: '/api/media/:id', response: null, status: 204, keyScope: 'media' },
   fixMedia: { method: 'POST', path: '/api/media/:id/fix', body: mediaFixBodySchema, response: mediaFixResponseSchema, status: 202, keyScope: 'media' },
@@ -159,6 +168,16 @@ export const endpoints = {
   getCampaignDetails: { method: 'GET', path: '/api/campaign-details/:id', response: campaignDetailResponseSchema, status: 200, keyScope: 'read' },
   putCampaignDetails: { method: 'PUT', path: '/api/campaign-details/:id', body: putCampaignDetailsBodySchema, response: campaignDetailResponseSchema, status: 200, keyScope: 'campaigns' },
   setCampaignActive: { method: 'PUT', path: '/api/campaign-details/:id/active', body: setCampaignActiveBodySchema, response: campaignDetailResponseSchema, status: 200, keyScope: 'campaigns' },
+  setCampaignAutoSubmit: { method: 'PUT', path: '/api/campaign-details/:id/auto-submit', body: setAutoSubmitBodySchema, response: campaignDetailResponseSchema, status: 200 },
+
+  // clip-submissions.ts (ADR 0013): Content Rewards submissions, users with Campaign tools only. A
+  // key lists them with `read`; with `submissions` it sends the Content Rewards session (never read
+  // back) and tries a submission again. Submit now, the switch and removing the session need the app.
+  listClipSubmissions: { method: 'GET', path: '/api/clip-submissions', response: listClipSubmissionsResponseSchema, status: 200, keyScope: 'read' },
+  createClipSubmission: { method: 'POST', path: '/api/clip-submissions', body: createClipSubmissionBodySchema, response: clipSubmissionResponseSchema, status: 201 },
+  retryClipSubmission: { method: 'POST', path: '/api/clip-submissions/:id/retry', response: clipSubmissionResponseSchema, status: 200, keyScope: 'submissions' },
+  putMarketplaceSession: { method: 'PUT', path: '/api/marketplace-session', body: putMarketplaceSessionBodySchema, response: marketplaceSessionResponseSchema, status: 200, keyScope: 'submissions' },
+  deleteMarketplaceSession: { method: 'DELETE', path: '/api/marketplace-session', response: null, status: 204 },
 
   // deliveries.ts
   listDeliveries: {

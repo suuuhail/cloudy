@@ -37,6 +37,7 @@ import { isDuplicateKey } from '../../db/errors';
 import { createPiece, patchPiece } from '../../engine/pieces';
 import { serviceCore, ServiceError } from '../../engine/service';
 import { pieceDetail } from '../../engine/views';
+import { withSubmissions } from '../../submissions/store';
 import { requireKeyScope } from '../middleware';
 import { ProblemError, problems } from '../problem';
 import type { AppDeps, AppEnv } from '../types';
@@ -151,7 +152,11 @@ export function pieceRoutes(deps: AppDeps): Hono<AppEnv> {
   r.get('/api/pieces/:id', async (c) => {
     const id = uuidParam(c, 'id');
     const workspaceId = c.var.workspaceId;
-    const detail = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => pieceDetail(trx, workspaceId, id));
+    const detail = await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+      const d = await pieceDetail(trx, workspaceId, id);
+      // Each delivery's Content Rewards submission (ADR 0013), from outside the engine.
+      return d ? { ...d, deliveries: await withSubmissions(trx, workspaceId, d.deliveries) } : null;
+    });
     if (!detail) throw problems.notFound('Piece');
     return respond(c, pieceDetailResponseSchema, detail);
   });

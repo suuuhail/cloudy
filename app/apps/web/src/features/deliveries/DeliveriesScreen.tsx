@@ -1,9 +1,10 @@
-import { DELIVERY_STATES, type DeliveryState, type VerificationState } from '@cloudclipp/shared';
+import { DELIVERY_STATES, type DeliveryState, type DeliverySubmission, type VerificationState } from '@cloudclipp/shared';
 import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { BadgeCheck, CircleDashed, ListChecks, ShieldAlert, ShieldOff } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { ChannelAvatar, channelLabel } from '../../components/ChannelAvatar';
+import { CopyButton } from '../../components/CopyButton';
 import { ProblemPanel } from '../../components/RouteStates';
 import { buttonClass, Chip, EmptyState, GlassPanel, Select, StateChip, ToggleChip, Tooltip } from '../../components/ui';
 import { channelsQuery, deliveriesQuery } from '../../lib/queries';
@@ -12,6 +13,7 @@ import { STATE_LOOK, VERIFICATION_LOOK } from '../../lib/states';
 import { formatDateTime, zoneAbbrev } from '../../lib/time';
 import type { DeliveriesSearch } from '../../lib/search';
 import { PageHeader } from '../../components/PageHeader';
+import { SUBMISSION_LOOK } from '../submissions/SubmissionsScreen';
 
 /** States offered as filters (approval states are not used in M1). */
 export const FILTER_STATES: readonly DeliveryState[] = DELIVERY_STATES.filter((s) => s !== 'awaiting_approval' && s !== 'changes_requested');
@@ -104,7 +106,7 @@ export function DeliveriesScreen({ search }: { search: DeliveriesSearch }) {
           </EmptyState>
         ) : (
           <div className="cc-scroll overflow-x-auto">
-            <table className="w-full min-w-[54rem] text-left text-sm">
+            <table className="w-full min-w-[62rem] text-left text-sm">
               <caption className="sr-only">Deliveries, newest due time first. Times in {tz}.</caption>
               <thead className="border-b border-hairline bg-white/50 text-[11px] font-bold tracking-wider text-muted-strong uppercase">
                 <tr>
@@ -122,6 +124,9 @@ export function DeliveriesScreen({ search }: { search: DeliveriesSearch }) {
                   </th>
                   <th scope="col" className="px-4 py-3">
                     Campaign
+                  </th>
+                  <th scope="col" className="px-4 py-3">
+                    Submission
                   </th>
                   <th scope="col" className="px-4 py-3 text-center">
                     <span className="sr-only">Verification</span>
@@ -160,6 +165,9 @@ export function DeliveriesScreen({ search }: { search: DeliveriesSearch }) {
                         </span>
                       )}
                     </td>
+                    <td className="px-4 py-2.5">
+                      <SubmissionCell submission={d.submission ?? null} />
+                    </td>
                     <td className="px-4 py-2.5 text-center">
                       <Tooltip content={VERIFICATION_LOOK[d.verification].label}>
                         <span tabIndex={0} className="cc-focus inline-flex rounded-md p-0.5" aria-label={VERIFICATION_LOOK[d.verification].label}>
@@ -175,6 +183,34 @@ export function DeliveriesScreen({ search }: { search: DeliveriesSearch }) {
         )}
       </GlassPanel>
     </div>
+  );
+}
+
+/**
+ * The post's Content Rewards submission (ADR 0013): its state, and once Content Rewards shows it,
+ * its submission ID with a button that copies it in one click (owner, 2026-11-26).
+ */
+function SubmissionCell({ submission }: { submission: DeliverySubmission | null }) {
+  if (!submission) {
+    return (
+      <span className="text-muted-strong" aria-label="Not submitted to Content Rewards">
+        —
+      </span>
+    );
+  }
+  const look = SUBMISSION_LOOK[submission.state];
+  if (submission.siteSubmissionId) {
+    return (
+      <span className="inline-flex items-center gap-1" title={submission.siteSubmissionId}>
+        <code className="font-mono text-xs text-ink-2">{submission.siteSubmissionId.slice(0, 8)}</code>
+        <CopyButton value={submission.siteSubmissionId} label="Copy the Content Rewards submission ID" />
+      </span>
+    );
+  }
+  return (
+    <Chip tone={look.tone} title={submission.message ?? look.label}>
+      {look.label}
+    </Chip>
   );
 }
 

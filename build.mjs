@@ -4,6 +4,7 @@
  *
  *   dist/server.js        the website: API, web app and signed media (the site's entry file)
  *   dist/engine-tick.js   the publisher, started every minute by cron
+ *   dist/submit-tick.js   Content Rewards submissions (ADR 0013), started every minute by cron
  *   dist/migrate.js       creates or updates the database tables (run by hand, once per change)
  *   dist/browser-check.js the hosting test for Chrome inside Cloudy (run by hand, docs/browser-test.md)
  *   dist/web/             the built web app
@@ -63,6 +64,8 @@ await build({
     migrate: `${SERVER}/src/cli/migrate.ts`,
     // The hosting test for Chrome inside Cloudy (docs/browser-test.md): run once from cron.
     'browser-check': `${SERVER}/src/cli/browser-check.ts`,
+    // Content Rewards submissions (ADR 0013): a cron job every minute, next to engine-tick.
+    'submit-tick': `${SERVER}/src/cron/submitter.ts`,
   },
   outdir: 'dist',
   bundle: true,

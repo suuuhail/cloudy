@@ -10,7 +10,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { API_KEY_PREFIX } from '../../app/packages/shared/src/index';
 import { z } from './zod';
 
@@ -43,15 +43,32 @@ export function saveConfig(cfg: Config): void {
 const KEY_FILE = () => join(homeDir(), 'key.bin');
 
 /** Runs a PowerShell snippet with `input` on stdin; the path comes through an environment variable, never the command line. */
-function dpapi(script: string, input: string): string {
+function dpapi(script: string, input: string, file: string = KEY_FILE(), failure = 'Windows could not protect or read the stored key (DPAPI). Run cloudy-push login again'): string {
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
     input,
     encoding: 'utf8',
     windowsHide: true,
-    env: { ...process.env, CLOUDY_PUSH_KEY_FILE: KEY_FILE() },
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, CLOUDY_PUSH_KEY_FILE: file },
   });
-  if (r.status !== 0) throw new Error('Windows could not protect or read the stored key (DPAPI). Run cloudy-push login again');
+  if (r.status !== 0) throw new Error(failure);
   return r.stdout;
+}
+
+/**
+ * Keeps `text` in `file`, encrypted for the signed-in Windows user (DPAPI, CurrentUser), like the
+ * key. It travels to PowerShell as base64, so every character survives the console.
+ */
+export function protectFile(file: string, text: string): void {
+  if (process.platform !== 'win32') throw new Error('cloudy-push encrypts its files with Windows DPAPI: run it on Windows');
+  mkdirSync(dirname(file), { recursive: true });
+  dpapi(PROTECT, Buffer.from(text, 'utf8').toString('base64'), file, `Windows could not encrypt ${basename(file)} (DPAPI)`);
+}
+
+/** Reads back a file kept by protectFile. */
+export function unprotectFile(file: string): string {
+  const b64 = dpapi(UNPROTECT, '', file, `Windows could not read ${basename(file)} (DPAPI): another Windows account saved it, or it is damaged`).trim();
+  return Buffer.from(b64, 'base64').toString('utf8');
 }
 
 const PROTECT = `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $s=[Console]::In.ReadToEnd(); $b=[Text.Encoding]::UTF8.GetBytes($s.Trim()); $e=[Security.Cryptography.ProtectedData]::Protect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); [IO.File]::WriteAllBytes($env:CLOUDY_PUSH_KEY_FILE,$e)`;
