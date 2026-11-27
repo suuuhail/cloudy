@@ -3,6 +3,7 @@
  * Adding a platform means adding a folder and one line here.
  */
 import type { ConnectorId } from '@cloudclipp/shared';
+import { facebookConnector } from './facebook/index';
 import { instagramConnector } from './instagram/index';
 import { linkedinConnector } from './linkedin/index';
 import { sandboxConnector } from './sandbox/index';
@@ -13,6 +14,7 @@ export const CONNECTORS: Readonly<Record<ConnectorId, Connector>> = {
   instagram: instagramConnector,
   youtube: youtubeConnector,
   linkedin: linkedinConnector,
+  facebook: facebookConnector,
   sandbox: sandboxConnector,
 };
 

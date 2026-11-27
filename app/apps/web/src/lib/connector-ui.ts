@@ -4,6 +4,7 @@
  * shared platform data (packages/shared/src/platforms). Screens look things up by connector id.
  */
 import {
+  FACEBOOK_LIMITS,
   INSTAGRAM_LIMITS,
   LINKEDIN_LIMITS,
   SANDBOX_FAULTS,
@@ -87,12 +88,18 @@ export interface ConnectorUi {
     signInHelp?: string;
     /** OAuth flows: what a client ID of this platform looks like. */
     clientIdPlaceholder?: string;
+    /**
+     * Token paste flows: `lifetime` asks how long the token lasts (Instagram, platforms/instagram.md §3);
+     * `pick-page` lets the person pick one of the token's Pages, and the server reads the expiry
+     * (Facebook, platforms/facebook.md §2). Default: `lifetime`.
+     */
+    tokenFlow?: 'lifetime' | 'pick-page';
   };
   /** Words for the channel card quota line. */
   quotaNoun: string;
 }
 
-export type GuideId = 'connect-instagram' | 'connect-youtube' | 'connect-linkedin' | 'public-media-tunnel';
+export type GuideId = 'connect-instagram' | 'connect-facebook' | 'connect-youtube' | 'connect-linkedin' | 'public-media-tunnel';
 
 /** YouTube video categories (YouTube Data API videoCategories, assignable ids). */
 export const YOUTUBE_CATEGORIES: readonly FieldOption[] = [
@@ -320,6 +327,58 @@ export const CONNECTOR_UI: Readonly<Record<ConnectorId, ConnectorUi>> = {
       appHelp: 'First, add your own LinkedIn app: create one in the LinkedIn Developer Portal, add the products "Share on LinkedIn" and "Sign In with LinkedIn using OpenID Connect", and paste its client ID and secret here.',
       signInHelp: "You'll sign in to LinkedIn and allow your app to post for you. LinkedIn ends that permission after 60 days, so you reconnect about every two months.",
       clientIdPlaceholder: '86abcd1efgh2ij',
+    },
+  },
+  facebook: {
+    short: 'FB',
+    color: '#0284c7',
+    overrideLabel: 'Text for this Page',
+    previewKind: 'square-feed',
+    previewCutoff: 125,
+    quotaNoun: 'posts left (24 h)',
+    fieldHints: {
+      postType: {
+        label: 'Post type',
+        widget: 'radio-cards',
+        options: [
+          { value: 'text', label: 'Text', description: 'Words only.' },
+          { value: 'image', label: 'Photo', description: 'One photo (JPEG, PNG or GIF, up to 10 MB).' },
+          { value: 'reel', label: 'Reel', description: `One vertical video, ${FACEBOOK_LIMITS.reelMinDurationSec} to ${FACEBOOK_LIMITS.reelMaxDurationSec} seconds.` },
+        ],
+        requiredMessage: 'Choose a post type',
+      },
+      title: { label: 'Reel title', widget: 'text', placeholder: 'Optional', showWhen: { key: 'postType', equals: ['reel'] } },
+      altTexts: {
+        label: 'Alt text',
+        widget: 'per-image-text',
+        help: `Describes the photo for people using screen readers (up to ${FACEBOOK_LIMITS.altTextMaxChars} characters).`,
+        showWhen: { key: 'postType', equals: ['image'] },
+      },
+    },
+    publishMode: ({ scheduleMode, settings }) => {
+      if (scheduleMode === 'now') return 'Posts now.';
+      if (scheduleMode === 'draft') return 'Draft: nothing is posted.';
+      return settings.postType === 'reel' ? 'Uploads 20 minutes ahead and goes live at the scheduled time.' : 'Posts at the scheduled time.';
+    },
+    notes: ({ settings, videos }) => {
+      const out: ComposeNote[] = [];
+      if (settings.postType === 'reel' && videos.some((v) => v.durationSec > FACEBOOK_LIMITS.reelMaxDurationSec)) {
+        out.push({ tone: 'warning', text: `Facebook reels can be at most ${FACEBOOK_LIMITS.reelMaxDurationSec} seconds.` });
+      }
+      return out;
+    },
+    connect: {
+      blurb: 'Paste a token from your own Meta app (the same app as Instagram). Posts go to a Facebook Page.',
+      checklist: [
+        'You manage a Facebook Page (posts go to the Page, not to a personal profile).',
+        'Your Facebook account has a role on your Meta app (you are its admin), and the app stays in Development mode.',
+        'The app has the Page permissions: pages_show_list, pages_read_engagement, pages_manage_posts, pages_read_user_content.',
+        'In Graph API Explorer you generated a User token with those permissions and ticked your Page.',
+        'You extended it to a long-lived token in the Access Token Debugger and copied it.',
+      ],
+      guide: 'connect-facebook',
+      tokenHelp: 'Graph API Explorer → User Token with the four Page permissions → Access Token Debugger → Extend Access Token. Paste the long-lived token.',
+      tokenFlow: 'pick-page',
     },
   },
   sandbox: {

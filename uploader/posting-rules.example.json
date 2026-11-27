@@ -20,7 +20,8 @@
   },
   "platforms": {
     "instagram": { "maxPerDay": 3, "minGapMinutes": 180, "slots": ["00:30", "05:30", "09:00"] },
-    "youtube": { "maxPerDay": 3, "minGapMinutes": 180, "slots": ["00:30", "05:30", "09:00"] }
+    "youtube": { "maxPerDay": 3, "minGapMinutes": 180, "slots": ["00:30", "05:30", "09:00"] },
+    "facebook": { "maxPerDay": 3, "minGapMinutes": 180, "slots": ["00:30", "05:30", "09:00"] }
   },
   "channels": {}
 }

@@ -4,8 +4,8 @@ import { CONNECTORS, getConnector, listConnectors, UnknownConnectorError } from 
 import { ConnectorContractError, idempotencyStrategyFor, NotImplementedError, outcomes, platformId, validateManifest, type ChannelRef } from '../../src/connectors/sdk';
 
 describe('connector registry and manifests', () => {
-  it('registers instagram, youtube, linkedin and sandbox with valid manifests', () => {
-    expect(Object.keys(CONNECTORS).sort()).toEqual(['instagram', 'linkedin', 'sandbox', 'youtube']);
+  it('registers instagram, youtube, linkedin, facebook and sandbox with valid manifests', () => {
+    expect(Object.keys(CONNECTORS).sort()).toEqual(['facebook', 'instagram', 'linkedin', 'sandbox', 'youtube']);
     for (const c of Object.values(CONNECTORS)) {
       expect(validateManifest(c.manifest), c.manifest.id).toEqual({ ok: true });
     }
@@ -13,9 +13,11 @@ describe('connector registry and manifests', () => {
     expect(CONNECTORS.youtube.manifest.connect).toBe('oauth2_pkce');
     expect(CONNECTORS.linkedin.manifest.connect).toBe('oauth2');
     expect(CONNECTORS.linkedin.manifest.idempotency).toBe('none');
+    expect(CONNECTORS.facebook.manifest.connect).toBe('token_paste');
+    expect(CONNECTORS.facebook.manifest.idempotency).toBe('container');
     expect(CONNECTORS.sandbox.manifest.connect).toBe('none');
     expect(() => getConnector('mastodon')).toThrow(UnknownConnectorError);
-    expect(listConnectors({ sandboxEnabled: false }).map((c) => c.manifest.id)).toEqual(['instagram', 'youtube', 'linkedin']);
+    expect(listConnectors({ sandboxEnabled: false }).map((c) => c.manifest.id)).toEqual(['instagram', 'youtube', 'linkedin', 'facebook']);
   });
 
   it('refuses to commit without a prepared ref (not_sent, so the engine prepares again)', async () => {

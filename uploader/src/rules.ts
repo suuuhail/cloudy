@@ -3,7 +3,9 @@
  * `check`). The rules come from the campaign's details in Cloudy (ADR 0012); the platform limits
  * from Cloudy's own platform definitions, so the two never disagree.
  */
-import { INSTAGRAM_LIMITS, YOUTUBE_LIMITS, type CampaignDetails } from '../../app/packages/shared/src/index';
+import { FACEBOOK_LIMITS, INSTAGRAM_LIMITS, YOUTUBE_LIMITS, type CampaignDetails } from '../../app/packages/shared/src/index';
+
+const NAME = { instagram: 'Instagram', youtube: 'YouTube', facebook: 'Facebook' } as const;
 
 export interface Finding {
   level: 'error' | 'warn';
@@ -37,11 +39,11 @@ export function campaignFindings(name: string, active: boolean, d: CampaignDetai
   if (!active) err(`"${name}" is switched off (Active = No) in Cloudy: nothing is handed off`);
   for (const q of d.open) err(`Open question in Cloudy: ${q}`);
   if (d.gate === null) err('The submission type is not set in Cloudy (approved before posting, link submitted after, or none)');
-  const routed = (['instagram', 'youtube'] as const).filter((p) => d.platforms[p] === 'cloudy');
+  const routed = (['instagram', 'youtube', 'facebook'] as const).filter((p) => d.platforms[p] === 'cloudy');
   if (routed.length === 0) err('No platform is set to "Cloudy posts it"');
   for (const p of routed) {
     const n = [...channelPlatforms.values()].filter((x) => x === p).length;
-    if (n === 0) err(`No ${p === 'youtube' ? 'YouTube' : 'Instagram'} channel is chosen for this campaign in Cloudy`);
+    if (n === 0) err(`No ${NAME[p]} ${p === 'facebook' ? 'Page' : 'channel'} is chosen for this campaign in Cloudy`);
   }
   if (d.endsOn !== null && d.endsOn < new Date().toISOString().slice(0, 10)) err(`The campaign ended on ${d.endsOn}`);
   if (d.disclosure.inCaption === null || d.disclosure.platformLabel === null) out.push({ level: 'warn', clipId: null, message: 'Disclosure is not decided in Cloudy' });
@@ -58,7 +60,8 @@ export interface ClipText {
 /**
  * The Instagram caption (the owner's format, 2026-11-26): the clip's title (the YouTube title),
  * one empty line, then the caption (the description with the mentions and hashtags). YouTube
- * takes the title as its title and the caption alone as its description.
+ * takes the title as its title and the caption alone as its description. A Facebook reel's text is
+ * the same as Instagram's.
  */
 export function instagramText(clip: { title?: string | null | undefined; caption: string }): string {
   const title = (clip.title ?? '').trim();
@@ -74,6 +77,7 @@ export function clipFindings(d: CampaignDetails, clip: ClipText): Finding[] {
   const cap = clip.caption.trim();
   const youtube = d.platforms.youtube === 'cloudy';
   const instagram = d.platforms.instagram === 'cloudy';
+  const facebook = d.platforms.facebook === 'cloudy';
 
   if (!cap) {
     err('The caption is empty');
@@ -86,6 +90,11 @@ export function clipFindings(d: CampaignDetails, clip: ClipText): Finding[] {
     const ig = instagramText(clip);
     if ([...ig].length > INSTAGRAM_LIMITS.captionMaxChars) err(`The Instagram caption (title, empty line, caption) has ${[...ig].length} characters; the most is ${INSTAGRAM_LIMITS.captionMaxChars}`);
     if (!youtube && !(clip.title ?? '').trim()) warn('No title: the Instagram caption starts straight with the description');
+  }
+  if (facebook) {
+    const fb = instagramText(clip);
+    if ([...fb].length > FACEBOOK_LIMITS.textMaxChars) err(`The Facebook text (title, empty line, caption) has ${[...fb].length} characters; the most is ${FACEBOOK_LIMITS.textMaxChars}`);
+    if (!youtube && !instagram && !(clip.title ?? '').trim()) warn('No title: the Facebook text starts straight with the description');
   }
   for (const line of d.requiredLines) if (!cap.includes(line)) err(`Required line missing: ${line}`);
   for (const m of d.requiredMentions) {

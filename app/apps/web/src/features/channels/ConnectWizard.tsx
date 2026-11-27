@@ -1,4 +1,5 @@
 import {
+  connectFacebookTokenBodySchema,
   connectInstagramTokenBodySchema,
   IDEMPOTENCY_STRATEGIES,
   isOAuthConnect,
@@ -7,6 +8,8 @@ import {
   SANDBOX_PROFILE_INFO,
   SANDBOX_PROFILES,
   type AppCredentialPlatform,
+  type ConnectFacebookTokenBody,
+  type ConnectFacebookTokenResponse,
   type ConnectInstagramTokenBody,
   type ConnectInstagramTokenResponse,
   type ConnectKind,
@@ -272,6 +275,178 @@ function TokenPasteFlow({ choice, step, setStep, onDone, reconnect }: { choice: 
   );
 }
 
+/**
+ * token_paste with `tokenFlow: 'pick-page'` (platforms/facebook.md §2): (1) before you start, (2) paste
+ * the token, and pick a Page when it covers several, (3) confirmation. The server reads the expiry.
+ */
+function PagePickFlow({ choice, step, setStep, onDone, reconnect }: { choice: ConnectorChoice; step: number; setStep: (n: number) => void; onDone: () => void; reconnect: boolean }) {
+  const ui = connectorUi(choice.id);
+  const tz = useTimeZone();
+  const qc = useQueryClient();
+  const [token, setToken] = useState('');
+  const [show, setShow] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [guide, setGuide] = useState(false);
+  // Set when the token covers several Pages; the token stays in this form until the person picks one.
+  const [pages, setPages] = useState<{ id: string; name: string }[] | null>(null);
+  const [pageId, setPageId] = useState<string | undefined>(undefined);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [result, setResult] = useState<Extract<ConnectFacebookTokenResponse, { status: 'connected' }> | null>(null);
+  const { isOwner } = useMe();
+
+  const connect = useMutation({
+    mutationFn: (body: ConnectFacebookTokenBody) => api.connectFacebookToken({ body }),
+    onSuccess: (res) => {
+      if (res.status === 'choose_page') {
+        setPages(res.pages);
+        setPageId(undefined);
+        setPageError(null);
+        return;
+      }
+      setToken('');
+      setPages(null);
+      setResult(res);
+      setStep(2);
+      void qc.invalidateQueries({ queryKey: qk.channels });
+    },
+    onError: (err) => {
+      setToken('');
+      setPages(null);
+      setError(err instanceof ApiError ? [err.title, err.detail].filter(Boolean).join(': ') : 'Could not connect');
+    },
+  });
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (pages && pageId === undefined) {
+      setPageError('Choose the Page to connect');
+      return;
+    }
+    const parsed = connectFacebookTokenBodySchema.safeParse({ accessToken: token, ...(pages && pageId ? { pageId } : {}) });
+    const tokenIssue = parsed.success ? undefined : parsed.error.issues.find((i) => i.path[0] === 'accessToken');
+    setError(tokenIssue ? tokenIssue.message : null);
+    if (!parsed.success) return;
+    connect.mutate(parsed.data);
+  };
+
+  return (
+    <>
+      {step === 0 ? (
+        <div className="space-y-4">
+          {!isOwner ? (
+            <p className="rounded-control border border-tone-amber/30 bg-white/75 p-3 text-sm text-ink-2" role="note">
+              {choice.name} connects through the Meta app of this Cloudy's owner. Ask the owner to give your Facebook account a role on their app, then make a token as the guide shows and paste it on the next step.
+            </p>
+          ) : null}
+          <p className="text-sm text-ink-2">{reconnect ? 'Make a fresh long-lived token, then paste it on the next step. The channel keeps its history.' : 'This takes about 10 minutes the first time. Tick off each item:'}</p>
+          <ul className="space-y-2">
+            {(ui.connect.checklist ?? []).map((item) => (
+              <li key={item} className="flex items-start gap-2.5 rounded-control bg-white/70 p-3 text-sm text-ink">
+                <CheckCircle2 size={17} strokeWidth={1.75} className="mt-0.5 shrink-0 text-tone-emerald" aria-hidden="true" />
+                {item}
+              </li>
+            ))}
+          </ul>
+          {ui.connect.guide ? (
+            <Button variant="soft" icon={<BookOpen size={16} />} onClick={() => setGuide(true)}>
+              Open the step-by-step guide
+            </Button>
+          ) : null}
+        </div>
+      ) : step === 1 ? (
+        <form id="page-token-form" onSubmit={submit} className="space-y-4" noValidate>
+          <Field label="Access token" error={error} hint={ui.connect.tokenHelp} required>
+            <Input
+              type={show ? 'text' : 'password'}
+              value={token}
+              onChange={(e) => {
+                setToken(e.target.value);
+                setPages(null);
+              }}
+              autoComplete="off"
+              spellCheck={false}
+              autoCorrect="off"
+              autoCapitalize="off"
+              leading={<KeyRound size={15} strokeWidth={1.75} />}
+              trailing={
+                <button type="button" onClick={() => setShow((s) => !s)} className="cc-focus rounded-md p-1.5 text-muted-strong hover:text-ink" aria-label={show ? 'Hide token' : 'Show token'}>
+                  {show ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              }
+            />
+          </Field>
+          {pages ? (
+            <div>
+              <p id="page-choice" className="mb-1.5 text-xs font-bold text-ink-2">
+                This token covers several Pages. Which one? <span className="text-tone-rose">*</span>
+              </p>
+              <RadioCards
+                labelledBy="page-choice"
+                value={pageId}
+                onValueChange={(v) => {
+                  setPageId(v);
+                  setPageError(null);
+                }}
+                invalid={pageError !== null}
+                columns={2}
+                size="sm"
+                options={pages.map((p) => ({ value: p.id, label: p.name, description: `Page ${p.id}` }))}
+              />
+              <p className="mt-1.5 text-xs text-muted-strong">To connect another of these Pages later, paste the same token again.</p>
+              {pageError ? <p className="mt-1 text-xs font-semibold text-tone-rose">{pageError}</p> : null}
+            </div>
+          ) : null}
+          <p className="flex items-start gap-2 text-xs text-ink-2">
+            <ShieldCheck size={15} className="mt-0.5 shrink-0 text-tone-emerald" aria-hidden="true" />
+            The token goes straight to your Cloudy server, which checks it with {choice.name}. Only the Page's own token is stored, encrypted, and it is never shown again.
+          </p>
+          <p className="text-xs text-muted-strong">Needs: {choice.scopes.join(', ')}</p>
+        </form>
+      ) : result ? (
+        <motion.div initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }} transition={SPRING} className="relative flex flex-col items-center gap-3 py-4 text-center">
+          <Burst burstKey={1} />
+          <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white text-tone-emerald shadow-lg" aria-hidden="true">
+            <CheckCircle2 size={28} strokeWidth={1.75} />
+          </span>
+          <h3 className="text-lg font-extrabold text-ink">
+            {result.reconnected ? 'Reconnected' : 'Connected'} {result.page.name}
+          </h3>
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-left text-sm">
+            <dt className="font-semibold text-ink-2">Token expires</dt>
+            <dd className="text-ink">{!result.page.expiryKnown ? 'Meta did not say' : result.page.expiresAt ? `about ${formatDateTime(result.page.expiresAt, tz)}` : 'Never'}</dd>
+          </dl>
+          <p className="max-w-sm text-xs text-ink-2">
+            {result.page.expiresAt
+              ? 'Cloudy warns you two weeks and three days before it ends. Then make a new long-lived token and use Reconnect.'
+              : 'If Meta ever stops the token (a password change, or losing your role on the Page), Cloudy tells you and asks for a new one.'}
+          </p>
+        </motion.div>
+      ) : null}
+      <WizardFooter>
+        {step === 0 ? (
+          <Button variant="primary" iconRight={<ArrowRight size={16} />} onClick={() => setStep(1)}>
+            I'm ready
+          </Button>
+        ) : step === 1 ? (
+          <>
+            <Button variant="ghost" icon={<ArrowLeft size={16} />} onClick={() => setStep(0)}>
+              Back
+            </Button>
+            <Button type="submit" form="page-token-form" variant="primary" loading={connect.isPending}>
+              {pages ? 'Connect this Page' : 'Connect'}
+            </Button>
+          </>
+        ) : (
+          <Button variant="primary" onClick={onDone}>
+            Done
+          </Button>
+        )}
+      </WizardFooter>
+      {ui.connect.guide ? <GuideDrawer guide={ui.connect.guide} open={guide} onClose={() => setGuide(false)} /> : null}
+    </>
+  );
+}
+
 /** OAuth connectors: app credential first if missing, then the provider's consent screen. */
 function OAuthFlow({ choice, reconnectChannelId }: { choice: ConnectorChoice; reconnectChannelId?: string }) {
   const ui = connectorUi(choice.id);
@@ -434,6 +609,8 @@ export function ConnectWizard({ open, onClose, start }: { open: boolean; onClose
         <motion.div key={choice ? `${choice.id}-${step}` : 'pick'} initial={{ opacity: 0, x: 16 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -16 }} transition={SPRING}>
           {!choice ? (
             <Picker choices={items} pending={pending} onPick={(id) => setPicked(id)} />
+          ) : choice.connect === 'token_paste' && connectorUi(choice.id).connect.tokenFlow === 'pick-page' ? (
+            <PagePickFlow choice={choice} step={step} setStep={setStep} onDone={close} reconnect={Boolean(start?.reconnectChannelId)} />
           ) : choice.connect === 'token_paste' ? (
             <TokenPasteFlow choice={choice} step={step} setStep={setStep} onDone={close} reconnect={Boolean(start?.reconnectChannelId)} />
           ) : oauth ? (

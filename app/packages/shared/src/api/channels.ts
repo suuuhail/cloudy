@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { IDEMPOTENCY_STRATEGIES } from '../ledger';
 import { CONNECTOR_IDS } from '../platforms/types';
 import { SANDBOX_PROFILES } from '../platforms/sandbox';
+import { FACEBOOK_PAGE_ID_PATTERN } from '../platforms/facebook';
 import { INSTAGRAM_LIMITS, INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES } from '../platforms/instagram';
 import { channelHealthSchema, isoDateTimeSchema, jsonObjectSchema, nullableIsoDateTime, quotaSchema, uuidSchema } from './common';
 
@@ -236,6 +237,41 @@ export const connectInstagramTokenResponseSchema = z.object({
   }),
 });
 export type ConnectInstagramTokenResponse = z.infer<typeof connectInstagramTokenResponseSchema>;
+
+/**
+ * POST /api/connect/facebook/token (platforms/facebook.md §2). The token is a long-lived user token
+ * (or a Page token). Without `pageId`, a token that covers several Pages answers `choose_page`, and
+ * the person sends the same token again with the Page they picked. Only the Page's token is stored.
+ */
+export const connectFacebookTokenBodySchema = z.object({
+  accessToken: z.string().trim().min(20, 'That does not look like an access token').max(4096),
+  pageId: z.string().regex(FACEBOOK_PAGE_ID_PATTERN, 'Not a Facebook Page ID').optional(),
+});
+export type ConnectFacebookTokenBody = z.infer<typeof connectFacebookTokenBodySchema>;
+
+export const facebookPageChoiceSchema = z.object({ id: z.string(), name: z.string() });
+export type FacebookPageChoice = z.infer<typeof facebookPageChoiceSchema>;
+
+export const connectFacebookTokenResponseSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('connected'),
+    channel: channelSchema,
+    /** True when an existing channel (same Page) got the new token. */
+    reconnected: z.boolean(),
+    page: z.object({
+      name: z.string(),
+      /** When Meta says the token runs out; null when it does not, or when Meta did not say (`expiryKnown`). */
+      expiresAt: isoDateTimeSchema.nullable(),
+      expiryKnown: z.boolean(),
+    }),
+  }),
+  z.object({
+    status: z.literal('choose_page'),
+    /** The Pages this token can post to (names and ids only; never a token). */
+    pages: z.array(facebookPageChoiceSchema).min(2),
+  }),
+]);
+export type ConnectFacebookTokenResponse = z.infer<typeof connectFacebookTokenResponseSchema>;
 
 /** GET /api/connect/youtube/start: 302 to Google. Optional channel to reconnect. */
 export const youtubeStartQuerySchema = z.object({

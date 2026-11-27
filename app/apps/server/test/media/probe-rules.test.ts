@@ -226,10 +226,12 @@ describe('rules: YouTube', () => {
 describe('fix profiles', () => {
   it('derives one consistent profile table from the platform data', () => {
     expect(MEDIA_FIX_PROFILE_CONFLICTS).toEqual([]);
-    expect([...MEDIA_FIX_PROFILES.keys()].sort()).toEqual(['ig_image_jpeg', 'ig_reel_h264', 'li_image_jpeg', 'li_video_mp4', 'sandbox_mp4', 'yt_mp4']);
+    expect([...MEDIA_FIX_PROFILES.keys()].sort()).toEqual(['fb_image_jpeg', 'fb_reel_h264', 'ig_image_jpeg', 'ig_reel_h264', 'li_image_jpeg', 'li_video_mp4', 'sandbox_mp4', 'yt_mp4']);
     expect(MEDIA_FIX_PROFILES.get('li_image_jpeg')).toMatchObject({ kind: 'image', mime: 'image/jpeg', ext: 'jpg' });
     expect(MEDIA_FIX_PROFILES.get('li_video_mp4')).toMatchObject({ kind: 'video', mime: 'video/mp4', ext: 'mp4' });
     expect(MEDIA_FIX_PROFILES.get('ig_image_jpeg')).toMatchObject({ kind: 'image', mime: 'image/jpeg', ext: 'jpg' });
     expect(MEDIA_FIX_PROFILES.get('ig_reel_h264')).toMatchObject({ kind: 'video', mime: 'video/mp4', ext: 'mp4' });
+    expect(MEDIA_FIX_PROFILES.get('fb_image_jpeg')).toMatchObject({ kind: 'image', mime: 'image/jpeg', ext: 'jpg', usedBy: [{ connectorId: 'facebook', postTypeId: 'image' }] });
+    expect(MEDIA_FIX_PROFILES.get('fb_reel_h264')).toMatchObject({ kind: 'video', mime: 'video/mp4', ext: 'mp4', usedBy: [{ connectorId: 'facebook', postTypeId: 'reel' }] });
   });
 });

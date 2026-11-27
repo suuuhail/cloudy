@@ -7,7 +7,7 @@ import type { z } from 'zod';
 import type { AssetKind, IdempotencyStrategy } from '../ledger';
 import type { TextCounting } from '../text';
 
-export const CONNECTOR_IDS = ['instagram', 'youtube', 'linkedin', 'sandbox'] as const;
+export const CONNECTOR_IDS = ['instagram', 'youtube', 'linkedin', 'facebook', 'sandbox'] as const;
 export type ConnectorId = (typeof CONNECTOR_IDS)[number];
 
 /**

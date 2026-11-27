@@ -23,7 +23,7 @@ import { cmdCrMap, cmdCrSession } from './cr';
 import { loadBatch, loadPostingRules, timingFor, zoneLabel, type Batch, type PostingRules } from './files';
 import { DEFAULT_BASE_URL, forgetKey, loadConfig, looksLikeKey, readKey, readSecretLine, saveConfig, storeKey, type Config } from './keystore';
 import { loadLedger, postKey, saveLedger, type Ledger, type LedgerPost } from './ledger';
-import { videoFacts, videoFindings, type VideoFacts } from './media';
+import { facebookSkipReason, videoFacts, videoFindings, type VideoFacts } from './media';
 import { detailsFromProfile, loadProfile, resolveChannels } from './profile';
 import { campaignFindings, clipFindings, duplicateTitleFindings, instagramText, type Finding } from './rules';
 import { formatLocal, parseWindow, planTimes } from './timeplan';
@@ -31,9 +31,9 @@ import { formatLocal, parseWindow, planTimes } from './timeplan';
 const MINUTE = 60_000;
 /** States that hold a time on a channel (everything but drafts and posts that will never go out). */
 const HOLDS_TIME = new Set(['scheduled', 'awaiting_approval', 'preparing', 'ready', 'blocked', 'publishing', 'retry_wait', 'paused', 'needs_review', 'partially_published', 'published']);
-const PLATFORM_NAME = { instagram: 'Instagram', youtube: 'YouTube' } as const;
+const PLATFORM_NAME = { instagram: 'Instagram', youtube: 'YouTube', facebook: 'Facebook' } as const;
 
-type Platform = 'instagram' | 'youtube';
+type Platform = 'instagram' | 'youtube' | 'facebook';
 interface Target {
   channel: Channel;
   platform: Platform;
@@ -115,7 +115,7 @@ async function context(target: string): Promise<Ctx> {
   for (const id of campaign.details.channelIds) {
     const ch = live.get(id);
     if (!ch) continue;
-    if (ch.connectorId !== 'instagram' && ch.connectorId !== 'youtube') continue;
+    if (ch.connectorId !== 'instagram' && ch.connectorId !== 'youtube' && ch.connectorId !== 'facebook') continue;
     if (campaign.details.platforms[ch.connectorId] !== 'cloudy') continue;
     targets.push({ channel: ch, platform: ch.connectorId, label: `${label(ch)} (${PLATFORM_NAME[ch.connectorId]})` });
   }
@@ -139,11 +139,12 @@ async function runCheck(ctx: Ctx, quiet = false): Promise<{ findings: Finding[];
   const facts = new Map<string, VideoFacts | null>();
   const youtube = d.platforms.youtube === 'cloudy';
   const instagram = d.platforms.instagram === 'cloudy';
+  const facebook = ctx.targets.some((t) => t.platform === 'facebook');
   for (const clip of activeClips(ctx)) {
     const path = join(ctx.batch.dir, clip.file);
     const f = await videoFacts(path).catch(() => null);
     facts.set(clip.id, f);
-    findings.push(...videoFindings(clip.id, path, f, { youtube, instagram }));
+    findings.push(...videoFindings(clip.id, path, f, { youtube, instagram, facebook }));
     findings.push(...clipFindings(d, { id: clip.id, title: clip.title ?? null, caption: clip.caption }));
   }
   findings.push(...duplicateTitleFindings(d, activeClips(ctx).map((c) => ({ id: c.id, title: c.title ?? null, caption: c.caption }))));
@@ -152,7 +153,7 @@ async function runCheck(ctx: Ctx, quiet = false): Promise<{ findings: Finding[];
     console.log(`${ctx.campaign.name} · batch ${ctx.batch.name} · ${activeClips(ctx).length} clips (${ctx.batch.posts.clips.length - activeClips(ctx).length} skipped) · ${ctx.targets.map((t) => t.label).join(', ') || 'no channels'}`);
     printFindings(findings);
     console.log(errors ? `${errors} error(s): nothing can be handed off until they are fixed.` : 'Check passed.');
-    const manual = (['tiktok', 'x', 'instagram', 'youtube'] as const).filter((p) => d.platforms[p] === 'manual');
+    const manual = (['tiktok', 'x', 'instagram', 'youtube', 'facebook'] as const).filter((p) => d.platforms[p] === 'manual');
     if (manual.length) console.log(`By hand: post to ${manual.join(', ')} yourself.`);
     for (const b of d.byHand) console.log(`By hand: ${b}`);
   }
@@ -163,8 +164,19 @@ function clientRef(ctx: Ctx, clipId: string, channelId: string): string {
   return `cp/${ctx.campaign.id}/${ctx.batch.name}/${clipId}/${channelId}`;
 }
 
+/** A clip's Facebook posts that are left out (too long, too short or too small for a reel), with why. */
+function facebookSkips(ctx: Ctx, facts: ReadonlyMap<string, VideoFacts | null>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const clip of activeClips(ctx)) {
+    const why = facebookSkipReason(facts.get(clip.id) ?? null);
+    if (!why) continue;
+    for (const t of ctx.targets) if (t.platform === 'facebook') out.set(postKey(clip.id, t.channel.id), `${clip.id} is not posted to ${t.label}: ${why}`);
+  }
+  return out;
+}
+
 async function cmdPlan(ctx: Ctx, replan: boolean): Promise<void> {
-  const { findings } = await runCheck(ctx, true);
+  const { findings, facts } = await runCheck(ctx, true);
   const errors = findings.filter((f) => f.level === 'error');
   if (errors.length) {
     printFindings(errors);
@@ -195,6 +207,7 @@ async function cmdPlan(ctx: Ctx, replan: boolean): Promise<void> {
     }
   }
   const d = ctx.campaign.details;
+  const skips = facebookSkips(ctx, facts);
   const entries = planTimes({
     now,
     timeZone: r.timezone,
@@ -208,6 +221,7 @@ async function cmdPlan(ctx: Ctx, replan: boolean): Promise<void> {
     clipIds: activeClips(ctx).map((c) => c.id),
     booked,
     keep,
+    skip: new Set(skips.keys()),
   });
   ctx.ledger.plan = { createdAt: new Date(now).toISOString(), entries: entries.map((e) => ({ clipId: e.clipId, channelId: e.channelId, at: e.at === null ? null : new Date(e.at).toISOString() })) };
   saveLedger(ctx.batch.dir, ctx.ledger);
@@ -219,6 +233,7 @@ async function cmdPlan(ctx: Ctx, replan: boolean): Promise<void> {
     rows.push([e.clipId, byId.get(e.channelId) ?? e.channelId, ...zones.map((z, i) => (e.at === null ? (i === 0 ? 'no free time' : '') : formatLocal(e.at, z.zone))), e.kept ? 'kept' : '']);
   }
   console.log(table(rows));
+  for (const why of skips.values()) console.log(why);
   const none = entries.filter((e) => e.at === null).length;
   if (none) console.log(`${none} post(s) found no free time within ${r.horizonDays} days${d.endsOn ? ` or before ${d.endsOn}` : ''}: they stay drafts; plan again in a few days.`);
   if (d.gate === 'submit-after-post') {
@@ -231,6 +246,8 @@ async function cmdPlan(ctx: Ctx, replan: boolean): Promise<void> {
 
 function settingsFor(ctx: Ctx, t: Target, clip: { title?: string | null | undefined }): Record<string, unknown> {
   if (t.platform === 'youtube') return { title: (clip.title ?? '').trim(), privacy: ctx.rules.youtube.privacy, madeForKids: ctx.rules.youtube.madeForKids };
+  // A Facebook reel: its text is the Instagram text (title, empty line, caption); no title, place or track.
+  if (t.platform === 'facebook') return { postType: 'reel' };
   const place = ctx.campaign.details.place ? ctx.rules.places[ctx.campaign.details.place] : undefined;
   const track = ctx.campaign.details.audio === 'track-ok' ? ctx.batch.posts.instagramAudio : undefined;
   return { postType: 'reel', shareToFeed: true, ...(place ? { location: place } : {}), ...(track ? { audio: track } : {}) };
@@ -270,7 +287,7 @@ async function cmdStage(ctx: Ctx): Promise<void> {
       const res = await ctx.api
         .createPiece({
           title: `${clip.id} ${clip.title ?? ''}`.trim().slice(0, 120),
-          text: t.platform === 'instagram' ? instagramText(clip) : clip.caption.trim(),
+          text: t.platform === 'youtube' ? clip.caption.trim() : instagramText(clip),
           assets: [{ assetId: asset.assetId }],
           targets: [{ channelId: t.channel.id, settings: settingsFor(ctx, t, clip) }],
           schedule: at ? { mode: 'draft', at } : { mode: 'draft' },

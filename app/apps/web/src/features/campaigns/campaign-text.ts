@@ -4,6 +4,7 @@ import type { CampaignGate, CampaignPlatform, CaptionPart } from '@cloudclipp/sh
 export const PLATFORM_TEXT: Readonly<Record<CampaignPlatform, string>> = {
   instagram: 'Instagram',
   youtube: 'YouTube',
+  facebook: 'Facebook',
   tiktok: 'TikTok',
   x: 'X',
 };

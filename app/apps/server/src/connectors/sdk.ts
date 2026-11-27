@@ -206,9 +206,10 @@ export interface RefreshCtx extends BaseCtx {
 export type ConnectInput =
   /**
    * `expiresAt`: the token's expiry as the owner stated it (null: it does not expire). Present when
-   * the platform cannot report it (platforms/instagram.md §3).
+   * the platform cannot report it (platforms/instagram.md §3). `accountId`: which of the token's
+   * accounts to connect, when it covers several (platforms/facebook.md §2: a Page).
    */
-  | { kind: 'token'; accessToken: string; expiresAt?: Date | null }
+  | { kind: 'token'; accessToken: string; expiresAt?: Date | null; accountId?: string }
   /** `codeVerifier` is present only for platforms whose sign-in uses PKCE. */
   | { kind: 'oauth_code'; code: string; redirectUri: string; codeVerifier?: string }
   | { kind: 'none'; options: JsonObject };
@@ -435,6 +436,21 @@ export class ConnectorError extends Error {
     if (opts.field !== undefined) this.field = opts.field;
     if (opts.rule !== undefined) this.rule = opts.rule;
     if (opts.status !== undefined) this.status = opts.status;
+  }
+}
+
+/**
+ * Thrown by `connect` when the token covers several accounts and none was chosen
+ * (platforms/facebook.md §2). Carries names and ids only, never a token; the route answers with the
+ * list and the person connects again with `accountId`.
+ */
+export class AccountChoiceNeeded extends Error {
+  readonly accounts: readonly { id: string; name: string }[];
+
+  constructor(accounts: readonly { id: string; name: string }[]) {
+    super('choose an account');
+    this.name = 'AccountChoiceNeeded';
+    this.accounts = accounts;
   }
 }
 

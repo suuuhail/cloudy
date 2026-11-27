@@ -46,7 +46,7 @@ async function addCampaign(cookie: string, name: string): Promise<string> {
   return ((await res.json()) as { campaign: { id: string } }).campaign.id;
 }
 
-async function addChannel(workspaceId: string, connectorId: 'instagram' | 'youtube', displayName: string): Promise<string> {
+async function addChannel(workspaceId: string, connectorId: 'instagram' | 'youtube' | 'facebook', displayName: string): Promise<string> {
   const id = randomUUID();
   await tdb().dbs.owner.insertInto('channel').values({ id, workspace_id: workspaceId, connector_id: connectorId, external_id: `ext-${id}`, display_name: displayName, handle: displayName.toLowerCase() }).execute();
   return id;
@@ -190,6 +190,23 @@ describe('campaign details', () => {
     const ok = await put(owner, id, details({ platforms: { instagram: 'cloudy', youtube: 'cloudy', tiktok: 'manual' }, onePerPlatform: false, channelIds: [ig1, ig2, yt], title: { maxChars: 50, style: 'teaser' } }));
     expect(ok.status, await ok.clone().text()).toBe(200);
     expect(((await ok.json()) as CampaignDetailResponse).campaign.channels.map((c) => c.id)).toEqual([ig1, ig2, yt]);
+  });
+
+  it('takes a Facebook Page as a channel once Facebook is set to Cloudy posts it (ADR 0015)', async () => {
+    const id = await addCampaign(owner, 'With Facebook');
+    const ig = await addChannel(ownerWs, 'instagram', 'FB Test IG');
+    const fb = await addChannel(ownerWs, 'facebook', 'FB Test Page');
+    const off = await put(owner, id, details({ channelIds: [ig, fb] }));
+    expect(off.status).toBe(422);
+    expect(await problemCode(off)).toBe('channel_not_routed');
+    const ok = await put(owner, id, details({ platforms: { instagram: 'cloudy', facebook: 'cloudy' }, channelIds: [ig, fb] }));
+    expect(ok.status, await ok.clone().text()).toBe(200);
+    const saved = ((await ok.json()) as CampaignDetailResponse).campaign;
+    expect(saved.details.platforms).toEqual({ instagram: 'cloudy', facebook: 'cloudy' });
+    expect(saved.channels.map((c) => [c.id, c.connectorId])).toEqual([
+      [ig, 'instagram'],
+      [fb, 'facebook'],
+    ]);
   });
 
   it('checks the values themselves', async () => {
