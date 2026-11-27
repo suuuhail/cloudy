@@ -28,6 +28,7 @@ import { claimJobs, ENGINE_QUEUE_NAMES, newWorkerId, QUEUE_NAMES, QueueWorker, t
 import { runReconcile } from './reconcile';
 import { runRefresh } from './refresh';
 import { sweep as sweeperPass, type SweepResult } from './sweeper';
+import { runTakeBack } from './take-back';
 import { runVerify } from './verify';
 import { consumeWakes, WAKE_POLL_MS } from './wake';
 
@@ -165,6 +166,9 @@ export class Engine {
         return;
       case QUEUE_NAMES.refresh:
         if (data.credentialId) await runRefresh(core, { credentialId: data.credentialId, workspaceId });
+        return;
+      case QUEUE_NAMES.takeBack:
+        if (data.deliveryId) await runTakeBack(core, timerJob(workspaceId, data));
         return;
       default:
         core.log.warn({ queue }, 'unknown engine queue');
@@ -313,6 +317,7 @@ export class Engine {
         [QUEUE_NAMES.verify]: c.verify,
         [QUEUE_NAMES.precheck]: c.precheck,
         [QUEUE_NAMES.refresh]: c.refresh,
+        [QUEUE_NAMES.takeBack]: c.takeBack,
       },
       handler: (queue, data) => this.runJob(queue, data),
       onError: (err, job) => log.error({ err, queue: job.queue, job_id: job.id }, 'engine job failed'),

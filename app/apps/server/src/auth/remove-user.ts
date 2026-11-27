@@ -46,6 +46,7 @@ const CANCELLABLE_STATES: readonly DeliveryState[] = DELIVERY_STATES.filter((s) 
  */
 export const WORKSPACE_DELETE_ORDER = [
   'attempt',
+  'take_back',
   'part_asset',
   'piece_asset',
   'engine_timer',

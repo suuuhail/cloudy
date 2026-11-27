@@ -16,9 +16,11 @@ import {
   type StateChange,
   type ValidationResult,
   type Variant,
+  TAKE_BACK_REQUEST_CUTOFF_MS,
 } from '@cloudclipp/shared';
 import { validationResultSchema } from '@cloudclipp/shared';
 import { campaignRefs } from '../campaigns';
+import { getConnector, isKnownConnector } from '../connectors/registry';
 import type { Queryable } from '../db/index';
 import type { AssetRow, AttemptRow, ChannelRow, DeliveryRow, DeliveryStateChangeRow, JsonObject, PartRow, PieceRow, VariantRow } from '../db/types';
 import { redactString } from '../log';
@@ -144,20 +146,33 @@ export function isInFlight(state: DeliveryRow['state'], openAttempts: number): b
   return openAttempts > 0 && state !== 'needs_review';
 }
 
+/**
+ * Whether Unschedule and Cancel may be offered for a post the platform holds for its time: they
+ * take it back first (engine.md §13.3, ADR 0014). The action checks all of it again.
+ */
+export function canOfferTakeBack(d: Pick<DeliveryRow, 'state' | 'platform_scheduled' | 'due_at'>, connectorId: string, anyPartLive: boolean, alreadyWaiting: boolean, now: Date): boolean {
+  if (d.state !== 'ready' || !d.platform_scheduled || !anyPartLive || alreadyWaiting) return false;
+  if (!isKnownConnector(connectorId) || typeof getConnector(connectorId).takeBack !== 'function') return false;
+  return d.due_at.getTime() - now.getTime() >= TAKE_BACK_REQUEST_CUTOFF_MS;
+}
+
 /** Summaries for a list of deliveries (a handful of queries, not one per delivery). */
-export async function deliverySummaries(trx: Queryable, workspaceId: string, rows: readonly DeliveryRow[]): Promise<DeliverySummary[]> {
+export async function deliverySummaries(trx: Queryable, workspaceId: string, rows: readonly DeliveryRow[], now: Date = new Date()): Promise<DeliverySummary[]> {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
   const pieceIds = [...new Set(rows.map((r) => r.piece_id))];
   const channelIds = [...new Set(rows.map((r) => r.channel_id))];
-  const [channels, pieces, variants, parts, pieceAssets] = await Promise.all([
+  const [channels, pieces, variants, parts, pieceAssets, takeBacks] = await Promise.all([
     trx.selectFrom('channel').select(['id', 'connector_id', 'display_name', 'handle', 'avatar_url']).where('workspace_id', '=', workspaceId).where('id', 'in', channelIds).execute(),
     trx.selectFrom('piece').select(['id', 'base_text', 'campaign_id']).where('workspace_id', '=', workspaceId).where('id', 'in', pieceIds).execute(),
     trx.selectFrom('variant').select(['piece_id', 'channel_id', 'overrides']).where('workspace_id', '=', workspaceId).where('piece_id', 'in', pieceIds).execute(),
     // Replaced parts (a failed native schedule) are history: not live, not the root.
     trx.selectFrom('part').select(['id', 'delivery_id', 'seq', 'state', 'permalink']).where('workspace_id', '=', workspaceId).where('delivery_id', 'in', ids).where('state', '<>', 'replaced').orderBy('seq').execute(),
     trx.selectFrom('piece_asset').select(['piece_id', 'asset_id', 'position']).where('workspace_id', '=', workspaceId).where('piece_id', 'in', pieceIds).orderBy('position').execute(),
+    // A take-back already waiting (engine.md §13.3): its buttons stay hidden until it is done.
+    trx.selectFrom('engine_timer').select(['delivery_id']).where('workspace_id', '=', workspaceId).where('delivery_id', 'in', ids).where('kind', '=', 'take_back').execute(),
   ]);
+  const takingBack = new Set(takeBacks.map((t) => t.delivery_id));
   const partIds = parts.map((p) => p.id);
   const attempts = partIds.length
     ? await trx.selectFrom('attempt').select(['part_id', 'outcome']).where('workspace_id', '=', workspaceId).where('part_id', 'in', partIds).where('outcome', 'in', ['dispatching', 'unknown', 'accepted', 'reconciled_found']).execute()
@@ -186,6 +201,7 @@ export async function deliverySummaries(trx: Queryable, workspaceId: string, row
     const root = parts.find((p) => p.delivery_id === d.id);
     const live = liveByDelivery.has(d.id);
     const inFlight = isInFlight(d.state, openByDelivery.get(d.id) ?? 0);
+    const takeBack = canOfferTakeBack(d, ch.connector_id, live, takingBack.has(d.id), now);
     const thumb = pieceAssets.find((pa) => pa.piece_id === d.piece_id);
     const snippet = [...text].slice(0, 140).join('');
     return [
@@ -210,7 +226,7 @@ export async function deliverySummaries(trx: Queryable, workspaceId: string, row
         permalink: root?.permalink ?? null,
         anyPartLive: live,
         inFlight,
-        allowedActions: allowedActions(d.state, { anyPartLive: live, inFlight }),
+        allowedActions: allowedActions(d.state, { anyPartLive: live, inFlight, takeBack }),
         campaign: (piece.campaign_id ? campaignById.get(piece.campaign_id) : undefined) ?? null,
         createdAt: iso(d.created_at),
         updatedAt: iso(d.updated_at),
@@ -219,8 +235,8 @@ export async function deliverySummaries(trx: Queryable, workspaceId: string, row
   });
 }
 
-export async function deliverySummary(trx: Queryable, workspaceId: string, row: DeliveryRow): Promise<DeliverySummary> {
-  const [s] = await deliverySummaries(trx, workspaceId, [row]);
+export async function deliverySummary(trx: Queryable, workspaceId: string, row: DeliveryRow, now: Date = new Date()): Promise<DeliverySummary> {
+  const [s] = await deliverySummaries(trx, workspaceId, [row], now);
   if (!s) throw new Error(`delivery ${row.id} has no channel or piece`);
   return s;
 }

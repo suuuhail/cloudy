@@ -10,6 +10,8 @@ import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
   DELIVERY_STATES,
+  TAKE_BACK_JOB_CUTOFF_MS,
+  TAKE_BACK_REQUEST_CUTOFF_MS,
   TERMINAL_STATES,
   TRANSITION_ACTORS,
   TRANSITIONS,
@@ -196,11 +198,18 @@ describe('transition table', () => {
 describe('allowedActions', () => {
   it('only offers actions the guard accepts', () => {
     fc.assert(
-      fc.property(stateArb, fc.boolean(), fc.boolean(), (state, live, inFlight) => {
-        const actions = allowedActions(state, { anyPartLive: live, inFlight });
-        const ctx = { anyPartLive: live, actor: 'user' as const };
+      fc.property(stateArb, fc.boolean(), fc.boolean(), fc.boolean(), (state, live, inFlight, takeBack) => {
+        const actions = allowedActions(state, { anyPartLive: live, inFlight, takeBack });
+        // A take-back (engine.md §13.3) replaces the live part before the transition: the guard then
+        // sees no live part, and only for a `ready` post with a live part.
+        const tookBack = takeBack && live && state === 'ready' && !inFlight;
+        const ctx = { anyPartLive: tookBack ? false : live, actor: 'user' as const };
         if (actions.includes('cancel')) expect(canTransition(state, 'cancelled', ctx)).toBe(true);
         if (actions.includes('unschedule')) expect(canTransition(state, 'draft', ctx)).toBe(true);
+        if (live && !tookBack) {
+          expect(actions).not.toContain('cancel');
+          expect(actions).not.toContain('unschedule');
+        }
         if (actions.includes('resolve_live')) expect(state).toBe('needs_review');
         if (actions.includes('resolve_not_posted')) expect(state).toBe('needs_review');
         if (actions.includes('resume') || actions.includes('skip_remaining')) expect(state).toBe('partially_published');
@@ -230,5 +239,18 @@ describe('allowedActions', () => {
       expect(actions, state).not.toContain('cancel');
       expect(canTransition(state, 'draft', { anyPartLive: true, actor: 'user', trigger: 'unschedule' }), state).toBe(false);
     }
+  });
+
+  it('offers cancel and unschedule for a post the platform holds only when the server says it can be taken back (engine.md §13.3)', () => {
+    expect(allowedActions('ready', { anyPartLive: true, takeBack: true })).toEqual(['cancel', 'unschedule']);
+    expect(allowedActions('ready', { anyPartLive: true, takeBack: false })).toEqual([]);
+    expect(allowedActions('ready', { anyPartLive: true, inFlight: true, takeBack: true })).toEqual([]);
+    // Never an edit: the content and time on the platform cannot change.
+    expect(allowedActions('ready', { anyPartLive: true, takeBack: true })).not.toContain('reschedule');
+    // Only `ready` (native scheduling); a live thread root in another state stays as it was.
+    for (const state of ['scheduled', 'blocked', 'awaiting_approval', 'retry_wait', 'paused'] as DeliveryState[]) {
+      expect(allowedActions(state, { anyPartLive: true, takeBack: true }), state).toEqual(allowedActions(state, { anyPartLive: true }));
+    }
+    expect(TAKE_BACK_JOB_CUTOFF_MS).toBeLessThan(TAKE_BACK_REQUEST_CUTOFF_MS);
   });
 });

@@ -10,7 +10,9 @@
  *              without any new attempt (engine.md §10: "reconciled_absent plus a new attempt").
  *  R-NATIVE-2  "unschedule" is accepted for a natively scheduled delivery: it moves to `draft` while
  *              the platform still publishes the post at the due time (published without permission,
- *              and the delivery sits in draft forever: silent).
+ *              and the delivery sits in draft forever: silent). First fixed by refusing it; since
+ *              2026-11-26 (ADR 0014, engine.md §13.3) it takes the post back from the platform first,
+ *              so the delivery reaches `draft` only once the platform no longer has the post.
  *  R-NATIVE-3  an edit of a natively scheduled piece returns ok, but the platform publishes the old
  *              content (§13.1: edits allowed only while no part is live; nothing tells the user).
  */
@@ -105,10 +107,13 @@ describe('review: native scheduling + user actions', () => {
     const post = h.platform.posts().find((p) => p.partKey === s.key);
     const liveOnPlatform = !!post && !post.removed && (post.publishAt === null || Date.parse(post.publishAt) <= h.clock.t);
     console.info('R-NATIVE-2', JSON.stringify({ refused, stateAfterAction: afterAction.state, finalState: d.state, platform_scheduled: d.platform_scheduled, liveOnPlatform, trail: await stateTrail(h, s.id) }));
-    expect(liveOnPlatform).toBe(true);
-    // Safe readings: refuse the unschedule (a part is live), or keep tracking the post. A draft with a
-    // post that went live on the platform is "published without permission" and silent.
-    expect(refused || d.state !== 'draft', 'unschedule accepted and the delivery sits in draft while the platform published it').toBe(true);
+    // A draft with a post that went live on the platform is "published without permission" and silent.
+    expect(liveOnPlatform && d.state === 'draft', 'the delivery sits in draft while the platform published it').toBe(false);
+    // Today: the request is accepted, the delivery waits in ready until the post is taken back.
+    expect(refused).toBe(false);
+    expect(afterAction.state).toBe('ready');
+    expect(d.state).toBe('draft');
+    expect(liveOnPlatform).toBe(false);
   });
 
   it('R-NATIVE-4: an undeterminable native commit is reported before the due time, not at it', async () => {

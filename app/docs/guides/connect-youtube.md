@@ -26,9 +26,10 @@
    - App name: `Cloudy`; user support email: yours;
    - Audience: **External**;
    - Contact email: yours, then **Create**.
-2. **Data access → Add or remove scopes**. Add these two, then **Save**:
+2. **Data access → Add or remove scopes**. Add these three, then **Save**:
    - `https://www.googleapis.com/auth/youtube.upload`
    - `https://www.googleapis.com/auth/youtube.readonly`
+   - `https://www.googleapis.com/auth/youtube.force-ssl` (lets Cloudy delete a video it uploaded early when you unschedule or cancel the post; see "How scheduling works on YouTube")
 3. **Audience:**
    - While the app is in **Testing**, add your own Google account under **Test users**.
    - **Recommended:** click **Publish app** to move it to **In production**.
@@ -67,6 +68,7 @@ Each channel is its own channel card, and all of them use the same Google app fr
 ## How scheduling works on YouTube
 
 - **Public + scheduled:** Cloudy uploads the video about an hour early as *private*, with YouTube's own "publish at" time. **YouTube makes it public at exactly the scheduled minute, even if Cloudy is down by then.** Cloudy checks afterwards and marks it published.
+- **Changing your mind after the early upload:** **Unschedule** or **Cancel** still works until 5 minutes before the post time. Cloudy deletes the private video from YouTube first (it never deletes a video that is already public), then moves the post to drafts or cancels it. This needs the `youtube.force-ssl` permission from Step 3: a channel connected before 2026-11-26 must be **reconnected once** (Channels → the channel card → Reconnect). If Cloudy can't take the video back, it tells you at once that the video will still go public at its time.
 - **Unlisted or private + scheduled, or "Post now":** Cloudy uploads at the scheduled time. Cloudy's publisher (the every-minute cron job on Hostinger) must be running then.
 - **Shorts:** videos of 3 minutes or less in vertical or square format appear as Shorts automatically. Cloudy warns above 2:55, because videos close to 3:00 can end up as regular videos.
 
@@ -84,6 +86,7 @@ Each channel is its own channel card, and all of them use the same Google app fr
 | "Google revoked access (or the 7-day Testing limit passed)" | Do Step 3's **Publish app**, then **Reconnect** on the channel card. |
 | "YouTube API daily quota used up" / "upload limit" | Wait for the daily reset (midnight Pacific time). Posts wait and retry while still within their lateness window. |
 | "Access blocked: Cloudy has not completed the Google verification process" | You're in Testing and your account isn't a test user. Add it under **Audience → Test users**, or publish the app (Step 3). |
+| "Couldn't take it back from YouTube: reconnect this YouTube channel" | Add the third scope in Step 3 if it is missing, then **Reconnect** the channel and allow everything Google asks for. Then press Unschedule or Cancel again (until 5 minutes before the post time). |
 | Uploaded video stays private after its scheduled time | Open the delivery: Cloudy marks it **needs review** and shows YouTube's status. Unverified projects used to be forced private; Google lifted this on 2026-11-02. If you still see it, verify your channel. |
 
 ## Later: going public

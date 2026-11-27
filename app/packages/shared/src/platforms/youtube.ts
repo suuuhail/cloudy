@@ -43,7 +43,13 @@ export type YoutubePrivacy = (typeof YOUTUBE_PRIVACY)[number];
 export const YOUTUBE_OAUTH_SCOPES = [
   'https://www.googleapis.com/auth/youtube.upload',
   'https://www.googleapis.com/auth/youtube.readonly',
+  // Only for taking back a video uploaded early for its publish time (platforms/youtube.md §3.1,
+  // ADR 0014): the two above cannot delete a video.
+  'https://www.googleapis.com/auth/youtube.force-ssl',
 ] as const;
+
+/** The scope a take-back needs (videos.delete). A channel connected without it still uploads. */
+export const YOUTUBE_MANAGE_SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
 
 const noAngleBrackets = (v: string) => !hasAngleBrackets(v);
 

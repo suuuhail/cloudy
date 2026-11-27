@@ -13,6 +13,8 @@
  * | reconcile      | status probe of the session: 200/201 found, 308 absent (resume), 404/410 lookup in   |
  * |                | the uploads playlist (title + publishedAt), two absent reads, else unknowable        |
  * | verify         | GET videos?part=status,processingDetails                                            |
+ * | takeBack       | GET videos?part=status; DELETE videos?id= only while still private; read again after |
+ * |                | an unclear delete (platforms/youtube.md §3.1, engine.md §13.3). Needs force-ssl      |
  *
  * The irreversible step is the completion of the upload (the final chunk). Starting a session
  * creates nothing. **The session URI must be stored in `prepared_ref` before any bytes are sent**:
@@ -58,6 +60,7 @@ import {
   type ProbeResult,
   type ReconcileResult,
   type RefreshCtx,
+  type TakeBackResult,
   type VerifyResult,
 } from '../sdk';
 import * as api from './api';
@@ -234,6 +237,38 @@ function privacyOf(settings: unknown): string | null {
   if (settings === null || typeof settings !== 'object') return null;
   const p = (settings as { privacy?: unknown }).privacy;
   return typeof p === 'string' ? p : null;
+}
+
+const TAKE_BACK_PERMISSION_MESSAGE = 'YouTube did not let Cloudy delete the video. Reconnect this YouTube channel and allow Cloudy to manage your videos, then try again.';
+
+type PrivacyRead = { kind: 'gone' } | { kind: 'there'; privacy: string | undefined } | { kind: 'error'; errorKind: NonUnknownKind; message: string };
+
+/** The take-back read (platforms/youtube.md §3.1 step 1): videos.list, 1 unit. */
+async function readPrivacy(ctx: Ctx, id: string): Promise<PrivacyRead> {
+  try {
+    const token = await ctx.getAccessToken();
+    const res = await call(() => api.videosStatus(ctx.http, { token, videoId: id, signal: ctx.signal }));
+    if (!res.ok) {
+      const err = errorFromResponse(res, ctx.now());
+      return { kind: 'error', errorKind: nonUnknown(err.kind), message: err.userMessage };
+    }
+    const parsed = api.videosListSchema.safeParse(res.json);
+    if (!parsed.success) return { kind: 'error', errorKind: 'transient', message: 'YouTube returned an unreadable video list.' };
+    const v = parsed.data.items.find((i) => i.id === id);
+    if (!v || v.status?.uploadStatus === 'deleted') return { kind: 'gone' };
+    return { kind: 'there', privacy: v.status?.privacyStatus };
+  } catch (err) {
+    if (err instanceof ConnectorError) return { kind: 'error', errorKind: nonUnknown(err.kind), message: err.userMessage };
+    throw err;
+  }
+}
+
+/** §3.1 step 3: the delete timed out, was cut off or got a 5xx. Read again to find out. */
+async function afterUnclearDelete(ctx: Ctx, id: string): Promise<TakeBackResult> {
+  const again = await readPrivacy(ctx, id);
+  if (again.kind === 'gone') return { status: 'taken_back', how: 'deleted' };
+  if (again.kind === 'there') return { status: 'not_taken_back', kind: 'transient', reason: 'YouTube did not confirm the delete, and the video is still there.' };
+  return { status: 'unknown', reason: `YouTube did not answer the delete, and the read after it failed too (${again.message}).` };
 }
 
 /**
@@ -753,6 +788,40 @@ export function createYoutubeConnector(options: YoutubeConnectorOptions = {}): Y
           : st.uploadStatus === 'uploaded'
             ? { reason: 'YouTube is still processing the video.' }
             : {}),
+      };
+    },
+
+    // --------------------------------------------------------------------------------- takeBack
+    // platforms/youtube.md §3.1: read; delete only while the video is still private; a video YouTube
+    // no longer has counts as taken back; after an unclear delete, read again. Never throws for a
+    // platform answer.
+    async takeBack(ctx, id): Promise<TakeBackResult> {
+      const first = await readPrivacy(ctx, id);
+      if (first.kind === 'error') return { status: 'not_taken_back', kind: first.errorKind, reason: `Could not read the video on YouTube, so nothing was deleted: ${first.message}` };
+      if (first.kind === 'gone') return { status: 'taken_back', how: 'not_found' };
+      if (first.privacy !== 'private') {
+        return { status: 'already_public', reason: `The video is already ${first.privacy ?? 'visible'} on YouTube. Cloudy does not delete a published video.` };
+      }
+      let res: HttpResponse;
+      try {
+        const token = await ctx.getAccessToken();
+        res = await api.deleteVideo(ctx.http, { token, videoId: id, signal: ctx.signal });
+      } catch (err) {
+        if (err instanceof ConnectorError) return { status: 'not_taken_back', kind: nonUnknown(err.kind), reason: err.userMessage };
+        if (!(err instanceof HttpTransportError)) throw err;
+        if (err.sent === 'no') return { status: 'not_taken_back', kind: 'transient', reason: 'Could not reach YouTube, so nothing was deleted.' };
+        return afterUnclearDelete(ctx, id);
+      }
+      if (res.status === 204 || res.ok) return { status: 'taken_back', how: 'deleted' };
+      if (res.status === 404) return { status: 'taken_back', how: 'not_found' };
+      if (res.status >= 500) return afterUnclearDelete(ctx, id);
+      const c = classifyYoutubeError(res, ctx.now());
+      const kind = nonUnknown(c.row.kind);
+      return {
+        status: 'not_taken_back',
+        kind,
+        reason: kind === 'permission_missing' ? TAKE_BACK_PERMISSION_MESSAGE : youtubeUserMessage(c),
+        ...(c.platformCode ? { platformCode: c.platformCode } : {}),
       };
     },
   };

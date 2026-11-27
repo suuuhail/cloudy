@@ -99,6 +99,11 @@ export function getPost(call: SandboxCall, postId: string): Promise<HttpResponse
   return call.http.get(`${call.baseUrl}/v1/posts/${enc(postId)}`, { headers: call.headers ?? {}, deadlineMs: call.deadlineMs, signal: call.signal, op: 'sandbox.get_post' });
 }
 
+/** Takes back a scheduled post (engine.md §13.3). Never retried by the HTTP client. */
+export function deletePost(call: SandboxCall, postId: string): Promise<HttpResponse> {
+  return call.http.request({ method: 'DELETE', url: `${call.baseUrl}/v1/posts/${enc(postId)}`, headers: call.headers ?? {}, deadlineMs: call.deadlineMs, signal: call.signal, op: 'sandbox.delete_post' });
+}
+
 export function getQuota(call: SandboxCall, account: string): Promise<HttpResponse> {
   return call.http.get(`${call.baseUrl}/v1/accounts/${enc(account)}/quota`, { headers: call.headers ?? {}, deadlineMs: call.deadlineMs, signal: call.signal, op: 'sandbox.quota' });
 }

@@ -466,6 +466,35 @@ export interface AttemptTable {
   won_part_id: GeneratedAlways<string | null>;
 }
 
+// ------------------------------------------------------------------ 0012_take_back.sql
+
+export type TakeBackThenState = 'draft' | 'cancelled';
+export type TakeBackOutcome = 'dispatching' | 'taken_back' | 'not_taken_back' | 'unknown';
+
+/**
+ * One try to take back a post the platform holds for its time (engine.md §13.3, ADR 0014). Written
+ * and committed before the request leaves, like an attempt; at most one open try per part.
+ */
+export interface TakeBackTable {
+  id: Generated<string>;
+  workspace_id: string;
+  delivery_id: string;
+  part_id: string;
+  platform_id: string;
+  /** Where the delivery goes once the post is gone: draft (unschedule) or cancelled (cancel). */
+  then_state: TakeBackThenState;
+  outcome: WithDefault<TakeBackOutcome>;
+  error_kind: ErrorKind | null;
+  message: string | null;
+  dispatched_at: CreatedAt;
+  deadline_at: Timestamp;
+  resolved_at: NullableTimestamp;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+  /** part_id while the try is open (dispatching): the unique key behind "one open try per part". Never written. */
+  open_part_id: GeneratedAlways<string | null>;
+}
+
 export interface RateBucketTable {
   id: Generated<string>;
   scope_key: string;
@@ -583,7 +612,7 @@ export interface SchemaMigrationsTable {
 
 // ------------------------------------------------------------------ 0003_engine_and_connect.sql
 
-export type EngineTimerKind = 'reconcile' | 'verify' | 'precheck';
+export type EngineTimerKind = 'reconcile' | 'verify' | 'precheck' | 'take_back';
 export type EngineJobPhase = 'prepare' | 'commit';
 
 export interface EngineTimerTable {
@@ -624,7 +653,7 @@ export interface RateUsageTable {
 // ------------------------------------------------------------------ 0004_job_queue.sql
 
 /** The queues whose jobs are queue_job rows (prepare and commit jobs are engine_job rows). */
-export type QueueJobQueue = 'cc.reconcile' | 'cc.verify' | 'cc.precheck' | 'cc.refresh' | 'cc.media';
+export type QueueJobQueue = 'cc.reconcile' | 'cc.verify' | 'cc.precheck' | 'cc.refresh' | 'cc.media' | 'cc.take_back';
 
 /** A job waiting for a worker. Taking it deletes the row: it runs at most once (queue retries are off). */
 export interface QueueJobTable {
@@ -695,6 +724,7 @@ export interface DB {
   delivery_state_change: DeliveryStateChangeTable;
   part: PartTable;
   attempt: AttemptTable;
+  take_back: TakeBackTable;
   rate_bucket: RateBucketTable;
   asset: AssetTable;
   rendition: RenditionTable;
@@ -742,6 +772,7 @@ export const TENANT_TABLES = [
   'piece_client_ref',
   'clip_submission',
   'marketplace_session',
+  'take_back',
 ] as const satisfies readonly (keyof DB)[];
 export type TenantTable = (typeof TENANT_TABLES)[number];
 
@@ -780,6 +811,7 @@ export const TENANT_WORKSPACE_KEYS: Readonly<Record<TenantTable, { readonly name
   piece_client_ref: { name: 'piece_client_ref_ws_id_uq', columns: 'workspace_id,id' },
   clip_submission: { name: 'clip_submission_ws_id_uq', columns: 'workspace_id,id' },
   marketplace_session: { name: 'marketplace_session_ws_id_uq', columns: 'workspace_id,id' },
+  take_back: { name: 'take_back_ws_id_uq', columns: 'workspace_id,id' },
 };
 
 /** One foreign key of the schema: its name, the child table and columns, the parent table and columns, and ON DELETE. */
@@ -855,6 +887,9 @@ export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['rendition_asset_fk', 'rendition', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'CASCADE'],
   ['rendition_workspace_fk', 'rendition', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['session_user_fk', 'session', 'userId', 'user', 'id', 'CASCADE'],
+  ['take_back_delivery_fk', 'take_back', 'workspace_id,delivery_id', 'delivery', 'workspace_id,id', 'CASCADE'],
+  ['take_back_part_fk', 'take_back', 'workspace_id,part_id', 'part', 'workspace_id,id', 'CASCADE'],
+  ['take_back_workspace_fk', 'take_back', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['user_status_user_fk', 'user_status', 'user_id', 'user', 'id', 'CASCADE'],
   ['variant_channel_fk', 'variant', 'workspace_id,channel_id', 'channel', 'workspace_id,id', 'RESTRICT'],
   ['variant_piece_fk', 'variant', 'workspace_id,piece_id', 'piece', 'workspace_id,id', 'CASCADE'],
@@ -894,6 +929,7 @@ export type DeliveryStateChangeRow = Selectable<DeliveryStateChangeTable>;
 export type PartRow = Selectable<PartTable>;
 export type AttemptRow = Selectable<AttemptTable>;
 export type NewAttempt = Insertable<AttemptTable>;
+export type TakeBackRow = Selectable<TakeBackTable>;
 export type RateBucketRow = Selectable<RateBucketTable>;
 export type AssetRow = Selectable<AssetTable>;
 export type RenditionRow = Selectable<RenditionTable>;

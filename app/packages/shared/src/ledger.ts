@@ -118,6 +118,8 @@ export const EVENT_TYPES = [
   'delivery.verified',
   'delivery.vanished',
   'delivery.possible_duplicate',
+  'delivery.taken_back',
+  'delivery.take_back_failed',
   'channel.unhealthy',
   'channel.recovered',
   'approval.requested',

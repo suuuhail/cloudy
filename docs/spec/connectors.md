@@ -58,7 +58,16 @@ commit(part, settings, preparedRef, idemKey) → Outcome
 reconcile(attempt, part, preparedRef)        → { found: { platformId, permalink } } | { absent: true } | { unknowable: true, evidence }
 verify(platformId)                   → { status: 'live'|'missing'|'processing' }        // only if readBack
 nativeSchedule?(part, settings, preparedRef, dueAt, idemKey) → Outcome                  // commit with platform scheduling
+takeBack?(platformId)                → TakeBackResult                                   // remove a post the platform holds for its time (engine.md §13.3)
 ```
+
+`TakeBackResult` (added 2026-11-26, ADR 0014) is a closed union:
+- `taken_back { how: 'deleted' | 'not_found' }`: the platform will not publish it;
+- `already_public { reason }`: the platform already shows it; nothing was deleted (a published post is never deleted this way);
+- `not_taken_back { kind: ErrorKind, reason }`: it is still there and will publish (a refusal, auth, permission or quota error, or a read after a failed delete that still finds it);
+- `unknown { reason }`: the delete and the read after it both failed.
+
+`takeBack` reads before it deletes, so calling it twice is safe. Only connectors with `nativeSchedule` have it.
 
 `Outcome` is a closed union:
 - `accepted { platformId, permalink? }`

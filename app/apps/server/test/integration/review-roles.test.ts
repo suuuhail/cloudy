@@ -177,6 +177,10 @@ describe('what the source must never do', () => {
       // 0011 (ADR 0013 §10, 2026-11-26): the same check re-made in the next statement, allowing
       // the same scope names plus `submissions` (and room for six).
       'db/migrations-mariadb/0011_clip_submissions.sql: ALTER TABLE api_key DROP CONSTRAINT api_key_scopes_ck',
+      // 0012 (ADR 0014, 2026-11-26): the timer kind and job queue checks re-made in the next
+      // statement each, allowing the same values plus `take_back` / `cc.take_back`.
+      'db/migrations-mariadb/0012_take_back.sql: ALTER TABLE engine_timer DROP CONSTRAINT engine_timer_kind_ck',
+      'db/migrations-mariadb/0012_take_back.sql: ALTER TABLE queue_job DROP CONSTRAINT queue_job_queue_ck',
     ];
     expect(flatHits(DESTRUCTIVE_DDL, runner)).toEqual(REVIEWED);
     expect(hits(/foreign_key_checks|unique_checks|check_constraint_checks/i)).toEqual([]);
