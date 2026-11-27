@@ -249,7 +249,21 @@ export interface ActionContext {
   anyPartLive: boolean;
   /** A part is being committed or has an `unknown` attempt (I7: edits are refused). */
   inFlight?: boolean;
+  /**
+   * The platform holds this post for its time (native scheduling) and it can be taken back now
+   * (engine.md §13.3): a `ready` delivery with `platform_scheduled`, on a connector with `takeBack`,
+   * due at least TAKE_BACK_REQUEST_CUTOFF_MS from now, with no take-back already waiting. Only the
+   * server knows all of this; the web uses the server's `allowedActions`.
+   */
+  takeBack?: boolean;
 }
+
+/**
+ * Taking back a post the platform holds (engine.md §13.3, §16, ADR 0014): a person may ask until
+ * this long before the due time; the engine's job gives up TAKE_BACK_JOB_CUTOFF_MS before it.
+ */
+export const TAKE_BACK_REQUEST_CUTOFF_MS = 5 * 60_000;
+export const TAKE_BACK_JOB_CUTOFF_MS = 2 * 60_000;
 
 /**
  * Actions the UI may offer for a delivery in `state` (ui.md §3.5). Every action is still checked by
@@ -261,6 +275,9 @@ export interface ActionContext {
  * - cancel: the cancel rows of the table (no live part, never during publishing).
  * - unschedule: scheduled/ready/blocked/awaiting_approval → draft, only while no part is live (a
  *   natively scheduled post already sits on the platform).
+ * - cancel and unschedule are also offered for a natively scheduled `ready` post when `ctx.takeBack`
+ *   says it can be taken back: the engine removes it from the platform first, then the rows above
+ *   apply with no live part (engine.md §4 note, §13.3).
  * - resolve_live / resolve_not_posted: needs_review only.
  * - resume / skip_remaining: partially_published only.
  */
@@ -275,8 +292,12 @@ export function allowedActions(state: DeliveryState, ctx: ActionContext): Delive
     out.push('publish_now');
   }
   if (!inFlight && !live && EDITABLE_STATES.includes(state)) out.push('reschedule');
-  if (!inFlight && canTransition(state, 'cancelled', { ...tctx, trigger: 'cancel' })) out.push('cancel');
-  if (!inFlight && canTransition(state, 'draft', { ...tctx, trigger: 'unschedule' })) out.push('unschedule');
+  // A post the platform holds can be cancelled or unscheduled once it is taken back: the take-back
+  // replaces the live part, so the same rows then apply with no live part.
+  const takeBack = !inFlight && live && state === 'ready' && ctx.takeBack === true;
+  const afterTakeBack: TransitionContext = takeBack ? { ...tctx, anyPartLive: false } : tctx;
+  if (!inFlight && canTransition(state, 'cancelled', { ...afterTakeBack, trigger: 'cancel' })) out.push('cancel');
+  if (!inFlight && canTransition(state, 'draft', { ...afterTakeBack, trigger: 'unschedule' })) out.push('unschedule');
   if (canTransition(state, 'published', { ...tctx, trigger: 'resolve_live' })) out.push('resolve_live');
   if (canTransition(state, 'publishing', { ...tctx, trigger: 'resolve_not_posted' })) out.push('resolve_not_posted');
   if (canTransition(state, 'publishing', { ...tctx, trigger: 'resume' })) out.push('resume');

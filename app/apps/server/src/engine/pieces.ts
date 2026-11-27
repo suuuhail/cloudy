@@ -478,7 +478,7 @@ export async function patchPiece(core: EngineCore, trx: Trx, ctx: { workspaceId:
         'part_live',
         'Already on the platform',
         s.row.platform_scheduled
-          ? 'This post is already scheduled on the platform, so this edit would not reach it. Wait until it is published, or edit the other channels in a separate post.'
+          ? 'This post is already scheduled on the platform, so this edit would not reach it. Open the post and press Unschedule first (Cloudy takes it back from the platform), then edit it.'
           : 'Part of this post is already live, so this edit cannot be applied to it.',
         { extra: { deliveryId: s.row.id } },
       );

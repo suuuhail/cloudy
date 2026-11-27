@@ -85,6 +85,8 @@ One table in code defines these; one guard function enforces them; property test
 | `missed` | `publishing` | user chooses "publish now" |
 | any non-terminal state with no live part, except `publishing` | `cancelled` | user cancels |
 
+"User unschedules" and "user cancels" need no live part (§13.1). A post the platform holds for its time (native scheduling, §5) has a live part: for it, unschedule and cancel first **take the post back** from the platform (§13.3), which replaces the live part; only then does `ready` move to `draft` or `cancelled` through the rows above. (Added 2026-11-26, ADR 0014.)
+
 ## 5. Timing
 
 - **Instants are stored in UTC.** Local time and IANA time zone apply only to how schedules are entered and displayed, and to recurrence rules (§13.4).
@@ -94,7 +96,7 @@ One table in code defines these; one guard function enforces them; property test
 - **Pre-due checks** (token health, quota forecast, prepared media present, public media URL reachable):
   - at **T−24 h** and **T−1 h**: warn only (alert plus channel health);
   - at **T−30 min**: a gate. If it fails, the delivery becomes `blocked` and the owner is alerted while there is still time to fix it. Token validity must reach at least 24 h beyond due, so retries can't run into an expiry.
-- **Native platform scheduling.** If a connector supports it and the channel allows it (for example, upload ahead with a platform publish time, or a page post scheduled 10 min to 30 days ahead), the commit happens during prepare with the platform's schedule parameter. The delivery records `platform_scheduled = true` and stays `ready`. At `due_at` plus the verification delay, a verify read confirms the post is live. If it isn't, the delivery moves to `needs_review`. This keeps posts on time even if our server is down at the due time.
+- **Native platform scheduling.** If a connector supports it and the channel allows it (for example, upload ahead with a platform publish time, or a page post scheduled 10 min to 30 days ahead), the commit happens during prepare with the platform's schedule parameter. The delivery records `platform_scheduled = true` and stays `ready`. At `due_at` plus the verification delay, a verify read confirms the post is live. If it isn't, the delivery moves to `needs_review`. This keeps posts on time even if our server is down at the due time. Until shortly before the due time, the person can still unschedule or cancel such a post: the engine takes it back from the platform first (§13.3).
 
 ## 6. Dispatch and fairness
 
@@ -264,8 +266,20 @@ Each connector declares exactly one strategy in its manifest. Reconcile starts a
 - Allowed until the first part's commit starts.
 - During `publishing`, "cancel" means "stop after the current part". The result is `partially_published`, or `cancelled` if nothing went live.
 
-### 13.3 Deleting a published post
-Deleting from the platform is a separate, explicit connector operation with its own attempt record. It is out of scope for v1 of the engine.
+### 13.3 Deleting a published post, and taking back a post the platform holds
+Deleting a **published** post from the platform is a separate, explicit connector operation with its own attempt record. It is out of scope for v1 of the engine.
+
+**Taking back a post the platform holds for its time** (added 2026-11-26, ADR 0014). It applies to a delivery in `ready` with `platform_scheduled = true` whose only part is live through the native commit (§5), on a connector that has the `takeBack` operation (connectors.md §3; YouTube only).
+
+1. **The request.** "Unschedule" or "cancel" on such a delivery records a take-back request: a `take_back` timer due now, whose payload says where the delivery goes afterwards (`draft` or `cancelled`), and a wake-up. The action itself calls no platform. The delivery stays `ready` and its reason says the post is being taken back. A second request while one is waiting changes nothing. The request is refused (409) when the due time is less than **5 minutes** away, when a commit is in flight, or when the delivery is not in the state above.
+2. **The job** (from the timer, like verify; no rate tokens are taken):
+   1. Re-check under the delivery lock: still `ready`, `platform_scheduled`, exactly one live part with a platform id, and the due time at least **2 minutes** away. If not, the request is dropped, the timer cleared, and the reason says why (the post stays scheduled and publishes at its time).
+   2. Insert a `take_back` row (delivery, part, platform id, where to go afterwards, `outcome = dispatching`, deadline) and **commit it before any request leaves**. At most one open take-back per part (the same unique-key device as I2). An open row left by a dead worker is marked `unknown` before the next try: taking back starts with a read, so a second try is safe.
+   3. Call `takeBack(platformId)`. The connector reads the post first and **deletes it only while it is still not public** (YouTube: `privacyStatus = private`). A post that is already public is never deleted (`already_public`). A post the platform no longer has counts as taken back. After a timeout or a server error on the delete, it reads again: gone means taken back, still there means not taken back, no answer means unknown.
+3. **The result**, in one transaction with the take-back row's outcome (`taken_back`, `not_taken_back` or `unknown`):
+   - **taken back:** the live part becomes `replaced` and a fresh pending part with the same kind and media takes its place (as for "not posted, publish now", §10), `platform_scheduled = false`, `prepared_ref` cleared, the verify and pre-due timers cleared, and the delivery moves `ready → draft` (trigger `unschedule`) or `ready → cancelled` (trigger `cancel`) with no live part. Event `delivery.taken_back`. Scheduling it again uploads it again.
+   - **not taken back** (a definite refusal, an auth or permission error, quota, or already public): the delivery stays `ready` and natively scheduled, its verify timer stays, and its reason and the event `delivery.take_back_failed` tell the person that it **will still publish at the due time**, and why. The engine does not try again by itself.
+   - **unknown:** as "not taken back", but the message says Cloudy could not confirm. The native verify read at due + delay settles it: a post that is gone moves the delivery to `needs_review` (§5).
 
 ### 13.4 Recurrence
 - A series stores an RRULE plus an IANA time zone, and materialises one delivery per occurrence up to a horizon (default 60 days ahead, topped up daily).
@@ -314,7 +328,7 @@ Runs every 30 s:
 
 ## 15. Events emitted (outbox)
 
-`delivery.scheduled`, `delivery.blocked`, `delivery.publishing`, `delivery.published`, `delivery.partially_published`, `delivery.failed`, `delivery.missed`, `delivery.needs_review`, `delivery.verified`, `delivery.vanished`, `delivery.possible_duplicate`, `channel.unhealthy`, `channel.recovered`, `approval.requested`, `approval.approved`, `approval.changes_requested`.
+`delivery.scheduled`, `delivery.blocked`, `delivery.publishing`, `delivery.published`, `delivery.partially_published`, `delivery.failed`, `delivery.missed`, `delivery.needs_review`, `delivery.verified`, `delivery.vanished`, `delivery.possible_duplicate`, `delivery.taken_back`, `delivery.take_back_failed` (§13.3), `channel.unhealthy`, `channel.recovered`, `approval.requested`, `approval.approved`, `approval.changes_requested`.
 
 Payloads carry ids, state, reason, platform ids and URLs, and timestamps. They never carry secrets. Events are written in the same transaction as the state change that causes them, then delivered by the outbox worker (webhooks, email, in-app) with retries and a delivery log.
 
@@ -334,6 +348,7 @@ Payloads carry ids, state, reason, platform ids and URLs, and timestamps. They n
 | Prepare lead | 0 for text-only; 2 min with images; YouTube 30 min; Instagram/Threads containers 10 min; TikTok 15 min |
 | Transient retry backoff | 30 s, 2 min, 5 min, 10 min, 20 min (max 5) |
 | Recurrence horizon | 60 days |
+| Taking back a post the platform holds (§13.3) | requests accepted until 5 min before due; the job gives up 2 min before due |
 
 ## 17. Open questions (to settle from official docs before each connector ships)
 

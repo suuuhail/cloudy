@@ -66,7 +66,7 @@ export interface EngineOptions {
   /** Alert after this many consecutive platform_down failures per platform (engine.md §9). */
   platformDownAlertAfter: number;
   /** Concurrency of the queue worker, per queue (sized for the host). */
-  workerConcurrency: Readonly<Record<'prepare' | 'commit' | 'reconcile' | 'verify' | 'precheck' | 'refresh', number>>;
+  workerConcurrency: Readonly<Record<'prepare' | 'commit' | 'reconcile' | 'verify' | 'precheck' | 'refresh' | 'takeBack', number>>;
   /** Projector gap wait (outbox: an event seq may commit after a later one). */
   projectorGapWaitMs: number;
   /** Randomness for jitter (seedable in tests). */
@@ -109,7 +109,7 @@ export function defaultEngineOptions(): EngineOptions {
     defaultVerifyDelaysSeconds: [120, 86_400],
     refreshRetrySeconds: 10 * 60,
     platformDownAlertAfter: 3,
-    workerConcurrency: { prepare: 4, commit: 4, reconcile: 4, verify: 2, precheck: 2, refresh: 2 },
+    workerConcurrency: { prepare: 4, commit: 4, reconcile: 4, verify: 2, precheck: 2, refresh: 2, takeBack: 2 },
     projectorGapWaitMs: 30_000,
     random: Math.random,
     hooks: {},

@@ -156,7 +156,8 @@ describe('youtube manifest', () => {
     expect(validateManifest(m)).toEqual({ ok: true });
     expect(m.connect).toBe('oauth2_pkce');
     expect(m.appCredential).toBe('required');
-    expect(m.scopes).toEqual(['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly']);
+    // youtube.force-ssl only for taking back a scheduled video (§3.1, ADR 0014).
+    expect(m.scopes).toEqual(['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly', 'https://www.googleapis.com/auth/youtube.force-ssl']);
     expect(m.capabilities.nativeSchedule).toBe(true);
     expect(m.idempotency).toBe('container');
     expect(m.secondaryIdempotency).toBe('lookup');
@@ -250,7 +251,7 @@ describe('youtube OAuth helpers (state + PKCE)', () => {
       client_id: 'cid',
       redirect_uri: 'http://localhost:5173/api/connect/youtube/callback',
       response_type: 'code',
-      scope: 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly',
+      scope: 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl',
       access_type: 'offline',
       prompt: 'consent',
       include_granted_scopes: 'true',
@@ -534,6 +535,101 @@ describe('youtube reconcile', () => {
     expect(await yt.reconcile(ctx, attempt(dispatched), part(1000), baseRef(session))).toMatchObject({ absent: true });
     expect(fp.callsTo('GET', '/youtube/v3/playlistItems')[0]?.url.searchParams.get('playlistId')).toBe(UPLOADS);
     expect(await yt.reconcile(ctx, attempt(dispatched), part(1000), null)).toMatchObject({ unknowable: true });
+  });
+});
+
+describe('youtube take back (platforms/youtube.md §3.1, engine.md §13.3)', () => {
+  const VIDEOS = '/youtube/v3/videos';
+  const status = (privacyStatus: string, extra: Record<string, string> = {}): FakeReply => ({ json: { items: [{ id: 'vid-1', status: { uploadStatus: 'uploaded', privacyStatus, ...extra } }] } });
+  const scheduled = status('private', { publishAt: '2026-11-11T15:30:00Z' });
+  const none: FakeReply = { json: { items: [] } };
+  const deleted: FakeReply = { status: 204 };
+
+  it('reads first, then deletes a video that is still private: taken back', async () => {
+    const { fp, ctx } = setup(10);
+    fp.on('GET', VIDEOS, scheduled);
+    fp.on('DELETE', VIDEOS, deleted);
+    expect(await yt.takeBack!(ctx, 'vid-1')).toEqual({ status: 'taken_back', how: 'deleted' });
+    const del = fp.callsTo('DELETE', VIDEOS);
+    expect(del).toHaveLength(1);
+    expect(del[0]?.url.searchParams.get('id')).toBe('vid-1');
+    expect(del[0]?.headers.authorization).toBe(`Bearer ${TOKEN}`);
+    expect(del[0]?.bodyBytes).toBe(0);
+    expect(fp.callsTo('GET', VIDEOS)).toHaveLength(1);
+  });
+
+  it('never deletes a video that is already public or unlisted', async () => {
+    for (const privacy of ['public', 'unlisted']) {
+      const { fp, ctx } = setup(10);
+      fp.on('GET', VIDEOS, status(privacy));
+      fp.on('DELETE', VIDEOS, deleted);
+      expect(await yt.takeBack!(ctx, 'vid-1')).toMatchObject({ status: 'already_public' });
+      expect(fp.callsTo('DELETE', VIDEOS)).toHaveLength(0);
+    }
+  });
+
+  it('a video YouTube no longer has counts as taken back (gone before, or 404 on the delete)', async () => {
+    const a = setup(10);
+    a.fp.on('GET', VIDEOS, none);
+    expect(await yt.takeBack!(a.ctx, 'vid-1')).toEqual({ status: 'taken_back', how: 'not_found' });
+    expect(a.fp.callsTo('DELETE', VIDEOS)).toHaveLength(0);
+    const b = setup(10);
+    b.fp.on('GET', VIDEOS, scheduled);
+    b.fp.on('DELETE', VIDEOS, googleError(404, 'videoNotFound'));
+    expect(await yt.takeBack!(b.ctx, 'vid-1')).toEqual({ status: 'taken_back', how: 'not_found' });
+  });
+
+  it('a refused delete is not taken back: missing scope asks to reconnect; quota and auth keep their kinds', async () => {
+    const cases: [FakeReply, Record<string, unknown>][] = [
+      [googleError(403, 'insufficientPermissions'), { status: 'not_taken_back', kind: 'permission_missing', platformCode: '403/insufficientPermissions' }],
+      [googleError(403, 'forbidden'), { status: 'not_taken_back', kind: 'permission_missing' }],
+      [googleError(403, 'quotaExceeded'), { status: 'not_taken_back', kind: 'quota_exhausted' }],
+      [{ status: 401, json: { error: { code: 401, message: 'Invalid Credentials', errors: [{ reason: 'authError' }] } } }, { status: 'not_taken_back', kind: 'auth_expired' }],
+    ];
+    for (const [reply, want] of cases) {
+      const { fp, ctx } = setup(10);
+      fp.on('GET', VIDEOS, scheduled);
+      fp.on('DELETE', VIDEOS, reply);
+      const r = await yt.takeBack!(ctx, 'vid-1');
+      expect(r).toMatchObject(want);
+      if (r.status === 'not_taken_back' && r.kind === 'permission_missing') expect(r.reason).toMatch(/Reconnect this YouTube channel/);
+      expect(fp.callsTo('DELETE', VIDEOS)).toHaveLength(1);
+    }
+  });
+
+  it('an unclear delete (5xx or reset) is settled by a second read: gone, still there, or unknown', async () => {
+    const gone = setup(10);
+    gone.fp.on('GET', VIDEOS, [scheduled, none]);
+    gone.fp.on('DELETE', VIDEOS, { status: 503, text: 'unavailable' });
+    expect(await yt.takeBack!(gone.ctx, 'vid-1')).toEqual({ status: 'taken_back', how: 'deleted' });
+
+    const still = setup(10);
+    still.fp.on('GET', VIDEOS, [scheduled, scheduled]);
+    still.fp.on('DELETE', VIDEOS, () => {
+      throw transportError('ECONNRESET');
+    });
+    expect(await yt.takeBack!(still.ctx, 'vid-1')).toMatchObject({ status: 'not_taken_back', kind: 'transient' });
+    expect(still.fp.callsTo('DELETE', VIDEOS)).toHaveLength(1);
+
+    const unknown = setup(10);
+    unknown.fp.on('GET', VIDEOS, [scheduled, { status: 401, json: { error: { code: 401, message: 'Invalid Credentials', errors: [{ reason: 'authError' }] } } }]);
+    unknown.fp.on('DELETE', VIDEOS, { status: 500, text: 'boom' });
+    expect(await yt.takeBack!(unknown.ctx, 'vid-1')).toMatchObject({ status: 'unknown' });
+  });
+
+  it('nothing is deleted when the first read fails or the delete never left', async () => {
+    const read = setup(10);
+    read.fp.on('GET', VIDEOS, googleError(403, 'quotaExceeded'));
+    expect(await yt.takeBack!(read.ctx, 'vid-1')).toMatchObject({ status: 'not_taken_back', kind: 'quota_exhausted' });
+    expect(read.fp.callsTo('DELETE', VIDEOS)).toHaveLength(0);
+
+    const refused = setup(10);
+    refused.fp.on('GET', VIDEOS, scheduled);
+    refused.fp.on('DELETE', VIDEOS, () => {
+      throw transportError('ECONNREFUSED');
+    });
+    expect(await yt.takeBack!(refused.ctx, 'vid-1')).toMatchObject({ status: 'not_taken_back', kind: 'transient' });
+    expect(refused.fp.callsTo('GET', VIDEOS)).toHaveLength(1);
   });
 });
 

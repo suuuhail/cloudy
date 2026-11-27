@@ -37,6 +37,7 @@ import {
   type PrepareOutcome,
   type PreparedRef,
   type ReconcileResult,
+  type TakeBackResult,
 } from '../sdk';
 import * as api from './api';
 import { errorCode, mapError } from './errors';
@@ -366,6 +367,44 @@ export const sandboxConnector: Connector<SandboxSettings> = {
       if (err instanceof HttpTransportError) throw new ConnectorError('transient', 'Could not reach the Sandbox.');
       throw err;
     }
+  },
+
+  // Take back a scheduled post (engine.md §13.3, connectors.md §3): read, delete only while it is
+  // still scheduled, read again after an unclear delete.
+  async takeBack(ctx, id): Promise<TakeBackResult> {
+    const c = call(ctx, await headersFor(ctx, null, null), READ_DEADLINE_MS);
+    const read = async (): Promise<'gone' | 'scheduled' | 'live' | 'error'> => {
+      try {
+        const res = await api.getPost(c, id);
+        if (res.status === 404) return 'gone';
+        if (!res.ok) return 'error';
+        return body(res).status === 'scheduled' ? 'scheduled' : 'live';
+      } catch (err) {
+        if (err instanceof HttpTransportError) return 'error';
+        throw err;
+      }
+    };
+    const first = await read();
+    if (first === 'gone') return { status: 'taken_back', how: 'not_found' };
+    if (first === 'live') return { status: 'already_public', reason: 'The Sandbox already shows this post; it was not deleted.' };
+    if (first === 'error') return { status: 'not_taken_back', kind: 'transient', reason: 'Could not read the post on the Sandbox; nothing was deleted.' };
+    try {
+      const res = await api.deletePost(c, id);
+      if (res.status === 204 || res.ok) return { status: 'taken_back', how: 'deleted' };
+      if (res.status === 404) return { status: 'taken_back', how: 'not_found' };
+      if (res.status < 500) {
+        const kind = res.status === 403 ? 'permission_missing' : res.status === 401 ? 'auth_expired' : res.status === 429 ? 'rate_limited' : 'validation';
+        return { status: 'not_taken_back', kind, reason: `The Sandbox refused to delete the post (${res.status}).`, platformCode: String(errorCode(res) ?? res.status) };
+      }
+    } catch (err) {
+      if (!(err instanceof HttpTransportError)) throw err;
+      if (err.sent === 'no') return { status: 'not_taken_back', kind: 'transient', reason: 'Could not reach the Sandbox; nothing was deleted.' };
+    }
+    // A server error or a lost answer: read again to find out whether it is gone.
+    const after = await read();
+    if (after === 'gone') return { status: 'taken_back', how: 'deleted' };
+    if (after === 'error') return { status: 'unknown', reason: 'The Sandbox did not answer the delete, and the read after it failed too.' };
+    return { status: 'not_taken_back', kind: 'transient', reason: 'The Sandbox did not delete the post; it is still scheduled.' };
   },
 
   // The sandbox chooses its reconcile strategy per channel (connectors.md §7).

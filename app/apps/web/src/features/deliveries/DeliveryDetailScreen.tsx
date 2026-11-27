@@ -57,6 +57,23 @@ const CONFIRM: Partial<Record<DeliveryAction, { title: string; body: string; dan
   skip_remaining: { title: 'Skip the remaining parts?', body: 'The delivery is marked published with the parts that are already live.' },
 };
 
+/**
+ * A post the platform already holds for its time (native scheduling): Cancel and Unschedule take it
+ * back from the platform first (engine.md §13.3). It happens in the background; a notification says
+ * how it went.
+ */
+const TAKE_BACK_CONFIRM: Partial<Record<DeliveryAction, { title: string; body: string; danger?: boolean }>> = {
+  cancel: {
+    title: 'Take it back and cancel?',
+    body: 'The video is already waiting on the platform for its time. Cloudy deletes it there first (never a video that is already public), then cancels this delivery. This cannot be undone.',
+    danger: true,
+  },
+  unschedule: {
+    title: 'Take it back and move to draft?',
+    body: 'The video is already waiting on the platform for its time. Cloudy deletes it there first (never a video that is already public), then moves this delivery back to drafts. Scheduling it again uploads it again.',
+  },
+};
+
 function TimelineItem({ entry, tz }: { entry: TimelineEntry; tz: string }) {
   if (entry.kind === 'state') {
     const c = entry.change;
@@ -141,7 +158,9 @@ function TimelineItem({ entry, tz }: { entry: TimelineEntry; tz: string }) {
 
 function ActionBar({ data, tz }: { data: DeliveryDetailResponse; tz: string }) {
   const d = data.delivery;
-  const actions = allowedActions(d.state, { anyPartLive: d.anyPartLive, inFlight: d.inFlight });
+  // The server's list: only it knows whether a post the platform holds can be taken back now.
+  const actions = d.allowedActions;
+  const takeBack = d.platformScheduled && d.anyPartLive;
   const [open, setOpen] = useState<DeliveryAction | null>(null);
   const run = useDeliveryAction({ onDone: () => setOpen(null) });
   const [when, setWhen] = useState<DateTimeValue>(() => toZoneInputs(d.dueAt, tz));
@@ -159,7 +178,7 @@ function ActionBar({ data, tz }: { data: DeliveryDetailResponse; tz: string }) {
   };
 
   if (actions.length === 0) return null;
-  const confirm = open ? CONFIRM[open] : undefined;
+  const confirm = open ? ((takeBack ? TAKE_BACK_CONFIRM[open] : undefined) ?? CONFIRM[open]) : undefined;
   return (
     <>
       <div className="flex flex-wrap gap-2" role="group" aria-label="Delivery actions">
@@ -339,7 +358,7 @@ export function DeliveryDetailScreen({ id }: { id: string }) {
           <p className="flex items-start gap-2 rounded-control border border-tone-cyan/25 bg-white/70 p-3 text-sm text-ink-2">
             <CalendarClock size={16} className="mt-0.5 shrink-0 text-tone-cyan" aria-hidden="true" />
             <span>
-              <strong className="text-ink">Platform scheduled.</strong> Uploaded early with the platform's own publish time: it goes public at the due time even if CloudClipp is off. CloudClipp checks afterwards.
+              <strong className="text-ink">Platform scheduled.</strong> Uploaded early with the platform's own publish time: it goes public at the due time even if CloudClipp is off. CloudClipp checks afterwards. Until 5 minutes before the due time, Unschedule or Cancel takes it back from the platform first.
             </span>
           </p>
         ) : null}

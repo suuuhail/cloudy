@@ -294,3 +294,29 @@ submission ID, copied with one click, also on Deliveries), waiting, needs you, n
 site's own words) or missed. The bell tells you when a post is not in after 15 minutes, when one
 needs you, and 3 days before your sign-in ends.
 
+
+## Taking back scheduled YouTube posts (ADR 0014, migration 0012)
+
+This release lets **Unschedule** and **Cancel** work on a YouTube post that Cloudy has already
+uploaded to YouTube for its time (about an hour early, as a private video with a publish time).
+Cloudy deletes that private video on YouTube first, from the publisher's cron job, then moves the
+post to drafts or cancels it. It never deletes a video that is already public, and it works until
+5 minutes before the post time. It adds one table and changes nothing that exists, so:
+
+1. A database backup is still good practice before any migration.
+2. Push, then **run `migrate.js` once** (section 3). It should say `applied 1 migration(s)` (0012).
+   The website and the publisher refuse to start until it has run.
+
+**One more Google permission.** Deleting a video needs `https://www.googleapis.com/auth/youtube.force-ssl`,
+which Cloudy did not ask for before:
+
+1. In Google Cloud, your Cloudy project → **Google Auth Platform → Data access → Add or remove
+   scopes**: add `https://www.googleapis.com/auth/youtube.force-ssl`, then **Save**
+   ([connect-youtube.md](../app/docs/guides/connect-youtube.md), step 3).
+2. In Cloudy, **Channels**: press **Reconnect** on every YouTube channel once and allow what Google
+   asks for. Uploads keep working without this; only taking a post back needs it.
+
+**What you will see.** On a post that YouTube holds, the delivery page shows Unschedule and Cancel
+again. Pressing one shows "Taking it back from YouTube"; a few seconds later the bell says
+**Taken back**, or **Could not take it back** with the reason (for example "Reconnect this YouTube
+channel"). Then the post stays scheduled on YouTube and still goes public at its time.

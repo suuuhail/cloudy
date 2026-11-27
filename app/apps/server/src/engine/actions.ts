@@ -8,18 +8,22 @@
  * resolves, only an accepted or found result makes it live (absent / rejected / not sent -> skipped),
  * and the commit protocol ends the delivery as partially_published, or cancelled when nothing went
  * live (publishing -> retry_wait -> cancelled).
+ *
+ * "cancel" and "unschedule" of a post the platform holds for its time (native scheduling, a live
+ * part) first take it back from the platform (engine.md §13.3, ADR 0014): the action only records
+ * the request; the engine's take-back job (take-back.ts) calls the platform from cron.
  */
-import { assertTransition, EDITABLE_STATES, type DeliveryActionBody } from '@cloudclipp/shared';
+import { assertTransition, EDITABLE_STATES, TAKE_BACK_REQUEST_CUTOFF_MS, type DeliveryActionBody } from '@cloudclipp/shared';
 import type { Trx } from '../db/index';
-import type { DeliveryRow } from '../db/types';
+import type { DeliveryRow, TakeBackThenState } from '../db/types';
 import type { EngineCore } from './core';
-import { edb } from './db';
+import { edb, type ETrx } from './db';
 import { markFound } from './commit';
 import { loadBundle } from './load';
 import { schedulePrecheck } from './precheck';
 import { cleanMessage, rootPart, scheduleVerify, wake } from './progress';
 import { ServiceError, publishingInProgress } from './service';
-import { clearTimer } from './timers';
+import { clearTimer, getTimer, setTimer } from './timers';
 import { lockDelivery, transition } from './transition';
 import { isInFlight } from './views';
 
@@ -52,7 +56,7 @@ function minDate(a: Date, b: Date): Date {
  * kind and media takes its place at the end of the sequence. The replaced part keeps its accepted
  * attempt as history; the new part gets its own attempts and idempotency key (I3, I4 per part).
  */
-async function replaceNativeParts(trx: Trx, d: DeliveryRow): Promise<void> {
+export async function replaceNativeParts(trx: Trx, d: DeliveryRow): Promise<void> {
   const parts = await trx.selectFrom('part').selectAll().where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', '<>', 'replaced').orderBy('seq').execute();
   if (parts.length !== 1) {
     throw new ServiceError(409, 'invalid_transition', 'Not allowed in this state', 'Only a single-part post scheduled on the platform can be published again this way.');
@@ -75,6 +79,41 @@ async function replaceNativeParts(trx: Trx, d: DeliveryRow): Promise<void> {
         .execute();
     }
   }
+}
+
+/** True when the post's only part is on the platform through native scheduling, waiting for its time. */
+function heldByPlatform(d: DeliveryRow, f: Facts): boolean {
+  return f.live && d.platform_scheduled && d.state === 'ready';
+}
+
+/**
+ * Unschedule or cancel of a post the platform holds for its time (engine.md §13.3): records a
+ * take-back request (a `take_back` timer due now, and a wake-up). It calls no platform; the delivery
+ * stays `ready` until the engine's take-back job is done. Asking again while one waits changes nothing.
+ */
+async function requestTakeBack(core: EngineCore, etrx: ETrx, d: DeliveryRow, then: TakeBackThenState, now: Date): Promise<void> {
+  const b = await loadBundle(core, d.workspace_id, d.id, etrx);
+  const name = b?.connector.manifest.name ?? 'the platform';
+  if (!b || typeof b.connector.takeBack !== 'function' || b.parts.length !== 1) {
+    throw new ServiceError(409, 'part_live', 'Already on the platform', `This post is already scheduled on ${name}, and Cloudy cannot take it back from there.`);
+  }
+  if (d.due_at.getTime() - now.getTime() < TAKE_BACK_REQUEST_CUTOFF_MS) {
+    throw new ServiceError(
+      409,
+      'too_late_to_take_back',
+      'Too close to the post time',
+      `${name} publishes this post in less than ${TAKE_BACK_REQUEST_CUTOFF_MS / 60_000} minutes, so it is too late to take it back.`,
+    );
+  }
+  if (await getTimer(etrx, d.workspace_id, d.id, 'take_back')) return;
+  await setTimer(etrx, { workspaceId: d.workspace_id, deliveryId: d.id, kind: 'take_back', runAt: now, payload: { then } });
+  await etrx
+    .updateTable('delivery')
+    .set({ state_reason: `Taking it back from ${name}, then ${then === 'draft' ? 'moving it to drafts' : 'cancelling it'}.` })
+    .where('workspace_id', '=', d.workspace_id)
+    .where('id', '=', d.id)
+    .execute();
+  await wake(etrx);
 }
 
 export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { workspaceId: string }, deliveryId: string, body: DeliveryActionBody): Promise<DeliveryRow> {
@@ -169,6 +208,10 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
         break;
       }
       if (inFlight) throw publishingInProgress();
+      if (heldByPlatform(d, f)) {
+        await requestTakeBack(core, etrx, d, 'cancelled', now);
+        break;
+      }
       assertTransition(d.state, 'cancelled', { anyPartLive: f.live, actor: 'user', trigger: 'cancel' });
       await transition(etrx, { delivery: d, to: 'cancelled', trigger: 'cancel', actor: 'user', reason: 'Cancelled by you.', anyPartLive: f.live, at: now, set: { retry_at: null } });
       await clearTimer(etrx, d.workspace_id, d.id, 'precheck');
@@ -177,17 +220,15 @@ export async function applyDeliveryAction(core: EngineCore, trx: Trx, ctx: { wor
 
     case 'unschedule': {
       if (inFlight) throw publishingInProgress();
+      if (heldByPlatform(d, f)) {
+        // The platform holds it for its time: take it back first (engine.md §13.3). It is never
+        // parked in draft while the platform still has it: nothing would track it any more (G3).
+        await requestTakeBack(core, etrx, d, 'draft', now);
+        break;
+      }
       if (f.live) {
-        // A live part (a post the platform already holds, e.g. scheduled there natively, or part 1 of a
-        // thread) can never be parked in draft: nothing would track it any more (engine.md §13.1, G3).
-        throw new ServiceError(
-          409,
-          'part_live',
-          'Already on the platform',
-          d.platform_scheduled
-            ? 'This post is already scheduled on the platform, so it cannot go back to drafts. Deleting it from the platform is not supported yet.'
-            : 'Part of this post is already live, so it cannot go back to drafts.',
-        );
+        // A live part (part 1 of a thread) can never be parked in draft (engine.md §13.1, G3).
+        throw new ServiceError(409, 'part_live', 'Already on the platform', 'Part of this post is already live, so it cannot go back to drafts.');
       }
       assertTransition(d.state, 'draft', { anyPartLive: f.live, actor: 'user', trigger: 'unschedule' });
       await trx.updateTable('part').set({ prepared_ref: null, prepared_expires_at: null }).where('workspace_id', '=', d.workspace_id).where('delivery_id', '=', d.id).where('state', '<>', 'live').execute();

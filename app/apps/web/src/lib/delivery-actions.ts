@@ -46,7 +46,10 @@ export function useDeliveryAction(opts: { onDone?: (d: DeliverySummary) => void 
     onSuccess: (res, { id, body }) => {
       const detail = qc.getQueryData<DeliveryDetailResponse>(qk.delivery(id));
       if (detail) qc.setQueryData<DeliveryDetailResponse>(qk.delivery(id), { ...detail, delivery: res.delivery });
-      toast.success(`${ACTION_LABEL[body.action]}: done`);
+      // Cancel / Unschedule of a post the platform holds: only requested; the engine takes it back
+      // from the platform in the background (engine.md §13.3) and a notification says how it went.
+      const takingBack = (body.action === 'cancel' || body.action === 'unschedule') && res.delivery.state === 'ready' && res.delivery.platformScheduled;
+      toast.success(takingBack ? 'Taking it back from the platform. A notification will say when it is done.' : `${ACTION_LABEL[body.action]}: done`);
       opts.onDone?.(res.delivery);
     },
     onSettled: (_res, _err, { id }) => {

@@ -33,6 +33,8 @@ export const QUEUE_NAMES = {
   refresh: 'cc.refresh',
   precheck: 'cc.precheck',
   media: 'cc.media',
+  /** Taking back a post the platform holds for its time (engine.md §13.3, ADR 0014). */
+  takeBack: 'cc.take_back',
 } as const;
 export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
 /** Queues whose jobs are `engine_job` rows. */
@@ -48,6 +50,7 @@ export const ENGINE_QUEUE_NAMES: readonly QueueName[] = [
   QUEUE_NAMES.verify,
   QUEUE_NAMES.precheck,
   QUEUE_NAMES.refresh,
+  QUEUE_NAMES.takeBack,
 ];
 
 export interface QueueDefinition {
@@ -72,10 +75,12 @@ export const QUEUE_DEFINITIONS: Readonly<Record<QueueName, QueueDefinition>> = {
   'cc.refresh': { retryLimit: 0, expireInSeconds: 10 * 60 },
   'cc.precheck': { retryLimit: 0, expireInSeconds: 10 * 60 },
   'cc.media': { retryLimit: 0, expireInSeconds: 4 * 60 * 60 },
+  // Two reads and a delete, each with its own deadline (platforms/youtube.md §3.1).
+  'cc.take_back': { retryLimit: 0, expireInSeconds: 10 * 60 },
 };
 
 /** Dedupe key for delivery-phase jobs (engine.md §6). */
-export function deliveryJobKey(deliveryId: string, phase: 'prepare' | 'commit' | 'reconcile' | 'verify' | 'precheck'): string {
+export function deliveryJobKey(deliveryId: string, phase: 'prepare' | 'commit' | 'reconcile' | 'verify' | 'precheck' | 'take_back'): string {
   return `delivery:${deliveryId}:${phase}`;
 }
 
@@ -84,7 +89,14 @@ export function isDeliveryQueue(queue: string): queue is DeliveryQueueName {
 }
 
 export function isTaskQueue(queue: string): queue is TaskQueueName {
-  return queue === QUEUE_NAMES.reconcile || queue === QUEUE_NAMES.verify || queue === QUEUE_NAMES.precheck || queue === QUEUE_NAMES.refresh || queue === QUEUE_NAMES.media;
+  return (
+    queue === QUEUE_NAMES.reconcile ||
+    queue === QUEUE_NAMES.verify ||
+    queue === QUEUE_NAMES.precheck ||
+    queue === QUEUE_NAMES.refresh ||
+    queue === QUEUE_NAMES.media ||
+    queue === QUEUE_NAMES.takeBack
+  );
 }
 
 const PHASE_OF: Readonly<Record<DeliveryQueueName, EngineJobPhase>> = { 'cc.prepare': 'prepare', 'cc.commit': 'commit' };

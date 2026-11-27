@@ -410,7 +410,10 @@ async function cmdCancel(ctx: Ctx, clipId: string, channel: string | undefined):
     p.state = res.delivery.state;
     p.updatedAt = new Date().toISOString();
     saveLedger(ctx.batch.dir, ctx.ledger);
-    console.log(`${p.clipId} → ${p.channel}: ${p.state}`);
+    // A YouTube video already uploaded for its time: Cloudy deletes it there first, in the
+    // background (ADR 0014), and the post stays `ready` until then.
+    const takingBack = res.delivery.state === 'ready' && res.delivery.platformScheduled;
+    console.log(`${p.clipId} → ${p.channel}: ${takingBack ? 'being taken back from the platform; run status in a minute' : p.state}`);
   }
 }
 

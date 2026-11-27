@@ -52,6 +52,7 @@ const TIMER_QUEUES: Readonly<Record<TimerKind, QueueName>> = {
   reconcile: QUEUE_NAMES.reconcile,
   verify: QUEUE_NAMES.verify,
   precheck: QUEUE_NAMES.precheck,
+  take_back: QUEUE_NAMES.takeBack,
 };
 
 /**

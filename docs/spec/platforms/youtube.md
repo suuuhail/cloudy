@@ -24,7 +24,7 @@ They then paste the client ID and secret into **Settings → Platform apps → Y
 - `client_id`;
 - `redirect_uri = {APP_URL}/api/connect/youtube/callback`;
 - `response_type=code`;
-- `scope=https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly`;
+- `scope=https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl`. `youtube.force-ssl` (added 2026-11-26, ADR 0014) is only for taking back a scheduled video (§3.1): `youtube.upload` and `youtube.readonly` cannot delete a video. A channel connected without it still uploads; its take-backs fail with "Reconnect this YouTube channel";
 - `access_type=offline`, `prompt=consent`, `include_granted_scopes=true`;
 - `state` (128-bit, stored server-side, bound to the session, 10-minute expiry);
 - `code_challenge` (S256) with `code_challenge_method=S256`.
@@ -54,6 +54,15 @@ The irreversible step is the **completion of the upload**, when the video resour
 
 **Publish now, or scheduled + unlisted/private:** commit at `due_at` with the chosen `privacyStatus` and no `publishAt`. The prepare step only validates and refreshes the token.
 
+### 3.1 Taking back a natively scheduled video (added 2026-11-26, ADR 0014)
+
+engine.md §13.3. Unschedule or Cancel on a delivery that YouTube holds for its time (step 3 above) runs `takeBack(videoId)`:
+1. **Read:** `GET https://www.googleapis.com/youtube/v3/videos?part=status&id={id}` (1 unit). No item → `taken_back (not_found)`. `status.privacyStatus` is not `private` → `already_public`: never deleted.
+2. **Delete:** `DELETE https://www.googleapis.com/youtube/v3/videos?id={id}` with no body (50 units). **204** → `taken_back (deleted)`; **404 `videoNotFound`** → `taken_back (not_found)`; 401, 403 and quota errors → `not_taken_back` with the kind from §6 (403 `forbidden` / `insufficientPermissions`: "Reconnect this YouTube channel and allow Cloudy to manage your videos, then try again").
+3. **After a timeout, a reset or a 5xx on the delete:** read again as in step 1. No item → `taken_back`; still there → `not_taken_back (transient)`; the read fails too → `unknown`.
+
+Needs the `youtube.force-ssl` scope (§2). Sources: the official `videos.delete` and `videos.list` reference pages and the quota cost table (read 2026-11-26).
+
 **Upload protocol (resumable):**
 1. **Start the session:** `POST https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status`.
    - Headers: `Authorization: Bearer …`, `Content-Type: application/json; charset=UTF-8`, `X-Upload-Content-Length: {bytes}`, `X-Upload-Content-Type: video/mp4`.
@@ -75,7 +84,7 @@ The irreversible step is the **completion of the upload**, when the video resour
 ## 4. Quota (rate buckets)
 
 - **Uploads:** since 2026-06-01, `videos.insert` has its own bucket of **100 uploads per day per Google Cloud project**. This is a calendar window that resets at midnight Pacific Time (**verify**). Bucket `app:{app_credential}:upload`, capacity 100.
-- **Other calls:** a shared 10,000 units per day per project (`channels.list` and `playlistItems.list` cost 1 unit each, `videos.list` 1, `search.list` 100). Bucket `app:{app_credential}:units`.
+- **Other calls:** a shared 10,000 units per day per project (`channels.list` and `playlistItems.list` cost 1 unit each, `videos.list` 1, `search.list` 100, `videos.delete` 50). Bucket `app:{app_credential}:units`. A take-back (§3.1) takes no tokens from it, like the verify reads.
 - **Since 2026-11-02**, videos uploaded from unverified API projects are no longer forced private (**verify** with a real upload; earlier policy locked them private).
 
 ## 5. Limits (manifest data)

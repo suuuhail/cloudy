@@ -48,6 +48,8 @@ export const DEADLINES = {
   sessionStart: 30_000,
   chunk: 120_000,
   status: 15_000,
+  /** videos.delete when taking back a scheduled video (§3.1). */
+  delete: 30_000,
 } as const;
 
 function sig(signal: AbortSignal | undefined): { signal?: AbortSignal } {
@@ -258,6 +260,25 @@ export function videosStatus(http: HttpClient, o: { token: string; videoId: stri
     headers: bearer(o.token),
     deadlineMs: DEADLINES.read,
     op: 'yt.videos.list',
+    ...sig(o.signal),
+  });
+}
+
+// ------------------------------------------------------------------ take back (§3.1), 50 units
+
+/**
+ * `DELETE videos?id=` (videos.delete): 204 with no body on success, 404 `videoNotFound`, 403
+ * `forbidden`. Needs the youtube.force-ssl scope. Never retried by the HTTP client (only GET and
+ * HEAD are); the connector reads the video again after an unclear answer.
+ */
+export function deleteVideo(http: HttpClient, o: { token: string; videoId: string; signal?: AbortSignal }): Promise<HttpResponse> {
+  return http.request({
+    method: 'DELETE',
+    url: `${YOUTUBE_API_BASE}/videos`,
+    query: { id: o.videoId },
+    headers: bearer(o.token),
+    deadlineMs: DEADLINES.delete,
+    op: 'yt.videos.delete',
     ...sig(o.signal),
   });
 }

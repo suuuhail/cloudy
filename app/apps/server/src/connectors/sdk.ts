@@ -393,6 +393,20 @@ export interface VerifyResult {
   public?: boolean;
 }
 
+/**
+ * The answer of `takeBack` (connectors.md §3, engine.md §13.3, ADR 0014). Closed union.
+ * - `taken_back`: the platform will not publish it (`deleted`, or it no longer had it: `not_found`);
+ * - `already_public`: the platform already shows it; nothing was deleted;
+ * - `not_taken_back`: it is still there and will publish (a refusal, auth, permission or quota
+ *   error, or a read after a failed delete that still finds it);
+ * - `unknown`: the delete and the read after it both failed.
+ */
+export type TakeBackResult =
+  | { status: 'taken_back'; how: 'deleted' | 'not_found' }
+  | { status: 'already_public'; reason: string }
+  | { status: 'not_taken_back'; kind: Exclude<ErrorKind, 'outcome_unknown'>; reason: string; platformCode?: string }
+  | { status: 'unknown'; reason: string };
+
 // =================================================================================================
 // Errors
 // =================================================================================================
@@ -467,6 +481,13 @@ export interface Connector<S = unknown> {
   verify?(ctx: Ctx, platformId: string): Promise<VerifyResult>;
   /** Commit with platform scheduling (manifest.capabilities.nativeSchedule). */
   nativeSchedule?(ctx: Ctx, part: PartInput, settings: S, preparedRef: PreparedRef | null, dueAt: Date, idemKey: string): Promise<Outcome>;
+  /**
+   * Removes a post the platform holds for its time (engine.md §13.3): reads it first and deletes it
+   * only while it is not public, so calling it twice is safe. Never deletes a published post. Only
+   * for connectors with `nativeSchedule`. Returns a `TakeBackResult`; it does not throw for platform
+   * answers (a thrown error is treated as `unknown`).
+   */
+  takeBack?(ctx: Ctx, platformId: string): Promise<TakeBackResult>;
   /** Per-channel strategy override (sandbox); defaults to manifest.idempotency. */
   idempotencyFor?(channel: ChannelRef): IdempotencyStrategy;
   /**

@@ -109,6 +109,8 @@ export interface SandboxCounters {
   duplicatePartKeys: number;
 }
 
+export type SandboxDeleteFault = 'forbidden' | 'error_before' | 'error_after';
+
 export interface SandboxPlatform {
   /** Mount with `app.route('/sandbox-platform', platform.app)`. */
   app: Hono;
@@ -123,6 +125,12 @@ export interface SandboxPlatform {
   injectFault(target: { partKey?: string; account?: string }, fault: SandboxFault, times?: number): void;
   /** Simulates the platform removing a post (verify then reports it missing). */
   removePost(id: string): boolean;
+  /**
+   * Queue a fault for the next DELETE of a post (taking back a scheduled post, engine.md §13.3):
+   * `forbidden` answers 403 and keeps the post; `error_before` answers 500 and keeps it;
+   * `error_after` deletes it, then answers 500.
+   */
+  injectDeleteFault(postId: string, fault: SandboxDeleteFault, times?: number): void;
   /** Writes the persistence file now (dev). */
   flush(): void;
   reset(): void;
@@ -206,6 +214,7 @@ export function createSandboxPlatform(opts: SandboxPlatformOptions = {}): Sandbo
 
   let state = emptyState();
   const injected = new Map<string, SandboxFault[]>();
+  const deleteFaults = new Map<string, SandboxDeleteFault[]>();
 
   if (opts.persistPath) {
     try {
@@ -503,6 +512,23 @@ export function createSandboxPlatform(opts: SandboxPlatformOptions = {}): Sandbo
     return c.json({ ...postBody(post), status: scheduled ? 'scheduled' : 'live' });
   });
 
+  // ---- take back a post (engine.md §13.3): a real platform deletes it, scheduled or not.
+  app.delete('/v1/posts/:id', (c) => {
+    hit('DELETE /v1/posts/:id');
+    const id = c.req.param('id');
+    const q = deleteFaults.get(id);
+    const fault = q?.shift();
+    if (q && !q.length) deleteFaults.delete(id);
+    if (fault === 'forbidden') return c.json(errorBody('forbidden', 'This post cannot be deleted.'), 403);
+    if (fault === 'error_before') return c.json(errorBody('server_error', 'Something went wrong.'), 500);
+    const post = state.posts.find((p) => p.id === id);
+    if (!post || post.removed) return c.json(errorBody('not_found', 'No such post.'), 404);
+    post.removed = true;
+    persist();
+    if (fault === 'error_after') return c.json(errorBody('server_error', 'Something went wrong.'), 500);
+    return c.body(null, 204);
+  });
+
   app.get('/v1/accounts/:account/quota', (c) => {
     hit('GET /v1/accounts/:account/quota');
     const account = c.req.param('account');
@@ -537,6 +563,11 @@ export function createSandboxPlatform(opts: SandboxPlatformOptions = {}): Sandbo
       for (let i = 0; i < times; i++) q.push(fault);
       injected.set(key, q);
     },
+    injectDeleteFault(postId, fault, times = 1) {
+      const q = deleteFaults.get(postId) ?? [];
+      for (let i = 0; i < times; i++) q.push(fault);
+      deleteFaults.set(postId, q);
+    },
     removePost(id) {
       const p = state.posts.find((x) => x.id === id);
       if (!p || p.removed) return false;
@@ -552,6 +583,7 @@ export function createSandboxPlatform(opts: SandboxPlatformOptions = {}): Sandbo
     reset() {
       state = emptyState();
       injected.clear();
+      deleteFaults.clear();
       persist();
     },
     close() {

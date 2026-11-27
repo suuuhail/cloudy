@@ -62,6 +62,11 @@ export function describeEvent(event: Pick<EventRow, 'type' | 'payload'>, ctx: { 
       return { title: `Post blocked${on}`, body: reason || 'A pre-due check failed. Fix it before the due time.', level: 'warning' };
     case 'delivery.vanished':
       return { title: `Post no longer visible${on}`, body: reason || 'The platform no longer shows this post.', level: 'error' };
+    // Taking back a post the platform holds for its time (engine.md §13.3, ADR 0014).
+    case 'delivery.taken_back':
+      return { title: `Taken back${on}`, body: reason || 'The scheduled post was removed from the platform before its time.', level: 'success' };
+    case 'delivery.take_back_failed':
+      return { title: `Could not take it back${on}`, body: reason || 'The post stays scheduled on the platform and publishes at its time.', level: 'error' };
     case 'delivery.possible_duplicate':
       return { title: `Possible duplicate${on}`, body: 'A post we thought was not created showed up later. Check the channel for a duplicate.', level: 'error' };
     case 'channel.unhealthy': {
