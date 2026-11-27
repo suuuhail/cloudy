@@ -152,7 +152,7 @@ export const postingRulesSchema = z.object({
   accountGapMinutes: z.number().int().min(0).max(24 * 60).default(10),
   /** How long after a slot's time a post may still take it (a later campaign on a shared account). */
   slotSpreadMinutes: z.number().int().min(5).max(120).default(30),
-  earliestLeadMinutes: z.number().int().min(60).max(7 * 24 * 60),
+  earliestLeadMinutes: z.number().int().min(40).max(7 * 24 * 60),
   staggerSameClipMinutes: z.number().int().min(0).max(24 * 60),
   /**
    * When someone can submit a live link: posts of "link submitted after posting" campaigns go out
@@ -165,8 +165,8 @@ export const postingRulesSchema = z.object({
     z.string().regex(/^[a-z0-9-]{1,40}$/),
     z.object({ id: z.string().regex(INSTAGRAM_LOCATION_ID_PATTERN), name: z.string().min(1).max(200), address: z.string().max(300).optional() }),
   ),
-  /** Timing per platform, for every channel of it. */
-  platforms: z.object({ instagram: platformTiming, youtube: platformTiming }),
+  /** Timing per platform, for every channel of it. Facebook: Instagram's when not given. */
+  platforms: z.object({ instagram: platformTiming, youtube: platformTiming, facebook: platformTiming.optional() }),
   /** Timing for one channel, by its @handle or display name in Cloudy (overrides its platform's). */
   channels: z.record(z.string().min(1).max(100), timingFields.partial()).default({}),
 });
@@ -189,7 +189,7 @@ export function loadPostingRules(path: string): PostingRules {
   const parsed = postingRulesSchema.safeParse(raw);
   if (!parsed.success) throw new Error(`${path}: ${zodText(parsed.error)}`);
   // Every window and slot must parse.
-  const timings = [parsed.data.platforms.instagram, parsed.data.platforms.youtube, ...Object.values(parsed.data.channels)];
+  const timings = [parsed.data.platforms.instagram, parsed.data.platforms.youtube, ...(parsed.data.platforms.facebook ? [parsed.data.platforms.facebook] : []), ...Object.values(parsed.data.channels)];
   for (const w of [...parsed.data.attendedWindows, ...timings.flatMap((t) => t.windows ?? [])]) parseWindow(w);
   for (const s of timings.flatMap((t) => t.slots ?? [])) parseSlot(s, parsed.data.slotSpreadMinutes);
   return parsed.data;
@@ -200,12 +200,13 @@ export const zoneLabel = (rules: PostingRules): string => rules.timezoneLabel ??
 
 /**
  * The timing of one channel: its own entry (by handle or name) over its platform's. A channel
- * entry that gives windows or slots replaces both of its platform's.
+ * entry that gives windows or slots replaces both of its platform's. A Facebook Page without a
+ * `platforms.facebook` entry posts at Instagram's times.
  */
-export function timingFor(rules: PostingRules, platform: 'instagram' | 'youtube', channel: { handle: string | null; displayName: string }): ChannelTiming {
+export function timingFor(rules: PostingRules, platform: 'instagram' | 'youtube' | 'facebook', channel: { handle: string | null; displayName: string }): ChannelTiming {
   const keys = [channel.handle ? `@${channel.handle.replace(/^@/, '')}` : null, channel.handle, channel.displayName].filter((k): k is string => Boolean(k));
   const own = keys.map((k) => rules.channels[k]).find((c) => c !== undefined) ?? {};
-  const base = rules.platforms[platform];
+  const base = (platform === 'facebook' ? rules.platforms.facebook : rules.platforms[platform]) ?? rules.platforms.instagram;
   const times = own.windows !== undefined || own.slots !== undefined ? own : base;
   return {
     maxPerDay: own.maxPerDay ?? base.maxPerDay,

@@ -50,13 +50,13 @@ One per batch, next to its videos and POSTS.md. The clipping skill writes it.
 }
 ```
 
-`campaign` is the campaign's name in Cloudy. `title` is the YouTube title; `caption` is the post text (the Instagram caption and the YouTube description). `skip: true` leaves a clip out. `batch` (optional) names the batch in each post's `clientRef`; by default it is the folder's name.
+`campaign` is the campaign's name in Cloudy. `title` is the YouTube title; `caption` is the post text (the Instagram caption and the YouTube description). Instagram and Facebook get the title, an empty line, then the caption. `skip: true` leaves a clip out. `batch` (optional) names the batch in each post's `clientRef`; by default it is the folder's name.
 
 ### posting-rules.json
 
 One for every campaign, in `<clips folder>\_cloudy\`. Times are in `timezone` (IST, `Asia/Kolkata`); `timezoneLabel` names it in the tables and `showZones` adds the audiences' clocks (UK, US East, US West) next to each planned time. `platforms` gives each platform's posts a day, minimum gap and its times: `slots` are exact posting times (`"00:30"`, on the 5-minute grid) and `windows` are ranges (`"HH:MM-HH:MM"`: a post may start from the first time and before the second); either or both. `channels` may override them for one channel, by `@handle`. `attendedWindows` (empty: no limit) are the hours when someone can submit a live link: if set, campaigns whose link is submitted after posting only get times inside them. `earliestLeadMinutes` keeps every post at least that far ahead; `staggerSameClipMinutes` keeps a clip's YouTube post that long after its Instagram post (0: the same slot). `horizonDays` is how far ahead a batch is planned. `youtube` sets privacy and made-for-kids for every upload. A `_note` key is ignored.
 
-The times in use: **00:30, 05:30 and 09:00 IST** on Instagram and YouTube, 21 days ahead. `maxPerDay` is **per campaign** (owner, 2026-11-26): each campaign gets all three slots on each of its channels. Campaigns that share an account post `accountGapMinutes` (10) apart in the same slot, up to `slotSpreadMinutes` (30) after its time; `minGapMinutes` keeps one campaign's own posts apart.
+The times in use: **00:30, 05:30 and 09:00 IST** on Instagram and YouTube, 21 days ahead. A Facebook Page (a campaign with Facebook set to "Cloudy posts it", ADR 0015) posts at Instagram's times unless `platforms.facebook` gives it its own. A clip longer than 90 seconds (or shorter than 3, or smaller than 540 × 960) is not posted to Facebook; `check` and `plan` say so, and its other channels still get it. `maxPerDay` is **per campaign** (owner, 2026-11-26): each campaign gets all three slots on each of its channels. Campaigns that share an account post `accountGapMinutes` (10) apart in the same slot, up to `slotSpreadMinutes` (30) after its time; `minGapMinutes` keeps one campaign's own posts apart.
 
 ### Clips left and the next-batch reminder
 

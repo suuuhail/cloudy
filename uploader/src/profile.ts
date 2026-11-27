@@ -38,7 +38,7 @@ const postSchema = z.object({
   submit_within_minutes: z.number().int().nullable().default(null),
   ends_on: z.string().nullable().default(null),
   route: z.record(z.string(), z.enum(['cloudy', 'manual'])).default({}),
-  /** Channels by `@handle`, or `<name>-<platform>` (e.g. gigaholics-instagram). */
+  /** Channels by `@handle`, or `<name>-<platform>` (e.g. gigaholics-instagram, gigaholics-facebook). */
   channels: list,
   once_per_platform: z.boolean().default(true),
   place: z.string().nullable().default(null),
@@ -119,9 +119,9 @@ export function resolveChannels(post: ProfilePost, channels: readonly ChannelLik
       }
       matches = named;
     } else {
-      const m = /^(.+)-(instagram|youtube|tiktok|x)$/i.exec(entry.trim());
+      const m = /^(.+)-(instagram|youtube|facebook|tiktok|x)$/i.exec(entry.trim());
       if (!m) {
-        problems.push(`Channel "${entry}": write it as @handle or <name>-instagram / <name>-youtube`);
+        problems.push(`Channel "${entry}": write it as @handle or <name>-instagram / <name>-youtube / <name>-facebook`);
         continue;
       }
       const platform = (m[2] ?? '').toLowerCase();
@@ -149,7 +149,7 @@ export function detailsFromProfile(p: Profile, channelIds: readonly string[], cu
   const problems: string[] = [];
   const platforms: CampaignDetailsInput['platforms'] = {};
   for (const [platform, how] of Object.entries(post.route)) {
-    if (platform === 'instagram' || platform === 'youtube') platforms[platform] = how;
+    if (platform === 'instagram' || platform === 'youtube' || platform === 'facebook') platforms[platform] = how;
     else if (platform === 'tiktok' || platform === 'x') {
       if (how === 'manual') platforms[platform] = 'manual';
       else problems.push(`${platform === 'x' ? 'X' : 'TikTok'} can only be posted by hand (Cloudy has no connector for it)`);

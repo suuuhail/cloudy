@@ -23,6 +23,8 @@ export const CONNECTOR_SETUP: Readonly<Record<ConnectorId, ConnectorSetupRequire
   instagram: { mediaPublicUrl: true, apiVersionConfigKey: 'INSTAGRAM_GRAPH_VERSION', guide: 'docs/guides/connect-instagram.md' },
   youtube: { mediaPublicUrl: false, guide: 'docs/guides/connect-youtube.md' },
   linkedin: { mediaPublicUrl: false, apiVersionConfigKey: 'LINKEDIN_API_VERSION', guide: 'docs/guides/connect-linkedin.md' },
+  // Photos and reels are downloaded by Meta from the signed link; one Meta Graph pin (ADR 0015 §4).
+  facebook: { mediaPublicUrl: true, apiVersionConfigKey: 'INSTAGRAM_GRAPH_VERSION', guide: 'docs/guides/connect-facebook.md' },
   sandbox: { mediaPublicUrl: false },
 };
 

@@ -2,6 +2,8 @@
  * Connect flows, first-run.md §9.
  *
  * POST /api/connect/instagram/token     body connectInstagramTokenBodySchema -> connectInstagramTokenResponseSchema
+ * POST /api/connect/facebook/token      body connectFacebookTokenBodySchema -> connectFacebookTokenResponseSchema
+ *                                       (`choose_page` when the token covers several Pages; platforms/facebook.md §2)
  * GET  /api/connect/<oauth id>/start    302 to the provider (state 128-bit, plus PKCE S256 where the provider
  *                                       supports it; stored server-side, bound to the session, 10 min expiry;
  *                                       needs the platform's app credential)
@@ -20,6 +22,8 @@ import { randomUUID } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import {
+  connectFacebookTokenBodySchema,
+  connectFacebookTokenResponseSchema,
   connectInstagramTokenBodySchema,
   connectInstagramTokenResponseSchema,
   connectSandboxBodySchema,
@@ -32,7 +36,7 @@ import { connectorRuntimeConfig, createConnectCtx } from '../../connectors/conte
 import { linkedinOAuthFlow } from '../../connectors/linkedin/oauth';
 import { findPlatformApp, hasClientSecret } from '../../connectors/platform-apps';
 import { createOAuthState, createPkcePair, hashState, isWellFormedState, OAUTH_STATE_TTL_SECONDS, type OAuthFlow } from '../../connectors/oauth-state';
-import { ConnectorError, type ConnectCtx, type JsonObject } from '../../connectors/sdk';
+import { AccountChoiceNeeded, ConnectorError, type ConnectCtx, type ConnectResult, type JsonObject } from '../../connectors/sdk';
 import { youtubeOAuthFlow } from '../../connectors/youtube/oauth';
 import { isUuid, retryOnDeadlock, withWorkspaceOn } from '../../db/index';
 import { fromCredentialColumns, toCredentialColumns } from '../../vault/index';
@@ -115,6 +119,32 @@ export function connectRoutes(deps: AppDeps): Hono<AppEnv> {
         username: str(result.info, 'username') ?? result.handle ?? result.displayName,
         accountType: accountType === 'BUSINESS' || accountType === 'MEDIA_CREATOR' ? accountType : null,
         expiresAt: expiresAt ? expiresAt.toISOString() : null,
+      },
+    });
+  });
+
+  // ------------------------------------------------------------------ Facebook: pasted token, then the Page
+  r.post('/api/connect/facebook/token', async (c) => {
+    const body = await parseJson(c, connectFacebookTokenBodySchema);
+    const connectorId: ConnectorId = 'facebook';
+    let result: ConnectResult;
+    try {
+      result = await deps.connectors[connectorId].connect(connectCtx(deps, c, connectorId), { kind: 'token', accessToken: body.accessToken, ...(body.pageId ? { accountId: body.pageId } : {}) });
+    } catch (err) {
+      // Several Pages and none chosen: the names and ids go back, never a token.
+      if (err instanceof AccountChoiceNeeded && err.accounts.length >= 2) return respond(c, connectFacebookTokenResponseSchema, { status: 'choose_page', pages: err.accounts.map((a) => ({ id: a.id, name: a.name })) });
+      throw err;
+    }
+    const saved = await saveAndView(deps, { workspaceId: c.var.workspaceId, connectorId, result, appCredentialId: null });
+    const expiresAt = result.credential?.expiresAt ?? null;
+    return respond(c, connectFacebookTokenResponseSchema, {
+      status: 'connected',
+      channel: saved.view,
+      reconnected: saved.reconnected,
+      page: {
+        name: str(result.info, 'pageName') ?? result.displayName,
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
+        expiryKnown: result.info?.expiryKnown !== false,
       },
     });
   });

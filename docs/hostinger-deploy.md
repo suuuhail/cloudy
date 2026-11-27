@@ -320,3 +320,20 @@ which Cloudy did not ask for before:
 again. Pressing one shows "Taking it back from YouTube"; a few seconds later the bell says
 **Taken back**, or **Could not take it back** with the reason (for example "Reconnect this YouTube
 channel"). Then the post stays scheduled on YouTube and still goes public at its time.
+
+## Facebook Pages (ADR 0015, no migration)
+
+This release adds **Facebook** as a fourth platform: text, photo and reel posts to a Facebook Page.
+It adds no table and no environment variable: Facebook uses the Meta Graph version already pinned
+by `INSTAGRAM_GRAPH_VERSION`, and Meta downloads photos and reels from Cloudy's media links, as it
+does for Instagram (`APP_URL/m/…`, or `MEDIA_RELAY_URL` when set). So:
+
+1. Push. There is **no** `migrate.js` step for this release.
+2. In your Meta app (the one Instagram uses), add the Page permissions `pages_show_list`,
+   `pages_read_engagement`, `pages_manage_posts` and `pages_read_user_content`.
+3. In Cloudy, **Channels → Connect a channel → Facebook**, and follow
+   [connect-facebook.md](../app/docs/guides/connect-facebook.md): a long-lived token from Graph API
+   Explorer, then pick the Page.
+
+Reels are 3 to 90 seconds; a longer clip is refused before its time. Facebook allows 30 posts per
+Page per rolling 24 hours through the API.

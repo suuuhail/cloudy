@@ -16,11 +16,11 @@ import { autoSubmitViewSchema } from './clip-submissions';
 import { isoDateTimeSchema, uuidSchema } from './common';
 import { CONNECTOR_IDS } from '../platforms/types';
 
-/** Platforms a clipping campaign may pay on. */
-export const CAMPAIGN_PLATFORMS = ['instagram', 'youtube', 'tiktok', 'x'] as const;
+/** Platforms a clipping campaign posts on (Facebook Pages since ADR 0015, for the campaigns that want it). */
+export const CAMPAIGN_PLATFORMS = ['instagram', 'youtube', 'facebook', 'tiktok', 'x'] as const;
 export type CampaignPlatform = (typeof CAMPAIGN_PLATFORMS)[number];
 /** Of those, the ones Cloudy can post itself. TikTok and X are posted by hand (no connector). */
-export const CLOUDY_POSTED_PLATFORMS = ['instagram', 'youtube'] as const satisfies readonly CampaignPlatform[];
+export const CLOUDY_POSTED_PLATFORMS = ['instagram', 'youtube', 'facebook'] as const satisfies readonly CampaignPlatform[];
 
 /** How a marketplace takes a clip: approved before posting, or the live link submitted after. */
 export const CAMPAIGN_GATES = ['none', 'approve-before-post', 'submit-after-post'] as const;
@@ -102,6 +102,8 @@ export const campaignDetailsSchema = z
       .object({
         instagram: routeSchema.optional(),
         youtube: routeSchema.optional(),
+        /** A Facebook Page (ADR 0015). Never submitted to a marketplace: Cloudy submits Instagram and YouTube links only. */
+        facebook: routeSchema.optional(),
         tiktok: z.literal('manual').optional(),
         x: z.literal('manual').optional(),
       })

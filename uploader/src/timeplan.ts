@@ -144,6 +144,8 @@ export interface PlanInput {
   booked: readonly { channelId: string; at: number; sameCampaign: boolean }[];
   /** Times this batch already holds (kept as they are): key `${clipId}|${channelId}`. */
   keep: ReadonlyMap<string, number>;
+  /** Posts not to plan at all (a clip a channel's platform cannot take): key `${clipId}|${channelId}`. */
+  skip?: ReadonlySet<string>;
 }
 
 export interface PlanEntry {
@@ -194,7 +196,7 @@ export function planTimes(input: PlanInput): PlanEntry[] {
       }
     }
     for (const ch of input.channels) {
-      if (input.keep.has(`${clipId}|${ch.id}`)) continue;
+      if (input.keep.has(`${clipId}|${ch.id}`) || input.skip?.has(`${clipId}|${ch.id}`)) continue;
       const windows = input.attendedWindows ? intersectWindows(ch.windows, input.attendedWindows) : [...ch.windows].sort((a, b) => a.start - b.start);
       let earliest = input.now + input.earliestLeadMinutes * MINUTE;
       for (const t of clipTimes) earliest = Math.max(earliest, t + input.staggerSameClipMinutes * MINUTE);

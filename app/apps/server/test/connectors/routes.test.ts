@@ -98,13 +98,15 @@ describe('GET /api/connectors', () => {
     const res = await get('/api/connectors');
     expect(res.status).toBe(200);
     const body = (await res.json()) as { items: { id: string; setup: { ready: boolean; issues: { code: string }[] }; apiVersion: { value: string }; settingsJsonSchema: object }[] };
-    expect(body.items.map((i) => i.id)).toEqual(['instagram', 'youtube', 'linkedin', 'sandbox']);
+    expect(body.items.map((i) => i.id)).toEqual(['instagram', 'youtube', 'linkedin', 'facebook', 'sandbox']);
     const by = Object.fromEntries(body.items.map((i) => [i.id, i]));
     expect(by.instagram?.setup.issues.map((i) => i.code)).toEqual(['needs_media_public_url']);
     expect(by.instagram?.apiVersion.value).toBe('v27.0');
     expect(by.youtube?.setup.issues.map((i) => i.code)).toEqual(['needs_app_credential']);
     expect(by.linkedin?.setup.issues.map((i) => i.code)).toEqual(['needs_app_credential']);
     expect(by.linkedin?.apiVersion.value).toBe('202610');
+    expect(by.facebook?.setup.issues.map((i) => i.code)).toEqual(['needs_media_public_url']);
+    expect(by.facebook?.apiVersion.value).toBe('v27.0');
     expect(by.sandbox?.setup.ready).toBe(true);
     expect(by.youtube?.settingsJsonSchema).toHaveProperty('properties');
   });
@@ -347,6 +349,70 @@ describe('Instagram token connect (Unified login, spec v2)', () => {
     expect(await res.json()).toMatchObject({ reconnected: true, channel: { id: ig.id, health: 'healthy' } });
     const events2 = await tdb().dbs.owner.selectFrom('event').select(['type']).where('subject_id', '=', ig.id).execute();
     expect(events2.map((e) => e.type)).toContain('channel.recovered');
+  });
+});
+
+describe('Facebook token connect (platforms/facebook.md §2)', () => {
+  const FB_USER_TOKEN = 'EAAG-route-test-facebook-user-token-0123456789';
+  const FB_PAGE_TOKEN = 'EAAG-route-test-facebook-page-token-aaaaaaaa';
+  const FB_PAGE2_TOKEN = 'EAAG-route-test-facebook-page-token-bbbbbbbb';
+  const PAGE_A = '111222333444555';
+  const PAGE_B = '555444333222111';
+
+  function installPages(): void {
+    fp.on('GET', `${IG_V}/me/accounts`, {
+      json: {
+        data: [
+          { id: PAGE_A, name: 'Gigaholics', access_token: FB_PAGE_TOKEN, tasks: ['CREATE_CONTENT', 'MANAGE'] },
+          { id: PAGE_B, name: 'Clips HQ', access_token: FB_PAGE2_TOKEN, tasks: ['CREATE_CONTENT'] },
+        ],
+      },
+    });
+    fp.on('GET', `${IG_V}/debug_token`, { json: { data: { is_valid: true, expires_at: 0 } } });
+    fp.on('GET', new RegExp(`^${IG_V}/\\d+/picture$`), { json: { data: { url: 'https://scontent.example/page.jpg' } } });
+  }
+
+  it('asks which Page, then connects the one picked and stores only its token', async () => {
+    installPages();
+    let res = await send('POST', '/api/connect/facebook/token', { accessToken: FB_USER_TOKEN });
+    expect(res.status).toBe(200);
+    let text = await res.text();
+    expect(text).not.toContain('EAAG');
+    expect(JSON.parse(text)).toEqual({
+      status: 'choose_page',
+      pages: [
+        { id: PAGE_A, name: 'Gigaholics' },
+        { id: PAGE_B, name: 'Clips HQ' },
+      ],
+    });
+
+    res = await send('POST', '/api/connect/facebook/token', { accessToken: FB_USER_TOKEN, pageId: PAGE_B });
+    expect(res.status).toBe(200);
+    text = await res.text();
+    expect(text).not.toContain('EAAG');
+    const done = JSON.parse(text) as { status: string; reconnected: boolean; channel: { id: string; externalId: string; displayName: string; connectorId: string; tokenExpiresAt: string | null }; page: unknown };
+    expect(done).toMatchObject({ status: 'connected', reconnected: false, channel: { externalId: PAGE_B, displayName: 'Clips HQ', connectorId: 'facebook', tokenExpiresAt: null }, page: { name: 'Clips HQ', expiresAt: null, expiryKnown: true } });
+
+    const owner = tdb().dbs.owner;
+    const ch = await owner.selectFrom('channel').selectAll().where('id', '=', done.channel.id).executeTakeFirstOrThrow();
+    const cred = await readCredential(owner, ta.deps.vault, workspaceId, ch.credential_id ?? '', tokenSecretSchema);
+    expect(cred?.secret.accessToken).toBe(FB_PAGE2_TOKEN);
+
+    // The same token again for the same Page: a reconnect of the same channel.
+    res = await send('POST', '/api/connect/facebook/token', { accessToken: FB_USER_TOKEN, pageId: PAGE_B });
+    expect(await res.json()).toMatchObject({ status: 'connected', reconnected: true, channel: { id: done.channel.id } });
+    expect(cap.text()).not.toContain(FB_USER_TOKEN);
+    expect(cap.text()).not.toContain(FB_PAGE2_TOKEN);
+  });
+
+  it('refuses a Page the token cannot reach, and a malformed Page id', async () => {
+    installPages();
+    let res = await send('POST', '/api/connect/facebook/token', { accessToken: FB_USER_TOKEN, pageId: '999' });
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ code: 'validation' });
+    res = await send('POST', '/api/connect/facebook/token', { accessToken: FB_USER_TOKEN, pageId: 'not-a-page' });
+    expect(res.status).toBe(400);
+    expect(await res.text()).not.toContain(FB_USER_TOKEN);
   });
 });
 

@@ -20,6 +20,7 @@ import type { AssetKind } from '../ledger';
 import { displaySize, type ImageProbe, type MediaProbe, type VideoProbe } from '../media';
 import { getPlatform } from '../platforms/index';
 import type { ConnectorId, FixPolicy, ImageFormat, ImageRules, MediaRules, PostTypeDef, VideoRules } from '../platforms/types';
+import { facebookReelProblems } from '../platforms/facebook';
 import { YOUTUBE_LIMITS, youtubeLikelyShort } from '../platforms/youtube';
 import { CONNECTOR_IDS } from '../platforms/types';
 
@@ -532,6 +533,8 @@ const VIDEO_HINTS: Partial<Record<ConnectorId, VideoHint>> = {
     }
     return out;
   },
+  // facebook.md §5: frame rate, size and shape rules of reels that VideoRules cannot express (blocking).
+  facebook: (probe, ctx) => facebookReelProblems(probe).map((p) => result(ctx, 'blocking', p.rule, p.message)),
 };
 
 // =================================================================================================

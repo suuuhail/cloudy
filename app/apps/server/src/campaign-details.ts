@@ -186,7 +186,7 @@ export interface DetailsRefusal {
   message: string;
 }
 
-const PLATFORM_NAMES: Readonly<Record<string, string>> = { instagram: 'Instagram', youtube: 'YouTube', linkedin: 'LinkedIn', sandbox: 'Sandbox' };
+const PLATFORM_NAMES: Readonly<Record<string, string>> = { instagram: 'Instagram', youtube: 'YouTube', linkedin: 'LinkedIn', facebook: 'Facebook', sandbox: 'Sandbox' };
 
 /**
  * Checks the channels against the user's own workspace: each must be connected (not removed),

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { countText, countHashtags, countMentions, counterStatus, hasAngleBrackets, youtubeTagsLength, type CounterStatus } from '../text';
+import { facebookPlatform } from './facebook';
 import { instagramPlatform } from './instagram';
 import { linkedinPlatform } from './linkedin';
 import { sandboxPlatform } from './sandbox';
@@ -10,12 +11,14 @@ export * from './types';
 export * from './instagram';
 export * from './youtube';
 export * from './linkedin';
+export * from './facebook';
 export * from './sandbox';
 
 export const PLATFORMS = {
   instagram: instagramPlatform,
   youtube: youtubePlatform,
   linkedin: linkedinPlatform,
+  facebook: facebookPlatform,
   sandbox: sandboxPlatform,
 } as const satisfies Record<ConnectorId, PlatformData>;
 

@@ -58,13 +58,13 @@
 
 **Goals**
 
-- Publish to **YouTube, Instagram and LinkedIn** from your account, and from the accounts of people you invite, with **many channels per platform**, with the engine guarantees from `docs/spec/engine.md` (G1 at-most-once, G2 on time, G3 never silent, G4 no surprise backlog, G5 secrets stay secret).
+- Publish to **YouTube, Instagram, LinkedIn and Facebook Pages** (ADR 0015) from your account, and from the accounts of people you invite, with **many channels per platform**, with the engine guarantees from `docs/spec/engine.md` (G1 at-most-once, G2 on time, G3 never silent, G4 no surprise backlog, G5 secrets stay secret).
 - Run entirely on the **existing Hostinger Business plan**: no VPS, no Docker, no Redis, no second paid service.
 - End the 7-day Google reconnects.
 - **Campaign labels** on every post, readable by your AI.
 - A **custom Cloudy look**, not a re-skinned CloudClipp.
 
-**Non-goals:** open sign-up, teams and clients (people you invite are in scope, each in their own workspace: ADR 0009), billing, approvals, analytics, AI captions, posting adapters, and platforms other than YouTube, Instagram, LinkedIn and Sandbox for now (§8). CloudClipp's business plan (`../docs/PLAN.md`) does **not** apply to Cloudy. Only the engine spec and the code carry over.
+**Non-goals:** open sign-up, teams and clients (people you invite are in scope, each in their own workspace: ADR 0009), billing, approvals, analytics, AI captions, posting adapters, and platforms other than YouTube, Instagram, LinkedIn, Facebook Pages and Sandbox for now (§8). CloudClipp's business plan (`../docs/PLAN.md`) does **not** apply to Cloudy. Only the engine spec and the code carry over.
 
 ---
 
@@ -422,7 +422,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 - Agency features: clients, approvals, reports.
 - Analytics or AI features inside Cloudy. Your own AI and programs work with Cloudy from outside, through API keys ([ADR 0011](adr/0011-api-keys.md)). Runs started from the Campaigns page (ADR 0012 §4, later) keep to this: Cloudy only stores the request and shows the result; the AI and the video work run on the user's PC. Content Rewards submissions ([ADR 0013](adr/0013-content-rewards-submissions-in-cloudy.md)) run inside Cloudy, from their own cron job with a Chrome of their own, in fixed steps and **without AI**; Cloudy never holds the user's Content Rewards password.
 - Posting adapters.
-- Platforms beyond YouTube, Instagram, LinkedIn and Sandbox, until Phase 6.
+- Platforms beyond YouTube, Instagram, LinkedIn, Facebook Pages ([ADR 0015](adr/0015-facebook-pages.md)) and Sandbox, until Phase 6. Facebook personal profiles (Meta's API posts only as a Page).
 - LinkedIn company pages (LinkedIn does not grant that access to individuals).
 - A second stateful service, Docker, or anything that needs an always-on process. Hostinger won't keep it alive.
 - Blind retries of POST/PUT.

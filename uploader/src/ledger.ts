@@ -13,7 +13,7 @@ const postSchema = z.object({
   clipId: z.string(),
   channelId: z.string(),
   channel: z.string(),
-  platform: z.enum(['instagram', 'youtube']),
+  platform: z.enum(['instagram', 'youtube', 'facebook']),
   clientRef: z.string(),
   pieceId: z.string().nullable(),
   deliveryId: z.string().nullable(),

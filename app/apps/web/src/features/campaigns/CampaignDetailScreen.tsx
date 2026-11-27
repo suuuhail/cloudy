@@ -93,7 +93,7 @@ function toDraft(d: CampaignDetails): Draft {
     gate: d.gate ?? '',
     submitWithinMinutes: d.submitWithinMinutes === null ? '' : String(d.submitWithinMinutes),
     endsOn: d.endsOn ?? '',
-    platforms: { instagram: d.platforms.instagram ?? '', youtube: d.platforms.youtube ?? '', tiktok: d.platforms.tiktok ?? '', x: d.platforms.x ?? '' },
+    platforms: { instagram: d.platforms.instagram ?? '', youtube: d.platforms.youtube ?? '', facebook: d.platforms.facebook ?? '', tiktok: d.platforms.tiktok ?? '', x: d.platforms.x ?? '' },
     channelIds: [...d.channelIds],
     onePerPlatform: d.onePerPlatform,
     place: d.place ?? '',
@@ -135,6 +135,7 @@ function fromDraft(dr: Draft, live: ReadonlyMap<string, Channel>): CampaignDetai
   const platforms: CampaignDetailsInput['platforms'] = {};
   if (dr.platforms.instagram) platforms.instagram = dr.platforms.instagram;
   if (dr.platforms.youtube) platforms.youtube = dr.platforms.youtube;
+  if (dr.platforms.facebook) platforms.facebook = dr.platforms.facebook;
   if (dr.platforms.tiktok === 'manual') platforms.tiktok = 'manual';
   if (dr.platforms.x === 'manual') platforms.x = 'manual';
   const channelIds = dr.channelIds.filter((id) => {
@@ -422,7 +423,7 @@ export function CampaignDetailScreen({ id }: { id: string }) {
         id="where"
         icon={<RadioTower size={16} strokeWidth={2} className="text-tone-violet" aria-hidden="true" />}
         title="Platforms and channels"
-        hint="A platform set to Not posted gets nothing. Cloudy posts Instagram and YouTube; TikTok and X are posted by hand."
+        hint="A platform set to Not posted gets nothing. Cloudy posts Instagram, YouTube and Facebook Pages; TikTok and X are posted by hand. Facebook posts are never submitted to the marketplace."
       >
         {CAMPAIGN_PLATFORMS.map((p) => (
           <Field key={p} label={PLATFORM_TEXT[p]}>
@@ -430,7 +431,7 @@ export function CampaignDetailScreen({ id }: { id: string }) {
           </Field>
         ))}
         <div className={`${wide} space-y-3`}>
-          {cloudyPlatforms.length === 0 ? <p className="text-xs text-ink-2">Set Instagram or YouTube to &ldquo;Cloudy posts it&rdquo; to choose its channels.</p> : null}
+          {cloudyPlatforms.length === 0 ? <p className="text-xs text-ink-2">Set Instagram, YouTube or Facebook to &ldquo;Cloudy posts it&rdquo; to choose its channels.</p> : null}
           {cloudyPlatforms.map((p) => {
             const options = channelData.items.filter((c) => c.connectorId === p);
             return (

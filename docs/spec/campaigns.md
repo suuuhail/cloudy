@@ -70,7 +70,7 @@ Errors: 404 for an unknown piece or campaign; 422 `campaign_not_found` or `campa
 | Group | Fields |
 |---|---|
 | Marketplace | marketplace name, its id for the campaign, the campaign link (https), how it takes clips (none, approved before posting, link submitted after posting), the submission deadline in minutes (only with "submitted after"), the end date |
-| Platforms | Instagram, YouTube, TikTok, X: "Cloudy posts it" (Instagram and YouTube only), "I post it by hand", or not listed (not posted) |
+| Platforms | Instagram, YouTube, Facebook, TikTok, X: "Cloudy posts it" (Instagram, YouTube and Facebook Pages only; Facebook since ADR 0015), "I post it by hand", or not listed (not posted). Facebook posts are never submitted to a marketplace |
 | Channels | the connected channels Cloudy posts it to: the user's own, on a platform set to "Cloudy posts it", one per platform when **one account per platform** is on; at most 20 |
 | Post rules | the YouTube title (most characters ≤ 100, style) or none; the caption (parts in order, most characters ≤ 2,200, emoji: none, in the call to action only, some; style); required lines, mentions (a group means any one of them), words and hashtags; hashtag count [fewest, most], most ≤ 5 and room for the required ones; disclosure (caption text or none or not decided; the paid-partnership label on, off or not decided); banned and caution words; the link in bio (https); no links in the post; the Instagram place; audio (the clip's own sound only, or a track may be added) |
 | By hand | what the user does for each post; open questions; notes |

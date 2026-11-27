@@ -6,7 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
-import { INSTAGRAM_LIMITS, YOUTUBE_LIMITS } from '../../app/packages/shared/src/index';
+import { FACEBOOK_LIMITS, INSTAGRAM_LIMITS, YOUTUBE_LIMITS } from '../../app/packages/shared/src/index';
 import type { Finding } from './rules';
 
 const MB = 1024 * 1024;
@@ -52,8 +52,23 @@ export async function videoFacts(path: string): Promise<VideoFacts> {
   return { bytes, sha256: await sha256File(path), ...probe(path) };
 }
 
-/** The checks on one video. `youtube`/`instagram`: the platforms Cloudy posts it to. */
-export function videoFindings(clipId: string, path: string, facts: VideoFacts | null, platforms: { youtube: boolean; instagram: boolean }): Finding[] {
+/**
+ * Why a clip cannot be a Facebook reel (platforms/facebook.md §5: 3 to 90 seconds, at least
+ * 540 × 960), or null when it can or when its facts are unknown (Cloudy's own checks then decide).
+ * Such a clip still goes to its other channels; only its Facebook post is left out.
+ */
+export function facebookSkipReason(facts: Pick<VideoFacts, 'width' | 'height' | 'durationSec'> | null): string | null {
+  if (!facts || facts.durationSec === null) return null;
+  if (facts.durationSec > FACEBOOK_LIMITS.reelMaxDurationSec) return `it lasts ${facts.durationSec.toFixed(1)} s, over Facebook's ${FACEBOOK_LIMITS.reelMaxDurationSec} s for a reel`;
+  if (facts.durationSec < FACEBOOK_LIMITS.reelMinDurationSec) return `it lasts ${facts.durationSec.toFixed(1)} s; Facebook reels need at least ${FACEBOOK_LIMITS.reelMinDurationSec} s`;
+  if (facts.width !== null && facts.height !== null && (Math.min(facts.width, facts.height) < FACEBOOK_LIMITS.reelMinShortSide || Math.max(facts.width, facts.height) < FACEBOOK_LIMITS.reelMinLongSide)) {
+    return `it is ${facts.width}x${facts.height}; Facebook reels need at least ${FACEBOOK_LIMITS.reelMinShortSide}x${FACEBOOK_LIMITS.reelMinLongSide}`;
+  }
+  return null;
+}
+
+/** The checks on one video. `youtube`/`instagram`/`facebook`: the platforms Cloudy posts it to. */
+export function videoFindings(clipId: string, path: string, facts: VideoFacts | null, platforms: { youtube: boolean; instagram: boolean; facebook?: boolean }): Finding[] {
   const out: Finding[] = [];
   const err = (message: string) => out.push({ level: 'error', clipId, message });
   const warn = (message: string) => out.push({ level: 'warn', clipId, message });
@@ -72,5 +87,7 @@ export function videoFindings(clipId: string, path: string, facts: VideoFacts | 
   if (platforms.youtube && facts.durationSec > YOUTUBE_LIMITS.shortsMaxDurationSec) err(`It lasts ${facts.durationSec.toFixed(1)} s: over ${YOUTUBE_LIMITS.shortsMaxDurationSec} s it is not a YouTube Short`);
   if (platforms.instagram && facts.durationSec < INSTAGRAM_LIMITS.reelMinDurationSec) err(`It lasts ${facts.durationSec.toFixed(1)} s: Instagram needs at least ${INSTAGRAM_LIMITS.reelMinDurationSec} s`);
   if (platforms.instagram && facts.durationSec > INSTAGRAM_LIMITS.reelMaxDurationSec) err(`It lasts ${facts.durationSec.toFixed(1)} s: over Instagram's ${INSTAGRAM_LIMITS.reelMaxDurationSec} s`);
+  const fb = platforms.facebook ? facebookSkipReason(facts) : null;
+  if (fb) warn(`Not posted to Facebook: ${fb}. Its other channels still get it`);
   return out;
 }
