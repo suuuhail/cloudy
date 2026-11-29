@@ -13,6 +13,9 @@
  *
  * Every try checks the Submissions page first. A submission is written `sent` before the window's
  * send button is pressed, and a sent one is only ever checked, never pressed again.
+ *
+ * A submit window Cloudy does not recognise is tried again on a later run, while its deadline
+ * allows, and waits for a person after MAX_ATTEMPTS tries (ADR 0016).
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
@@ -23,25 +26,26 @@ import type { ClipSubmissionRow } from '../db/types';
 import type { Logger } from '../log';
 import type { Vault } from '../vault/index';
 import { pressSend } from './content-rewards/send';
-import { reasonKind, siteCampaignNameFromTitle } from './content-rewards/site';
+import { reasonKind, siteCampaignNameFromTitle, soundsLikeRefusal } from './content-rewards/site';
 import {
   closeBrowser,
   closeSubmitWindow,
   findPostOnSubmissions,
   openPage,
   openSubmitWindow,
-  pasteLink,
+  pasteLinkNoting,
   readSubmitWindow,
   settle,
   siteSubmissionIdFor,
   skipHeavyContent,
   tickAgreement,
   topmost,
+  waitForSendEnabled,
   type Browser,
   type BrowserContext,
   type Page,
 } from './content-rewards/steps';
-import { RETRY_AFTER_MS, RUN_BUDGET_MS, SCREENSHOT_KEEP_MS, SENT_CHECK_MS, postIdOf } from './rules';
+import { RETRY_AFTER_MS, RUN_BUDGET_MS, SCREENSHOT_KEEP_MS, SEND_WAIT_MS, SENT_CHECK_MS, postIdOf } from './rules';
 import { markSignedOut, openSession, remindSessionsEnding, storeRenewedSession, type OpenedSession } from './session';
 import { claimNext, endAfterError, endTry, hasDue, holdAllForPerson, makeSubmissions, markSent, postingBusy, tend, workspacesToTend, type TryEnd } from './store';
 
@@ -68,6 +72,8 @@ export interface SubmitterOptions {
   /** After a press, how many times to look for the post on Submissions, and how long to wait between. */
   confirmTries?: number;
   confirmWaitMs?: number;
+  /** How long a greyed-out send button is given to become pressable (default SEND_WAIT_MS). */
+  sendWaitMs?: number;
 }
 
 export interface SubmitterSummary {
@@ -264,6 +270,25 @@ function clock(d: Date): string {
   return `${d.toISOString().slice(11, 16)} UTC`;
 }
 
+/**
+ * A page Cloudy does not recognise: tried again on a later run while the deadline allows (on
+ * 2026-11-27 the site showed two kinds of submit window within minutes; ADR 0016). Nothing was
+ * pressed. endTry makes it needs_you once it has had MAX_ATTEMPTS tries.
+ */
+function notAsExpected(message: string, now: () => Date): TryOutcome {
+  return ended({ state: 'waiting', message, nextTryAt: new Date(now().getTime() + RETRY_AFTER_MS) }, true);
+}
+
+/** How a reason Cloudy knows ends the try; null for no reason, or words it does not know. */
+function knownReason(reason: string | null, siteCampaign: string | null): TryOutcome | null {
+  if (!reason) return null;
+  const kind = reasonKind(reason, siteCampaign);
+  if (kind === 'already_here') return ended({ state: 'done', message: reason });
+  if (kind === 'too_late') return ended({ state: 'missed', message: reason }, true);
+  if (kind === 'already_elsewhere') return ended({ state: 'failed', message: reason }, true);
+  return null;
+}
+
 /** One try of one submission (spec, "The steps of one submission"). */
 async function tryOne(deps: SubmitterDeps, opts: SubmitterOptions, page: Page, ws: string, sub: ClipSubmissionRow, now: () => Date): Promise<TryOutcome> {
   const postId = postIdOf(sub.post_url);
@@ -296,34 +321,47 @@ async function tryOne(deps: SubmitterDeps, opts: SubmitterOptions, page: Page, w
   if (look.botCheck) return { kind: 'bot_check', message: BOT_CHECK };
   const siteCampaign = siteCampaignNameFromTitle(look.title);
 
-  // 3-4. The submit window, and the link.
+  // 3-4. The submit window, and the link. A window Cloudy does not recognise is tried again later.
   const opened = await openSubmitWindow(page);
-  if (!opened.ok) return ended({ state: 'needs_you', message: `The campaign page did not look as expected: ${opened.reason}.` }, true);
-  const pasted = await pasteLink(page, sub.post_url);
-  if (!pasted.ok) return ended({ state: 'needs_you', message: `The submit window did not look as expected: ${pasted.reason}.` }, true);
+  if (!opened.ok) return notAsExpected(`The campaign page did not look as expected: ${opened.reason}.`, now);
+  const pasted = await pasteLinkNoting(page, sub.post_url);
+  if (!pasted.ok) return notAsExpected(`The submit window did not look as expected: ${pasted.reason}.`, now);
+  const before = pasted.before;
 
-  // 5. The window's own reason, if it gives one.
-  let window = await readSubmitWindow(page);
-  if (window.reason) {
-    const kind = reasonKind(window.reason, siteCampaign);
-    if (kind === 'already_here') return ended({ state: 'done', message: window.reason });
-    if (kind === 'too_late') return ended({ state: 'missed', message: window.reason }, true);
-    return ended({ state: 'failed', message: window.reason }, true);
-  }
+  // 5. The window's own reason, if it gives one (never a line it showed before the link went in).
+  //    A reason Cloudy knows ends the try, as do other words that read as a refusal. Any other
+  //    words are not taken as a refusal until the send button agrees (step 7; ADR 0016).
+  let window = await readSubmitWindow(page, { before });
+  const known = knownReason(window.reason, siteCampaign);
+  if (known) return known;
+  if (window.reason && soundsLikeRefusal(window.reason)) return ended({ state: 'failed', message: window.reason }, true);
+  const unsure = window.reason;
 
-  // 6-7. The agreement box, then the send button must be pressable.
+  // 6-7. The agreement box, then the send button must be pressable. A greyed-out one is given a
+  //      few seconds more, while the site may still be checking the link.
   const ticked = await tickAgreement(page);
-  if (!ticked.ok) return ended({ state: 'needs_you', message: `The submit window did not look as expected: ${ticked.reason}.` }, true);
-  window = await readSubmitWindow(page);
+  if (!ticked.ok) return notAsExpected(`The submit window did not look as expected: ${ticked.reason}.`, now);
+  window = await readSubmitWindow(page, { before });
+  if (window.sendEnabled !== true) window = await waitForSendEnabled(page, { before, limitMs: opts.sendWaitMs ?? SEND_WAIT_MS });
+  const words = window.reason ?? unsure;
+  const late = knownReason(window.reason, siteCampaign);
+  if (late) return late;
+  if (window.sendEnabled === null) return notAsExpected(`The submit window did not look as expected: Cloudy found no single send button in it${words ? ` (the window said: ${words})` : ''}.`, now);
   if (window.sendEnabled !== true) {
-    return ended({ state: 'failed', message: `The window would not take it: its Submit clip button stayed greyed out${window.reason ? ` (${window.reason})` : ''}.` }, true);
+    // A reason Cloudy knows, shown anywhere new in the window (not only above its checks).
+    const shownElsewhere = knownReason(window.added, siteCampaign);
+    if (shownElsewhere) return shownElsewhere;
+    if (words) return ended({ state: 'failed', message: words }, true);
+    return ended({ state: 'failed', message: `The window would not take it: its Submit clip button stayed greyed out${window.added ? ` (the window said: ${window.added})` : ''}.` }, true);
   }
+  if (window.reason && soundsLikeRefusal(window.reason)) return ended({ state: 'failed', message: window.reason }, true);
+  if (words) deps.log.info({ submission_id: sub.id, words }, 'the submit window showed words Cloudy does not know, and its send button could be pressed');
 
   // 8. A dry run stops here.
   if (sub.dry_run) {
     const shot = await screenshot(page, deps.dataDir, sub.id);
     await closeSubmitWindow(page);
-    return ended({ state: 'rehearsed', message: 'Dry run: every step worked; Submit clip was not pressed.', screenshot: shot });
+    return ended({ state: 'rehearsed', message: `Dry run: every step worked; Submit clip was not pressed.${words ? ` The window also said: ${words}` : ''}`, screenshot: shot });
   }
 
   // Write first, then press.

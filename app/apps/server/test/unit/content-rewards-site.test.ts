@@ -66,6 +66,26 @@ describe('what a page shows', () => {
     expect(WORDS.cantSubmit.test('1 post can’t be submitted')).toBe(true);
   });
 
+  it('has second ways to know the window\'s parts (ADR 0016), never too wide', () => {
+    // The window of 2026-11-27.
+    expect(WORDS.checkNotSubmitted.test('Not already submitted to any campaign')).toBe(true);
+    expect(WORDS.checkNotSubmitted.test('Not already submitted to a campaign')).toBe(true);
+    expect(WORDS.checkLinked.test('Posted from one of your linked accounts')).toBe(true);
+    expect(WORDS.linkHint.test('https://www.tiktok.com/@username/video...')).toBe(true);
+    expect(WORDS.linkHint.test('Paste a link')).toBe(false);
+    expect(WORDS.linkFieldName.test('Submit clip link')).toBe(true);
+    expect(WORDS.linkFieldName.test('Video URL')).toBe(true);
+    expect(WORDS.linkFieldName.test('Search campaigns')).toBe(false);
+    // The campaign page's button: other words for "Submit clip", never a bare "Submit".
+    for (const yes of ['Submit a clip', 'Submit your clip', 'Submit content', 'Submit clips']) expect(WORDS.submitClipOther.test(yes), yes).toBe(true);
+    for (const no of ['Submit', 'Submissions', 'Submit clip link', 'Submit an application']) expect(WORDS.submitClipOther.test(no), no).toBe(false);
+    // The window's own send button (looked for only inside the window).
+    for (const yes of ['Submit', 'Submit link', 'Submit a clip', 'Submit clip link']) expect(WORDS.sendOther.test(yes), yes).toBe(true);
+    for (const no of ['Submissions', 'Cancel', 'Submit an application form']) expect(WORDS.sendOther.test(no), no).toBe(false);
+    expect(WORDS.agreementOther.test('I agree to the terms')).toBe(true);
+    expect(WORDS.agreementOther.test('Remember me')).toBe(false);
+  });
+
   it('keeps a page\'s structure and drops its scripts, styles, inline pictures and field values', () => {
     const html = '<div class="x"><script>window.__DATA__={"token":"secret"}</script><style>.a{}</style><img src="data:image/png;base64,AAAA"><input value="https://youtu.be/x" placeholder="Paste a link"><svg><path d="M0"/></svg></div>';
     const out = scrubHtml(html);

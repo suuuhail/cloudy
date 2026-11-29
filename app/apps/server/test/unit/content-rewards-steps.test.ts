@@ -18,12 +18,14 @@ import {
   openPage,
   openSubmitWindow,
   pasteLink,
+  pasteLinkNoting,
   postTraces,
   readSubmitWindow,
   submitWindowOpen,
   tickAgreement,
   topmost,
   viewDetailsControls,
+  waitForSendEnabled,
   type Browser,
   type BrowserContext,
   type Page,
@@ -31,7 +33,8 @@ import {
   siteSubmissionIdFor,
 } from '../../src/submissions/content-rewards/steps';
 import { pressSend } from '../../src/submissions/content-rewards/send';
-import { STANDIN_CAMPAIGN_ID, STANDIN_CHROME_PATHS, StandinSite } from '../helpers/content-rewards-standin';
+import { soundsLikeRefusal } from '../../src/submissions/content-rewards/site';
+import { STANDIN_CAMPAIGN_ID, STANDIN_CHROME_PATHS, StandinSite, type StandinWindow } from '../helpers/content-rewards-standin';
 
 const ID = STANDIN_CAMPAIGN_ID;
 
@@ -54,8 +57,9 @@ describe.skipIf(!CHROME)('Content Rewards steps on a local stand-in', () => {
     await closeBrowser(browser);
   });
 
-  async function fresh(path: string): Promise<void> {
+  async function fresh(path: string, window: StandinWindow = 'paste-a-link'): Promise<void> {
     site = new StandinSite();
+    site.windows = [window];
     context = await browser.newContext();
     await context.route('**/*', (route) => (new URL(route.request().url()).hostname === 'contentrewards.com' ? site.handle(route) : route.abort()));
     page = await context.newPage();
@@ -180,5 +184,113 @@ describe.skipIf(!CHROME)('Content Rewards steps on a local stand-in', () => {
     expect(await tickAgreement(page)).toEqual({ ok: true });
     expect(await pressSend(page)).toMatchObject({ ok: false, pressed: false, reason: expect.stringContaining('cannot be pressed') });
     expect(await sent()).toBe(0);
+  });
+
+  // ADR 0016: other kinds of submit window. The window of 2026-11-26 above is found the first way.
+
+  it('finds the link field of the window of 2026-11-26 the first way, as before', async () => {
+    await fresh(`/c/campaigns/${ID}`);
+    expect(await openSubmitWindow(page)).toEqual({ ok: true });
+    const pasted = await pasteLinkNoting(page, 'https://www.instagram.com/reel/FRESH12345/');
+    expect(pasted).toMatchObject({ ok: true, way: 'its "Paste a link" hint' });
+    expect(await sent()).toBe(0);
+  });
+
+  it('finds the window of 2026-11-27 (no "Paste a link" hint) and never takes its campaign card for a reason', async () => {
+    await fresh(`/c/campaigns/${ID}`, 'clip-link');
+    expect(await submitWindowOpen(page)).toBe(false);
+    expect(await openSubmitWindow(page)).toEqual({ ok: true });
+    expect(await submitWindowOpen(page)).toBe(true);
+    // Its own button says "Submit clip" too: the page's is not pressed while the window is open.
+    expect(await openSubmitWindow(page)).toMatchObject({ ok: false, reason: expect.stringContaining('already open') });
+
+    const pasted = await pasteLinkNoting(page, 'https://www.instagram.com/reel/FRESH12345/');
+    if (!pasted.ok) throw new Error(pasted.reason);
+    expect(pasted.way).toBe('a hint that is a link');
+    // Read without the lines from before the link, the campaign card above the checks looks like a reason.
+    expect((await readSubmitWindow(page)).reason).toContain('$3.00 per 1K views');
+    const read = await readSubmitWindow(page, { before: pasted.before });
+    expect(read).toMatchObject({ isDialog: true, agreementTicked: false, sendEnabled: false, reason: '@brand.ig · Instagram reel · 2 minutes ago' });
+    expect(read.checks.every((c) => c.shown)).toBe(true);
+    expect(soundsLikeRefusal(read.reason ?? '')).toBe(false);
+
+    expect(await tickAgreement(page)).toEqual({ ok: true });
+    expect(await readSubmitWindow(page, { before: pasted.before })).toMatchObject({ agreementTicked: true, sendEnabled: true });
+    expect(await closeSubmitWindow(page)).toMatchObject({ ok: true, how: 'the Escape key' });
+    expect(await submitWindowOpen(page)).toBe(false);
+    expect(site.sends).toEqual([]);
+  });
+
+  it("reads the 2026-11-27 window's reasons word for word, and presses its send button exactly once when it may", async () => {
+    await fresh(`/c/campaigns/${ID}`, 'clip-link');
+    const cases = [
+      ['https://www.instagram.com/reel/ELSEWHERE1/', 'This clip is already in Another Campaign. A clip can only earn once.'],
+      ['https://www.instagram.com/reel/HERE123456/', 'This clip is already in GTA 6 Clipping Campaign - Tokyo Girl. A clip can only earn once.'],
+      ['https://www.instagram.com/reel/OLD1234567/', 'Posted yesterday. Clips can be submitted for 30 minutes after posting.'],
+    ] as const;
+    for (const [link, reason] of cases) {
+      await openPage(page, `${base}/c/campaigns/${ID}`);
+      expect(await openSubmitWindow(page)).toEqual({ ok: true });
+      const pasted = await pasteLinkNoting(page, link);
+      if (!pasted.ok) throw new Error(pasted.reason);
+      expect((await readSubmitWindow(page, { before: pasted.before })).reason).toBe(reason);
+    }
+    await openPage(page, `${base}/c/campaigns/${ID}`);
+    expect(await openSubmitWindow(page)).toEqual({ ok: true });
+    expect(await pasteLink(page, 'https://www.instagram.com/reel/FRESH12345/')).toEqual({ ok: true });
+    expect(await pressSend(page)).toMatchObject({ ok: false, pressed: false, reason: expect.stringContaining('agreement') });
+    expect(await tickAgreement(page)).toEqual({ ok: true });
+    expect(await pressSend(page)).toEqual({ ok: true, pressed: true });
+    expect(await pressSend(page)).toMatchObject({ ok: false, pressed: false });
+    expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH12345/']);
+  });
+
+  it('finds a field named like "Video URL", a page button that says "Submit a clip", and a send button that says "Submit"', async () => {
+    await fresh(`/c/campaigns/${ID}`, 'bare');
+    expect(await openSubmitWindow(page)).toEqual({ ok: true });
+    const pasted = await pasteLinkNoting(page, 'https://www.instagram.com/reel/FRESH12345/');
+    if (!pasted.ok) throw new Error(pasted.reason);
+    expect(pasted.way).toBe('its name');
+    expect(await tickAgreement(page)).toEqual({ ok: true });
+    expect(await readSubmitWindow(page, { before: pasted.before })).toMatchObject({ isDialog: true, agreementTicked: true, sendEnabled: true, reason: null });
+    expect(await pressSend(page)).toEqual({ ok: true, pressed: true });
+    expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH12345/']);
+  });
+
+  it("finds a field with no name and no hint as the window's only text box, and its only submit-type button", async () => {
+    await fresh(`/c/campaigns/${ID}`, 'plain');
+    expect(await openSubmitWindow(page)).toEqual({ ok: true });
+    const old = await pasteLinkNoting(page, 'https://www.instagram.com/reel/OLD1234567/');
+    if (!old.ok) throw new Error(old.reason);
+    expect(old.way).toBe("the window's only text box");
+    expect(await tickAgreement(page)).toEqual({ ok: true });
+    expect(await readSubmitWindow(page, { before: old.before })).toMatchObject({ sendEnabled: false, reason: 'Posted yesterday. Clips can be submitted for 30 minutes after posting.' });
+    expect(await pressSend(page)).toMatchObject({ ok: false, pressed: false });
+
+    await openPage(page, `${base}/c/campaigns/${ID}`);
+    expect(await openSubmitWindow(page)).toEqual({ ok: true });
+    expect(await pasteLink(page, 'https://www.instagram.com/reel/FRESH12345/')).toEqual({ ok: true });
+    expect(await tickAgreement(page)).toEqual({ ok: true });
+    expect(await pressSend(page)).toEqual({ ok: true, pressed: true });
+    expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH12345/']);
+  });
+
+  it('says what a window with no link field showed, and presses nothing', async () => {
+    await fresh(`/c/campaigns/${ID}`, 'broken');
+    expect(await openSubmitWindow(page)).toMatchObject({ ok: false, reason: expect.stringContaining('Something went wrong') });
+    expect(await pasteLink(page, 'https://www.instagram.com/reel/FRESH12345/')).toMatchObject({ ok: false });
+    expect(await pressSend(page)).toMatchObject({ ok: false, pressed: false });
+    expect(site.sends).toEqual([]);
+  });
+
+  it('waits for a send button the site makes pressable a few seconds after the box is ticked', async () => {
+    await fresh(`/c/campaigns/${ID}`, 'slow');
+    expect(await openSubmitWindow(page)).toEqual({ ok: true });
+    const pasted = await pasteLinkNoting(page, 'https://www.instagram.com/reel/FRESH12345/');
+    if (!pasted.ok) throw new Error(pasted.reason);
+    expect(await tickAgreement(page)).toEqual({ ok: true });
+    expect((await readSubmitWindow(page, { before: pasted.before })).sendEnabled).toBe(false);
+    expect((await waitForSendEnabled(page, { before: pasted.before, limitMs: 10_000 })).sendEnabled).toBe(true);
+    expect(site.sends).toEqual([]);
   });
 });

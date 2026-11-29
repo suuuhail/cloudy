@@ -90,6 +90,15 @@ async function run(site: StandinSite, now: () => Date = () => new Date()): Promi
   );
 }
 
+/** Saves the stand-in sign-in again: the signed-out test leaves the workspace's session signed out. */
+async function signInAgain(): Promise<void> {
+  const session = {
+    site: 'contentrewards.com',
+    state: { cookies: [{ name: '__Host-cr-session', value: 'stand-in', domain: 'contentrewards.com', path: '/', expires: Date.UTC(2027, 0, 1) / 1000, httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [] },
+  };
+  expect((await send('PUT', '/api/marketplace-session', session)).status).toBe(200);
+}
+
 /** Takes every submission of earlier tests out of the way, so each run sees only its own. */
 async function clearSubmissions(): Promise<void> {
   await tdb().dbs.owner.updateTable('clip_submission').set({ state: 'done', next_try_at: new Date(Date.now() + 60 * MIN) }).where('workspace_id', '=', ws).where('state', 'in', ['waiting', 'working', 'sent']).execute();
@@ -198,5 +207,77 @@ describe.skipIf(!CHROME)('the submit job on a local stand-in of Content Rewards'
     expect(await events('submission.signed_out')).toHaveLength(1);
     const session = await tdb().dbs.owner.selectFrom('marketplace_session').select('signed_out_at').where('workspace_id', '=', ws).executeTakeFirstOrThrow();
     expect(session.signed_out_at).not.toBeNull();
+  });
+
+  // ADR 0016: the submit window of 2026-11-27, and windows Cloudy does not recognise.
+
+  it("the window of 2026-11-27: sends a fresh post once and confirms it, and follows the site's reasons", { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    await signInAgain();
+    const id = await campaign('New Window Campaign');
+    const fresh = await post(id, 'https://www.instagram.com/reel/FRESH00011/');
+    const old = await post(id, 'https://www.instagram.com/reel/OLD0000011/');
+    const elsewhere = await post(id, 'https://www.instagram.com/reel/ELSEWHERE11/');
+    const here = await post(id, 'https://www.instagram.com/reel/HERE000011/');
+    const site = new StandinSite();
+    site.windows = ['clip-link'];
+
+    expect(await run(site)).toMatchObject({ ran: true, summary: { made: 4, chrome: true, stopped: null } });
+    expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH00011/']);
+    expect(await submissionOf(fresh)).toMatchObject({ state: 'done', attempts: 1 });
+    expect((await submissionOf(fresh)).sent_at).not.toBeNull();
+    expect(await submissionOf(old)).toMatchObject({ state: 'missed', message: 'Posted yesterday. Clips can be submitted for 30 minutes after posting.' });
+    expect(await submissionOf(elsewhere)).toMatchObject({ state: 'failed', message: 'This clip is already in Another Campaign. A clip can only earn once.' });
+    expect(await submissionOf(here)).toMatchObject({ state: 'done', sent_at: null });
+  });
+
+  it('a window Cloudy does not recognise is tried again on a later run, and nothing is pressed meanwhile', { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    await signInAgain();
+    const id = await campaign('Changing Window Campaign');
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00012/');
+    const site = new StandinSite();
+    site.windows = ['broken', 'paste-a-link'];
+
+    await run(site);
+    expect(site.sends).toEqual([]);
+    const waiting = await submissionOf(d);
+    expect(waiting).toMatchObject({ state: 'waiting', attempts: 1, sent_at: null });
+    expect(waiting.message).toMatch(/did not look as expected.*Something went wrong/);
+    expect(waiting.screenshot).toMatch(/\.png$/);
+    expect((await events('submission.needs_you')).map((e) => e.subject_id)).not.toContain(d);
+
+    // The next run, past its retry time, gets the usual window.
+    await run(site, () => new Date(Date.now() + 3 * MIN));
+    expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH00012/']);
+    expect(await submissionOf(d)).toMatchObject({ state: 'done', attempts: 2 });
+  });
+
+  it('a window that stays unrecognised waits for a person after 4 tries, and is never pressed', { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    await signInAgain();
+    const id = await campaign('Broken Window Campaign');
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00013/');
+    const site = new StandinSite();
+    site.windows = ['broken'];
+    for (let i = 0; i < 4; i++) await run(site, () => new Date(Date.now() + i * 3 * MIN));
+    expect(site.sends).toEqual([]);
+    expect(site.campaignLoads).toBe(4);
+    const row = await submissionOf(d);
+    expect(row).toMatchObject({ state: 'needs_you', attempts: 4 });
+    expect(row.message).toMatch(/^Tried 4 times without success\. Last: The campaign page did not look as expected/);
+    expect((await events('submission.needs_you')).map((e) => e.subject_id)).toContain(d);
+  });
+
+  it('a send button the site makes pressable a few seconds after the box is ticked is waited for', { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    await signInAgain();
+    const id = await campaign('Slow Button Campaign');
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00014/');
+    const site = new StandinSite();
+    site.windows = ['slow'];
+    await run(site);
+    expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH00014/']);
+    expect(await submissionOf(d)).toMatchObject({ state: 'done' });
   });
 });

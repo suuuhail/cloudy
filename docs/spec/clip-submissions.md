@@ -1,6 +1,6 @@
 # Clip submissions
 
-*Status: v2, 2026-11-26, proposed with [ADR 0013](../adr/0013-content-rewards-submissions-in-cloudy.md), which replaces ADR 0010 and this spec's v1 (a helper on the user's PC, never built). Written from first principles for Cloudy. The site's pages: [content-rewards-site.md](content-rewards-site.md).*
+*Status: v3, 2026-11-28, proposed with [ADR 0016](../adr/0016-content-rewards-window-fallbacks.md) (more than one way to find each part of the submit window; a window Cloudy does not recognise is tried again before a person is asked). v2, 2026-11-26, proposed with [ADR 0013](../adr/0013-content-rewards-submissions-in-cloudy.md), which replaces ADR 0010 and this spec's v1 (a helper on the user's PC, never built). Written from first principles for Cloudy. The site's pages: [content-rewards-site.md](content-rewards-site.md).*
 
 ## Purpose
 
@@ -39,11 +39,11 @@ A submission keeps a copy of what it needs (campaign link, platform, post link, 
 | State | Meaning | Next |
 |---|---|---|
 | `waiting` | Due now, or at `next_try_at` | `working` |
-| `working` | A run holds it until `claimed_until` (5 minutes) | `sent`, `done`, `rehearsed`, `needs_you`, `failed`, `waiting` (a temporary problem) |
+| `working` | A run holds it until `claimed_until` (5 minutes) | `sent`, `done`, `rehearsed`, `needs_you`, `failed`, `waiting` (a temporary problem, or a submit window Cloudy did not recognise: tried again 2 minutes later) |
 | `sent` | The send button was pressed; the post is not yet seen on Submissions | `done` (seen), `waiting` (not seen after 10 minutes: check, never press again blind) |
 | `done` | Its link is on the Submissions page. The site id is kept when found | none |
 | `rehearsed` | Dry run: every step but the final press worked | none (a dry run is never sent) |
-| `needs_you` | A person is needed: signed out, a code, a captcha, a page Cloudy does not recognise, or the 15-minute mark passed without success | `waiting` by **Try again** (before the deadline) |
+| `needs_you` | A person is needed: signed out, a code, a captcha, a page Cloudy still does not recognise after 4 tries, or the 15-minute mark passed without success | `waiting` by **Try again** (before the deadline) |
 | `failed` | The site refused the link, with its reason (for example "This clip is already in *another campaign*. A clip can only earn once.", or not from a linked account) | `waiting` by **Try again** (before the deadline) |
 | `missed` | The deadline passed before it was done | none |
 
@@ -63,19 +63,24 @@ The cron job `dist/submit-tick.js`, every minute:
 
 ## The steps of one submission
 
-From the owner's recording and the site map; things are found by their words (`src/submissions/content-rewards/`):
+From the owner's recording and the site map; things are found by their words (`src/submissions/content-rewards/`). Each part of the submit window can be found in more than one way: the way of 2026-11-26 first, the others only when it finds nothing, only inside the window, and only when exactly one part matches (ADR 0016; the ways are listed in [content-rewards-site.md](content-rewards-site.md#how-cloudy-finds-each-part)):
 
 1. **Check first.** Open Submissions. If a link there holds the post's id (Instagram code, YouTube video id): `done` (with the site id when its details show it). For a `sent` submission this is the only step until it is seen or 10 minutes pass.
 2. Open the campaign link. A sign-in page, a code, a captcha or a bot check: stop the run, `needs_you`.
-3. Press the campaign page's **Submit clip** (only when it is the one control with those words and no submit window is open).
-4. Paste the post link into **Clip link** ("Paste a link"). Never press Enter.
-5. Read the window. Its red reason, if any, decides:
-   - "already in *this* campaign": go to step 1 (done once seen);
-   - any other reason: `failed`, with the reason word for word.
+3. Press the campaign page's **Submit clip** (only when it is the one control with those words and no submit window is open), and wait up to 15 s for the window's link field.
+4. Note the window's words, then paste the post link into its link field. Never press Enter. A field that does not hold the link after it is filled in gets it typed key by key, once.
+5. Read the window. Its red reason, if any, decides; a line the window showed before the link went in is never the reason:
+   - "already in *this* campaign": `done`;
+   - "already in *another* campaign": `failed`, with the reason word for word;
+   - "can be submitted for N minutes after posting": `missed`;
+   - other words that read as a refusal ("not", "isn't", "already", "invalid", "error" …): `failed`, word for word;
+   - any other words: not a refusal until the send button agrees (step 7).
 6. Tick the agreement box.
-7. If the window's own **Submit clip** is still greyed out: `failed` with the window's words.
+7. If the window's own **Submit clip** is still greyed out after up to 10 more seconds: `failed` with the window's words (a reason from step 5 when there was one).
 8. Dry run: close the window (Escape), `rehearsed`, keep the screenshot. Otherwise press **Submit clip** and mark `sent` at once (before anything else can fail).
 9. Close whatever the site shows next (Escape), then step 1. Seen: `done`.
+
+**A window Cloudy does not recognise** (steps 3, 4, 6 or 7: no link field, a box that will not tick, not exactly one send button, or not exactly one **Submit clip** on the campaign page): nothing is pressed; the submission goes back to `waiting` with what Cloudy saw, and the next run tries it again from step 1, 2 minutes later. After its 4th try it is `needs_you` ("Tried 4 times without success. Last: …").
 
 Every stop keeps a screenshot of the page (in the data folder, 14 days) and the page's words in the message.
 
@@ -131,6 +136,7 @@ A delivery in the API (list and detail) gains `submission: { state, siteId, mess
 - States move only as the table says; `sent` is never pressed again without the check; a claim that runs out returns with a higher attempt count; the fourth attempt ends `needs_you`; deadlines make `missed`.
 - A run starts no Chrome when nothing is due or a post is publishing; runs never overlap; the 4-minute limit.
 - The steps, against the local stand-in of the site (`test/helpers/content-rewards-standin.ts`): done when already on Submissions; the reasons; greyed-out send; dry run never presses; the send button pressed exactly once otherwise; sign-in page and bot check stop the run.
+- The other kinds of window (ADR 0016), on the stand-in: the window of 2026-11-27 goes through every step and its campaign card is never a reason; a field found by its name, by a hint that is a link, or as the window's only text box; a send button named "Submit" or the only submit-type button; a send button made pressable seconds after the tick is waited for; a window with no field is never pressed, is tried again on the next run, and is `needs_you` after 4 tries. The window of 2026-11-26 still passes every earlier test unchanged.
 - The session: never in an answer, a log or an error; encrypted at rest; signed-out and end-date alerts.
 - Keys: `submissions` and `read` can do only what the table says; another workspace's submissions are never seen.
 - Nothing in the engine changes.
