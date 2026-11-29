@@ -1,6 +1,6 @@
 # Content Rewards: site map
 
-*Status: v2, 2026-11-28: adds the second submit window, seen on 2026-11-27, and how Cloudy finds each part ([ADR 0016](../adr/0016-content-rewards-window-fallbacks.md)). v1, 2026-11-26. From the owner's narrated recording (2026-11-26) and one read-only `cloudy-push cr-map` run on the real site (Social Media Justice, 2026-11-26 08:24 UTC, Chrome without a window, pictures and video not loaded, signed in through `cr-session` from a US connection). Nothing was submitted. Plan: [content-rewards-plan.md](../content-rewards-plan.md). Code: `app/apps/server/src/submissions/content-rewards/` (`site.ts`, `steps.ts`).*
+*Status: v3, 2026-11-29: Facebook links ([ADR 0017](../adr/0017-facebook-content-rewards-submissions.md)): the campaign page's Facebook pay, the link Cloudy pastes and the id it looks for, and what is still to see. v2, 2026-11-28: adds the second submit window, seen on 2026-11-27, and how Cloudy finds each part ([ADR 0016](../adr/0016-content-rewards-window-fallbacks.md)). v1, 2026-11-26. From the owner's narrated recording (2026-11-26) and one read-only `cloudy-push cr-map` run on the real site (Social Media Justice, 2026-11-26 08:24 UTC, Chrome without a window, pictures and video not loaded, signed in through `cr-session` from a US connection). Nothing was submitted. Plan: [content-rewards-plan.md](../content-rewards-plan.md). Code: `app/apps/server/src/submissions/content-rewards/` (`site.ts`, `steps.ts`).*
 
 This is what Content Rewards shows and how Cloudy finds each thing. Things are found by the words a person reads and by roles a screen reader gets, never by styling. Where only styling carries a meaning (the check icons), it is noted as a hint, never relied on.
 
@@ -36,7 +36,9 @@ Opened by the campaign page's **Submit clip** button (the only control with thos
 - "This clip is already in GTA 6 Clipping Campaign - Tokyo Girl. A clip can only earn once." (an Instagram reel submitted by hand to another campaign)
 - "Posted yesterday. Clips can be submitted for 30 minutes after posting." (a YouTube Short a day old; the "linked accounts" and "Not already" checks were green, "30 minutes" red)
 
-**Link forms:** for YouTube both `https://youtu.be/<id>` (what Cloudy stores) and `https://www.youtube.com/shorts/<id>` were recognised as the same post (the site knew when it was posted). Cloudy pastes the link as it stores it. Instagram: `https://www.instagram.com/reel/<code>/`.
+**Link forms:** for YouTube both `https://youtu.be/<id>` (what Cloudy stores) and `https://www.youtube.com/shorts/<id>` were recognised as the same post (the site knew when it was posted). Cloudy pastes the link as it stores it. Instagram: `https://www.instagram.com/reel/<code>/`. Facebook (ADR 0017): the reel's link as Meta gives it, made a full link (expected `https://www.facebook.com/reel/<video id>/`); *not yet pasted into the window* (still to see, item 4).
+
+**Facebook on the campaign page** (BenDaDonnn x Puffco GTA 6, read 2026-11-29): the pay blocks are per platform, in the order TikTok, Instagram, YouTube, X, **Facebook**, each with "Per 1K views", "Min payout" and "Max payout". A campaign that does not list Facebook there does not pay on it.
 
 **What pasting does:** the page sends a request to its own address (`POST /c/campaigns/<id>`, a form action of the site) to check the link. Sending the clip is expected to use the same kind of request; the first real submission (plan step 6) will show it.
 
@@ -84,7 +86,7 @@ Heading "Your submissions"; tabs Clips / Retainer and Approved / Pending / Rejec
 
 Each card holds, in order: the platform's links to the post (**"Open on Instagram"** / "View Video" for a reel, a `youtube.com/watch?v=<id>` link for a YouTube post), the views, **"View details"**, "More actions", and "<campaign> CPM <date>".
 
-- **The confirmation:** a submission is in when the Submissions page has a link whose address contains the post's id: the Instagram code, or the YouTube video id (`watch?v=<id>`). The cr-map run found its pasted reel this way (`a[href]`, also in `video[src]`).
+- **The confirmation:** a submission is in when the Submissions page has a link whose address contains the post's id: the Instagram code, the YouTube video id (`watch?v=<id>`), or the Facebook video id (expected; still to see, item 5). The cr-map run found its pasted reel this way (`a[href]`, also in `video[src]`).
 - **View details** opens a dialog **"Payout details"**: campaign, date, views, **"Copy Submission ID <uuid>"** (the site's id for the submission: Cloudy can keep it), the pay terms ("Terms locked <date>") and the payout rule.
 - **Campaign filter** ("All campaigns") opens a dialog "Campaign scope" with "Search campaigns" and one radio per joined campaign. Not needed for the check (the post's id is unique), but available.
 
@@ -103,5 +105,7 @@ Each card holds, in order: the platform's links to the post (**"Open on Instagra
 1. The window with a **fresh** post (under 30 minutes, not submitted): whether it lists the post, and the checks all green with Submit clip enabled.
 2. The **"clip submitted"** screen after pressing Submit clip, and how it closes.
 3. A **TikTok-only or Instagram-only** campaign's window (Tokyo Girl): whether a YouTube link is refused with its own reason.
+4. A **Facebook reel link** in the window of a campaign that pays on Facebook: whether it is taken, and whether the Facebook Page has to be a linked account (`cloudy-push cr-map gta-bendadonnn <reel link>` shows it without sending).
+5. A **Facebook submission on Submissions**: the form of its link, and that it holds the video id. If it does not, a pressed Facebook submission is never seen and stops as needs you after 10 minutes, never pressed again (ADR 0017).
 
-1 and 2 come with the first real submission (plan step 6); success never depends on them, only on the Submissions page.
+1 and 2 come with the first real submission (plan step 6); success never depends on them, only on the Submissions page. 4 and 5 come with the first Facebook submission.

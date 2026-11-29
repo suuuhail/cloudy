@@ -104,16 +104,32 @@ export function campaignUrl(id: string): string {
   return `${CAMPAIGNS_URL}/${id}`;
 }
 
-export type PostPlatform = 'instagram' | 'youtube' | 'tiktok';
+export type PostPlatform = 'instagram' | 'youtube' | 'tiktok' | 'facebook';
 
 /** A post on a platform, as its link names it. */
 export interface PostRef {
   platform: PostPlatform;
-  /** The platform's own id in the link: an Instagram shortcode, a YouTube video id, a TikTok video number. */
+  /** The platform's own id in the link: an Instagram shortcode, a YouTube video id, a TikTok video number, a Facebook video number. */
   id: string;
 }
 
-/** The post a link points at; null when it is not a link to one Instagram, YouTube or TikTok post. */
+/**
+ * The video a Facebook link names (ADR 0017): `/reel/<id>`, `/reels/<id>`, `/<page>/videos/<id>`,
+ * `/videos/<id>` or `/watch/?v=<id>`, the id 5 to 25 digits. Null for any other Facebook link (a
+ * share link, a Page, a text post): it is never guessed at.
+ */
+function facebookVideoId(u: URL, parts: readonly string[]): string | null {
+  let id: string | null | undefined;
+  if (parts[0] === 'reel' || parts[0] === 'reels') id = parts[1];
+  else if (parts[0] === 'watch') id = u.searchParams.get('v');
+  else {
+    const at = parts.indexOf('videos');
+    if (at === 0 || at === 1) id = parts[at + 1];
+  }
+  return id != null && /^\d{5,25}$/.test(id) ? id : null;
+}
+
+/** The post a link points at; null when it is not a link to one Instagram, YouTube, TikTok or Facebook post. */
 export function postFromLink(link: string): PostRef | null {
   const u = parseUrl(link);
   if (!u || (u.protocol !== 'https:' && u.protocol !== 'http:')) return null;
@@ -135,6 +151,10 @@ export function postFromLink(link: string): PostRef | null {
     const at = parts.indexOf('video');
     const id = at >= 0 ? parts[at + 1] : undefined;
     return id !== undefined && /^\d{5,25}$/.test(id) ? { platform: 'tiktok', id } : null;
+  }
+  if (host === 'facebook.com' || host === 'web.facebook.com') {
+    const id = facebookVideoId(u, parts);
+    return id !== null ? { platform: 'facebook', id } : null;
   }
   return null;
 }

@@ -6,8 +6,10 @@ import {
   CONTENT_REWARDS_MARKETPLACE,
   DEFAULT_SUBMIT_WITHIN_MINUTES,
   SUBMISSION_ALERT_AFTER_MINUTES,
+  SUBMITTED_PLATFORMS,
   type CampaignDetails,
   type ClipSubmissionState,
+  type SubmittedPlatform,
 } from '@cloudclipp/shared';
 import { campaignIdFromUrl, campaignUrl, postFromLink } from './content-rewards/site';
 
@@ -36,8 +38,8 @@ export const MESSAGE_MAX = 1000;
 export interface SubmitTarget {
   /** The campaign's page on Content Rewards, in its one canonical form. */
   campaignUrl: string;
-  /** The platforms Cloudy posts for it ("Cloudy posts it"), Instagram and YouTube only. */
-  platforms: ReadonlySet<'instagram' | 'youtube'>;
+  /** The platforms Cloudy posts for it ("Cloudy posts it"): Instagram, YouTube and Facebook (ADR 0017). */
+  platforms: ReadonlySet<SubmittedPlatform>;
   /** Minutes after going live that the site still takes a post. */
   minutes: number;
 }
@@ -52,9 +54,7 @@ export function submitTarget(details: CampaignDetails): SubmitTarget | null {
   if (details.gate !== 'submit-after-post') return null;
   const id = details.submitUrl ? campaignIdFromUrl(details.submitUrl) : null;
   if (id === null) return null;
-  const platforms = new Set<'instagram' | 'youtube'>();
-  if (details.platforms.instagram === 'cloudy') platforms.add('instagram');
-  if (details.platforms.youtube === 'cloudy') platforms.add('youtube');
+  const platforms = new Set<SubmittedPlatform>(SUBMITTED_PLATFORMS.filter((p) => details.platforms[p] === 'cloudy'));
   if (platforms.size === 0) return null;
   return { campaignUrl: campaignUrl(id), platforms, minutes: details.submitWithinMinutes ?? DEFAULT_SUBMIT_WITHIN_MINUTES };
 }

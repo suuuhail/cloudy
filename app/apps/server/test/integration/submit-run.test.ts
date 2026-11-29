@@ -32,21 +32,22 @@ let ta: TestApp;
 let owner = '';
 let ws = '';
 let ig = '';
+let fb = '';
 const dataDir = mkdtempSync(join(tmpdir(), 'cloudy-submit-'));
 
 const send = (method: string, path: string, body?: unknown): Promise<Response> => Promise.resolve(ta.app.request(path, jsonInit(ta.deps, method, body, owner)));
 
-async function addChannel(connectorId: 'instagram' | 'youtube', name: string): Promise<string> {
+async function addChannel(connectorId: 'instagram' | 'youtube' | 'facebook', name: string): Promise<string> {
   const id = randomUUID();
   await tdb().dbs.owner.insertInto('channel').values({ id, workspace_id: ws, connector_id: connectorId, external_id: `ext-${id}`, display_name: name, handle: name.toLowerCase().replace(/\s+/g, '') }).execute();
   return id;
 }
 
-async function campaign(name: string, dryRun = false): Promise<string> {
+async function campaign(name: string, dryRun = false, over: Partial<CampaignDetails> = {}): Promise<string> {
   const made = await send('POST', '/api/campaigns', { name });
   expect(made.status).toBe(201);
   const id = ((await made.json()) as { campaign: { id: string } }).campaign.id;
-  const d: CampaignDetails = { ...emptyCampaignDetails(), marketplace: 'Content Rewards', submitUrl: CR, gate: 'submit-after-post', submitWithinMinutes: 30, platforms: { instagram: 'cloudy' }, channelIds: [ig] };
+  const d: CampaignDetails = { ...emptyCampaignDetails(), marketplace: 'Content Rewards', submitUrl: CR, gate: 'submit-after-post', submitWithinMinutes: 30, platforms: { instagram: 'cloudy' }, channelIds: [ig], ...over };
   expect((await send('PUT', `/api/campaign-details/${id}`, { details: d })).status).toBe(200);
   expect((await send('PUT', `/api/campaign-details/${id}/auto-submit`, { on: true, dryRun })).status).toBe(200);
   // Switched on a while ago, so the posts below count as live after it.
@@ -54,15 +55,15 @@ async function campaign(name: string, dryRun = false): Promise<string> {
   return id;
 }
 
-/** A live Instagram post of the campaign; the word in its link tells the stand-in what to answer. */
-async function post(campaignId: string, link: string, opts: { state?: 'published' | 'publishing' } = {}): Promise<string> {
+/** A live post of the campaign (Instagram unless `channel` says); the word in its link tells the stand-in what to answer. */
+async function post(campaignId: string, link: string, opts: { state?: 'published' | 'publishing'; channel?: string } = {}): Promise<string> {
   const db = tdb().dbs.owner;
   const live = new Date(Date.now() - 3 * MIN);
   const piece = await db.insertInto('piece').values({ workspace_id: ws, base_text: 'clip', campaign_id: campaignId }).returning('id').executeTakeFirstOrThrow();
   const state = opts.state ?? 'published';
   const d = await db
     .insertInto('delivery')
-    .values({ workspace_id: ws, piece_id: piece.id, channel_id: ig, occurrence_at: live, prepare_at: live, due_at: live, state, verification: state === 'published' ? 'verified' : 'pending', published_at: state === 'published' ? live : null })
+    .values({ workspace_id: ws, piece_id: piece.id, channel_id: opts.channel ?? ig, occurrence_at: live, prepare_at: live, due_at: live, state, verification: state === 'published' ? 'verified' : 'pending', published_at: state === 'published' ? live : null })
     .returning('id')
     .executeTakeFirstOrThrow();
   await db.insertInto('part').values({ workspace_id: ws, delivery_id: d.id, seq: 1, kind: 'root', permalink: link }).execute();
@@ -110,6 +111,7 @@ describe.skipIf(!CHROME)('the submit job on a local stand-in of Content Rewards'
     owner = await signUp(ta, { email: 'owner-run@example.com', name: 'Owner' });
     ws = (await meOf(ta, owner)).workspace.id;
     ig = await addChannel('instagram', 'Brand IG');
+    fb = await addChannel('facebook', 'Brand FB');
     const session = {
       site: 'contentrewards.com',
       state: { cookies: [{ name: '__Host-cr-session', value: 'stand-in', domain: 'contentrewards.com', path: '/', expires: Date.UTC(2027, 0, 1) / 1000, httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [] },
@@ -148,6 +150,26 @@ describe.skipIf(!CHROME)('the submit job on a local stand-in of Content Rewards'
     // The session the site renewed is saved, and its use is shown.
     const list = await send('GET', '/api/clip-submissions');
     expect(((await list.json()) as { lastRunAt: string | null }).lastRunAt).not.toBeNull();
+  });
+
+  it('sends a Facebook reel once and confirms it by its video id; a Facebook link that names no video is never pasted (ADR 0017)', { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    const id = await campaign('Facebook Run Campaign', false, { platforms: { facebook: 'cloudy' }, channelIds: [fb] });
+    // `FRESH` in the link tells the stand-in to take it; Cloudy reads the video id from the path.
+    const reel = await post(id, 'https://www.facebook.com/reel/1000000000017/?FRESH', { channel: fb });
+    const share = await post(id, 'https://www.facebook.com/share/r/1AbCdEfGh/', { channel: fb });
+    const site = new StandinSite();
+
+    await run(site);
+    expect(site.sends).toEqual(['https://www.facebook.com/reel/1000000000017/?FRESH']);
+    expect(await submissionOf(reel)).toMatchObject({ state: 'done', platform: 'facebook' });
+    expect((await submissionOf(reel)).sent_at).not.toBeNull();
+    expect(await submissionOf(share)).toMatchObject({ state: 'failed', message: "Cloudy cannot read the post's link: https://www.facebook.com/share/r/1AbCdEfGh/" });
+    expect((await events('submission.failed')).map((e) => e.subject_id)).toContain(share);
+
+    // Nothing is pressed again.
+    await run(site);
+    expect(site.sends).toHaveLength(1);
   });
 
   it('a dry run goes through every step but never sends', { timeout: 300_000 }, async () => {

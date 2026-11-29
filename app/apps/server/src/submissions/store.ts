@@ -8,8 +8,11 @@
 import type { Kysely } from 'kysely';
 import {
   CLIP_SUBMISSION_RETRY_STATES,
+  SUBMITTED_PLATFORM_NAME,
   clipSubmissionSchema,
+  isSubmittedPlatform,
   type ClipSubmission,
+  type SubmittedPlatform,
   type ClipSubmissionState,
   type DeliverySubmission,
 } from '@cloudclipp/shared';
@@ -110,8 +113,30 @@ async function livePostsWithoutSubmission(trx: Queryable, workspaceId: string, c
 }
 
 /**
+ * Platforms Cloudy began to submit after "Submit automatically" could already be on, each with the
+ * migration that made it submittable (ADR 0017 §6). A post on one that went live before that
+ * migration finished on this install, and that Cloudy first finds past its deadline, is left out
+ * (no row, no alert): it went live before Cloudy submitted that platform at all. So the first run
+ * after the release never turns the Facebook reels of the days before into a burst of "missed"
+ * alerts. A post still inside its deadline is submitted as usual, and a post that went live after
+ * the migration is missed with its alert like any other.
+ */
+const SUBMITTED_SINCE_MIGRATION: Readonly<Partial<Record<SubmittedPlatform, string>>> = { facebook: '0013' };
+
+/**
+ * When a migration finished on this install (the migration ledger; not a tenant table). Null when
+ * the ledger does not say, and then nothing is left out: the publisher and this job refuse to
+ * start while a migration is pending, so it always says.
+ */
+async function migrationFinishedAt(trx: Queryable, version: string): Promise<Date | null> {
+  const row = await trx.selectFrom('schema_migrations').select('finished_at').where('version', '=', version).executeTakeFirst();
+  return row?.finished_at ?? null;
+}
+
+/**
  * Makes the submissions of one workspace's newly live posts (spec, "When a post becomes a
- * submission"). A post found after its deadline is recorded as missed, with its alert.
+ * submission"). A post found after its deadline is recorded as missed, with its alert, except one
+ * that went live before its platform was submitted at all (SUBMITTED_SINCE_MIGRATION).
  */
 export async function makeSubmissions(trx: Trx, workspaceId: string, now: Date): Promise<number> {
   const campaigns = await switchedOnCampaigns(trx, workspaceId);
@@ -119,14 +144,21 @@ export async function makeSubmissions(trx: Trx, workspaceId: string, now: Date):
   const byId = new Map(campaigns.map((c) => [c.id, c]));
   const since = new Date(Math.min(...campaigns.map((c) => c.from.getTime())));
   const posts = await livePostsWithoutSubmission(trx, workspaceId, [...byId.keys()], since);
+  const submittedSince = new Map<string, Date | null>();
   let made = 0;
   for (const p of posts) {
     const c = byId.get(p.campaignId);
     if (!c || p.liveAt < c.from) continue;
-    if (p.platform !== 'instagram' && p.platform !== 'youtube') continue;
+    if (!isSubmittedPlatform(p.platform)) continue;
     if (!c.target.platforms.has(p.platform)) continue;
     const deadline = deadlineFor(p.liveAt, c.target.minutes);
     const late = deadline <= now;
+    const sinceMigration = SUBMITTED_SINCE_MIGRATION[p.platform];
+    if (late && sinceMigration) {
+      if (!submittedSince.has(sinceMigration)) submittedSince.set(sinceMigration, await migrationFinishedAt(trx, sinceMigration));
+      const from = submittedSince.get(sinceMigration);
+      if (from && p.liveAt < from) continue;
+    }
     try {
       await trx
         .insertInto('clip_submission')
@@ -168,8 +200,6 @@ async function campaignName(trx: Queryable, workspaceId: string, campaignId: str
   const row = await trx.selectFrom('campaign').select('name').where('workspace_id', '=', workspaceId).where('id', '=', campaignId).executeTakeFirst();
   return row?.name ?? 'A campaign';
 }
-
-const PLATFORM_NAME = { instagram: 'Instagram', youtube: 'YouTube' } as const;
 
 type AlertType = 'submission.overdue' | 'submission.needs_you' | 'submission.failed' | 'submission.missed';
 
@@ -455,7 +485,7 @@ export async function submitByHand(trx: Trx, workspaceId: string, deliveryId: st
   if (post.state !== 'published' || !post.published_at) return no('Only a published post can be submitted.');
   if (post.verification === 'vanished') return no('Cloudy could not find this post on the platform any more.');
   if (!post.permalink) return no('This post has no link yet.');
-  if (post.connector_id !== 'instagram' && post.connector_id !== 'youtube') return no('Only Instagram and YouTube posts are submitted.');
+  if (!isSubmittedPlatform(post.connector_id)) return no('Only Instagram, YouTube and Facebook posts are submitted.');
   if (!post.campaign_id) return no('This post has no campaign.');
   const c = await trx
     .selectFrom('campaign')
@@ -467,7 +497,7 @@ export async function submitByHand(trx: Trx, workspaceId: string, deliveryId: st
   const { details, saved } = readDetails(c);
   const target = saved ? submitTarget(details) : null;
   if (!target) return no('Its campaign is not set up for Content Rewards (marketplace, campaign link, "link submitted after posting").');
-  if (!target.platforms.has(post.connector_id)) return no(`Its campaign does not list ${PLATFORM_NAME[post.connector_id]} as "Cloudy posts it".`);
+  if (!target.platforms.has(post.connector_id)) return no(`Its campaign does not list ${SUBMITTED_PLATFORM_NAME[post.connector_id]} as "Cloudy posts it".`);
   const deadline = deadlineFor(post.published_at, target.minutes);
   if (deadline <= now) return { ok: false, refusal: { code: 'deadline_passed', message: `Content Rewards takes a post only within ${target.minutes} minutes of going live.` } };
   await trx

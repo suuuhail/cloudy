@@ -353,3 +353,30 @@ still cannot use, the Submissions page shows that post as **waiting** with what 
 screenshot, and Cloudy tries again every 2 minutes; after the 4th try it says **needs you**
 ("Tried 4 times without success"), and the bell rings. The 15-minute alert is unchanged. A post
 already marked needs you before this release stays so until you press **Try again**.
+
+## Content Rewards: Facebook posts submitted too (ADR 0017, migration 0013)
+
+Cloudy now submits a campaign's live **Facebook** reels to Content Rewards, like its Instagram and
+YouTube posts, when the campaign sets Facebook to "Cloudy posts it" and **Submit automatically** is
+on. It changes one database check (a submission's platform may now be `facebook`), so:
+
+1. A database backup is still good practice before any migration.
+2. Push, then **run `migrate.js` once** (section 3). It should say `applied 1 migration(s)` (0013).
+   The website, the publisher and the submit job refuse to start until it has run, so do both
+   **outside the 30 minutes after a posting slot** (05:30, 09:00, 23:30 IST, and each campaign's
+   10-minute offsets): a post that goes live while the submit job waits can miss its window.
+3. On Content Rewards, link the **Facebook Page** Cloudy posts to as one of your accounts. Until it
+   is linked, the site refuses each Facebook link ("Posted from one of your linked accounts") and
+   the submission ends **not taken** with the site's words.
+4. Optional, before the first Facebook post goes out at its time: on the PC,
+   `cloudy-push cr-map gta-bendadonnn <a live Facebook reel link>` pastes the link into the
+   campaign's submit window without sending and shows what the site says about it.
+
+**What you will see.** On the Submissions page a Facebook post shows "Facebook" next to its
+campaign. **Reload** any Cloudy tab that was open before the push: the old page does not know
+Facebook submissions, and its Submissions list fails to load until it is reloaded. Facebook reels
+that went live before this release are not submitted and not listed, and raise no "missed" alert;
+one still inside its 30 minutes when the release goes live is submitted. The first Facebook submissions also confirm how Content Rewards lists a Facebook post on
+its Submissions page (ADR 0017, "To confirm"): if Cloudy presses Submit clip but never sees the
+post there, it says **needs you** after 10 minutes and never presses again; check the post on
+Content Rewards and tell the AI session which link it shows.

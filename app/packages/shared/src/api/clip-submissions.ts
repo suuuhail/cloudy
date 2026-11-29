@@ -28,11 +28,22 @@ export const DEFAULT_SUBMIT_WITHIN_MINUTES = 30;
 /** The bell's "not submitted yet" alert, this long after going live. */
 export const SUBMISSION_ALERT_AFTER_MINUTES = 15;
 
+/** The platforms whose live posts Cloudy submits (Facebook Pages since ADR 0017). */
+export const SUBMITTED_PLATFORMS = ['instagram', 'youtube', 'facebook'] as const;
+export type SubmittedPlatform = (typeof SUBMITTED_PLATFORMS)[number];
+/** Each one's name as a person reads it. */
+export const SUBMITTED_PLATFORM_NAME: Readonly<Record<SubmittedPlatform, string>> = { instagram: 'Instagram', youtube: 'YouTube', facebook: 'Facebook' };
+
+/** True for a channel's platform whose posts may be submitted. */
+export function isSubmittedPlatform(p: string): p is SubmittedPlatform {
+  return (SUBMITTED_PLATFORMS as readonly string[]).includes(p);
+}
+
 export const clipSubmissionSchema = z.object({
   id: uuidSchema,
   deliveryId: uuidSchema,
   campaign: z.object({ id: uuidSchema, name: z.string() }),
-  platform: z.enum(['instagram', 'youtube']),
+  platform: z.enum(SUBMITTED_PLATFORMS),
   postUrl: z.string(),
   campaignUrl: z.string(),
   state: z.enum(CLIP_SUBMISSION_STATES),

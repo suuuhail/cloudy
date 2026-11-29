@@ -79,7 +79,7 @@ export function campaignDetailRoutes(deps: AppDeps): Hono<AppEnv> {
     const res = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => setCampaignAutoSubmit(trx, workspaceId, id, body, deps.now()));
     if (res === null) throw problems.notFound('Campaign');
     if (res === 'not_submittable') {
-      throw problems.unprocessable('Its details must say marketplace "Content Rewards", give its Content Rewards campaign link and the gate "link submitted after posting", and list Instagram or YouTube as "Cloudy posts it".', {
+      throw problems.unprocessable('Its details must say marketplace "Content Rewards", give its Content Rewards campaign link and the gate "link submitted after posting", and list Instagram, YouTube or Facebook as "Cloudy posts it".', {
         code: 'not_submittable',
       });
     }

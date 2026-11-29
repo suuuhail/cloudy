@@ -102,7 +102,7 @@ export const campaignDetailsSchema = z
       .object({
         instagram: routeSchema.optional(),
         youtube: routeSchema.optional(),
-        /** A Facebook Page (ADR 0015). Never submitted to a marketplace: Cloudy submits Instagram and YouTube links only. */
+        /** A Facebook Page (ADR 0015). Its live posts are submitted like Instagram's and YouTube's (ADR 0017). */
         facebook: routeSchema.optional(),
         tiktok: z.literal('manual').optional(),
         x: z.literal('manual').optional(),

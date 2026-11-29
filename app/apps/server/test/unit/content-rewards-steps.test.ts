@@ -162,6 +162,14 @@ describe.skipIf(!CHROME)('Content Rewards steps on a local stand-in', () => {
     expect(await siteSubmissionIdFor(page, 'NOTTHERE12')).toBeNull();
   });
 
+  it('finds a Facebook reel on Submissions by its video id, and no other reel (ADR 0017)', async () => {
+    await fresh('/c/submissions');
+    site.submitted.push({ link: 'https://www.facebook.com/reel/1234567890123/', id: 'c3a1f0b2-7d4e-4f5a-9b6c-0d1e2f3a4b5c' });
+    expect(await findPostOnSubmissions(page, '1234567890123')).toMatchObject({ found: true, cards: 2 });
+    expect(await siteSubmissionIdFor(page, '1234567890123')).toBe('c3a1f0b2-7d4e-4f5a-9b6c-0d1e2f3a4b5c');
+    expect(await findPostOnSubmissions(page, '9876543210987')).toMatchObject({ found: false });
+  });
+
   it('pressSend refuses before the box is ticked or while the button is greyed out, and presses exactly once when it may', async () => {
     await fresh(`/c/campaigns/${ID}`);
     expect(await pressSend(page)).toMatchObject({ ok: false, pressed: false });
