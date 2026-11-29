@@ -342,7 +342,7 @@ async function resolveCampaign(target: string, cfg: Config): Promise<MapCampaign
   return { name: c.name, link: campaignUrl(id), cloudyId: c.id };
 }
 
-/** The newest live Instagram post and the newest live YouTube post Cloudy made, this campaign's first. */
+/** The newest live Instagram, YouTube and Facebook post Cloudy made (one of each), this campaign's first. */
 async function recentPostLinks(cfg: Config, cloudyId: string | null): Promise<string[]> {
   const now = Date.now();
   const { items } = await new CloudyApi(cfg.baseUrl, readKey()).deliveries({ from: new Date(now - 30 * DAY).toISOString(), to: new Date(now).toISOString() });
@@ -350,7 +350,7 @@ async function recentPostLinks(cfg: Config, cloudyId: string | null): Promise<st
     .filter((d) => d.state === 'published' && d.permalink !== null && postFromLink(d.permalink) !== null)
     .sort((a, b) => (b.publishedAt ?? '').localeCompare(a.publishedAt ?? ''));
   const picked: string[] = [];
-  for (const platform of ['instagram', 'youtube'] as const) {
+  for (const platform of ['instagram', 'youtube', 'facebook'] as const) {
     const d = live.find((x) => x.channel.connectorId === platform && cloudyId !== null && x.campaign?.id === cloudyId) ?? live.find((x) => x.channel.connectorId === platform);
     if (d?.permalink) picked.push(d.permalink);
   }
@@ -607,7 +607,7 @@ export async function cmdCrMap(target: string, givenLinks: readonly string[], fl
   const cfg = loadConfig();
   const campaign = await resolveCampaign(target, cfg);
   let links = givenLinks.map((l) => l.trim()).filter((l) => l !== '');
-  for (const l of links) if (!postFromLink(l)) throw new Error(`Not a link to one Instagram, YouTube or TikTok post: ${l}`);
+  for (const l of links) if (!postFromLink(l)) throw new Error(`Not a link to one Instagram, YouTube, TikTok or Facebook post (for Facebook, the reel's own link: facebook.com/reel/<number>, not a share link): ${l}`);
   if (links.length === 0) {
     links = await recentPostLinks(cfg, campaign.cloudyId);
     if (links.length === 0) throw new Error('No post link to paste. Give one or more after the campaign, e.g. an old Instagram post (cr-map never submits)');

@@ -322,7 +322,8 @@ export interface ClipSubmissionTable {
   workspace_id: string;
   delivery_id: string;
   campaign_id: string;
-  platform: 'instagram' | 'youtube';
+  /** Facebook since migration 0013 (ADR 0017). */
+  platform: 'instagram' | 'youtube' | 'facebook';
   post_url: string;
   campaign_url: string;
   state: WithDefault<ClipSubmissionState>;

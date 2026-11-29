@@ -31,6 +31,27 @@ describe('post links', () => {
     expect(postFromLink('https://www.tiktok.com/@someone/video/7312345678901234567')).toEqual({ platform: 'tiktok', id: '7312345678901234567' });
   });
 
+  it('reads the video id of Facebook reel and video links (ADR 0017)', () => {
+    // The form Cloudy stores: Meta's permalink_url made a full link (connectors/facebook).
+    expect(postFromLink('https://www.facebook.com/reel/1234567890123/')).toEqual({ platform: 'facebook', id: '1234567890123' });
+    expect(postFromLink('https://facebook.com/reels/1234567890123')).toEqual({ platform: 'facebook', id: '1234567890123' });
+    expect(postFromLink('https://m.facebook.com/reel/1234567890123/?s=yWDuG2&fs=e')).toEqual({ platform: 'facebook', id: '1234567890123' });
+    expect(postFromLink('https://web.facebook.com/reel/1234567890123/')).toEqual({ platform: 'facebook', id: '1234567890123' });
+    expect(postFromLink('https://www.facebook.com/gtavispeedrunner/videos/1234567890123/')).toEqual({ platform: 'facebook', id: '1234567890123' });
+    expect(postFromLink('https://www.facebook.com/videos/1234567890123/')).toEqual({ platform: 'facebook', id: '1234567890123' });
+    expect(postFromLink('https://www.facebook.com/watch/?v=1234567890123')).toEqual({ platform: 'facebook', id: '1234567890123' });
+  });
+
+  it('refuses Facebook links that name no video', () => {
+    expect(postFromLink('https://www.facebook.com/gtavispeedrunner')).toBeNull();
+    expect(postFromLink('https://www.facebook.com/share/r/1AbCdEfGh/')).toBeNull();
+    expect(postFromLink('https://fb.watch/abcDEF123/')).toBeNull();
+    expect(postFromLink('https://www.facebook.com/reel/not-a-number/')).toBeNull();
+    expect(postFromLink('https://www.facebook.com/a/b/videos/1234567890123/')).toBeNull();
+    expect(postFromLink('https://www.facebook.com/123456789_987654321')).toBeNull();
+    expect(postFromLink('https://facebook.com.evil.example/reel/1234567890123/')).toBeNull();
+  });
+
   it('refuses links that are not one post', () => {
     expect(postFromLink('https://www.instagram.com/gigaholics/')).toBeNull();
     expect(postFromLink('https://www.youtube.com/@gigaholics')).toBeNull();

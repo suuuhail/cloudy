@@ -33,6 +33,13 @@ describe('which campaigns are submitted', () => {
     expect(submitTarget(details({ marketplace: ' content rewards ' }))).not.toBeNull();
   });
 
+  it('Facebook too, when the campaign sets it to "Cloudy posts it" (ADR 0017)', () => {
+    expect([...(submitTarget(details({ platforms: { instagram: 'cloudy', youtube: 'cloudy', facebook: 'cloudy', tiktok: 'manual' } }))?.platforms ?? [])].sort()).toEqual(['facebook', 'instagram', 'youtube']);
+    expect(submitTarget(details({ platforms: { facebook: 'cloudy' } }))?.platforms).toEqual(new Set(['facebook']));
+    expect(submitTarget(details({ platforms: { instagram: 'cloudy', facebook: 'manual' } }))?.platforms).toEqual(new Set(['instagram']));
+    expect(submitTarget(details({ platforms: { facebook: 'manual', tiktok: 'manual' } }))).toBeNull();
+  });
+
   it('nothing else', () => {
     expect(submitTarget(details({ marketplace: 'Another Market' }))).toBeNull();
     expect(submitTarget(details({ gate: 'approve-before-post' }))).toBeNull();
@@ -59,6 +66,8 @@ describe('times and messages', () => {
   it('a post id from its link, and messages kept short on one line', () => {
     expect(postIdOf('https://www.instagram.com/reel/DgI8pMFifpQ/')).toBe('DgI8pMFifpQ');
     expect(postIdOf('https://youtu.be/N7CsT8VYYyo')).toBe('N7CsT8VYYyo');
+    expect(postIdOf('https://www.facebook.com/reel/1234567890123/')).toBe('1234567890123');
+    expect(postIdOf('https://www.facebook.com/share/r/1AbCdEfGh/')).toBeNull();
     expect(postIdOf('https://example.com/x')).toBeNull();
     expect(cleanMessage('  two\n lines  ')).toBe('two lines');
     expect(cleanMessage('x'.repeat(2000))).toHaveLength(MESSAGE_MAX);

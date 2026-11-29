@@ -30,7 +30,7 @@ A new cron job, **`dist/submit-tick.js`**, every minute, next to the publisher. 
 A post is submitted when **all** of these hold:
 
 1. Cloudy published it and its own check saw it live, and it has a link;
-2. it is on Instagram or YouTube, and its campaign lists that platform as "Cloudy posts it";
+2. it is on Instagram or YouTube (or Facebook, since [ADR 0017](0017-facebook-content-rewards-submissions.md)), and its campaign lists that platform as "Cloudy posts it";
 3. its campaign has not been removed (Active or Stopped alike: posts of a Stopped campaign that still go out are submitted too, which keeps the rule simple; owner, 2026-11-26), its marketplace is Content Rewards, its campaign link is a Content Rewards campaign page, and its gate is "link submitted after posting";
 4. the campaign's **Submit automatically** switch is on, and the post went live after it was switched on (switching on never submits old posts);
 5. it has never had a submission before. **One per post, ever.**
@@ -53,7 +53,7 @@ The steps are the owner's recording, found by the words on the page (`app/apps/s
 - A submission is due as soon as Cloudy's check sees the post live, about 2 minutes after posting. Normally it goes in 3 to 6 minutes after posting.
 - Its deadline is the live time plus the campaign's "submission deadline in minutes" (30).
 - **15 minutes** after going live without success: a bell alert with the post's link and the campaign link, so the owner can still submit by hand (owner, 2026-11-26).
-- At the deadline: **missed**, with an alert.
+- At the deadline: **missed**, with an alert. (Except a Facebook post that went live before this install began to submit Facebook and is first found past its deadline: it is left out, with no alert; [ADR 0017](0017-facebook-content-rewards-submissions.md) §6.)
 - Alerts are bell notifications: Cloudy has no e-mail or phone push.
 
 ### 6. Posting comes first

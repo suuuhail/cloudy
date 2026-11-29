@@ -25,6 +25,7 @@ let ws = '';
 let friend = '';
 let ig = '';
 let yt = '';
+let fb = '';
 const CR = 'https://contentrewards.com/c/campaigns/cc01471a-0dd5-471d-95b7-90955b037974';
 const MIN = 60_000;
 
@@ -38,7 +39,7 @@ const program = (key: string, method: string, path: string, body?: unknown): Pro
     }),
   );
 
-async function addChannel(workspaceId: string, connectorId: 'instagram' | 'youtube', displayName: string): Promise<string> {
+async function addChannel(workspaceId: string, connectorId: 'instagram' | 'youtube' | 'facebook', displayName: string): Promise<string> {
   const id = randomUUID();
   await tdb().dbs.owner.insertInto('channel').values({ id, workspace_id: workspaceId, connector_id: connectorId, external_id: `ext-${id}`, display_name: displayName, handle: displayName.toLowerCase().replace(/\s+/g, '') }).execute();
   return id;
@@ -96,7 +97,13 @@ async function post(campaignId: string | null, channelId: string, opts: { state?
     })
     .returning('id')
     .executeTakeFirstOrThrow();
-  const link = opts.link === undefined ? (channelId === yt ? `https://youtu.be/Vid${String(postNo).padStart(8, '0')}` : `https://www.instagram.com/reel/Reel${String(postNo).padStart(7, '0')}/`) : opts.link;
+  const defaultLink =
+    channelId === yt
+      ? `https://youtu.be/Vid${String(postNo).padStart(8, '0')}`
+      : channelId === fb
+        ? `https://www.facebook.com/reel/${String(1_000_000_000_000 + postNo)}/`
+        : `https://www.instagram.com/reel/Reel${String(postNo).padStart(7, '0')}/`;
+  const link = opts.link === undefined ? defaultLink : opts.link;
   await db.insertInto('part').values({ workspace_id: ws, delivery_id: d.id, seq: 1, kind: 'root', permalink: link }).execute();
   return d.id;
 }
@@ -128,6 +135,7 @@ beforeAll(async () => {
   ws = (await meOf(ta, owner)).workspace.id;
   ig = await addChannel(ws, 'instagram', 'Brand IG');
   yt = await addChannel(ws, 'youtube', 'Brand YT');
+  fb = await addChannel(ws, 'facebook', 'Brand FB');
   const inv = await makeInvite(ta, owner, 'submit');
   friend = await signUp(ta, { email: 'friend-submit@example.com', name: 'Friend', invite: inv.code });
 });
@@ -222,6 +230,58 @@ describe('which posts become submissions', () => {
     expect(made).toMatchObject({ state: 'waiting', platform: 'instagram', campaign_url: CR, dry_run: false, attempts: 0 });
     expect(made?.deadline_at.getTime()).toBe((made?.live_at.getTime() ?? 0) + 30 * MIN);
     for (const d of [old, draft, unverified, noLink, notRouted, noCampaign]) expect(await submissionOf(d)).toBeUndefined();
+  });
+
+  it('a Facebook reel too, when its campaign sets Facebook to "Cloudy posts it" (ADR 0017)', async () => {
+    const withFb = await campaign('Facebook Campaign', details({ platforms: { instagram: 'cloudy', facebook: 'cloudy' }, channelIds: [ig, fb] }));
+    const withoutFb = await campaign('No Facebook Campaign', details({ platforms: { instagram: 'cloudy', facebook: 'manual' } }));
+    await switchOn(withFb);
+    await switchOn(withoutFb);
+    const reel = await post(withFb, fb);
+    const sameClipIg = await post(withFb, ig);
+    const notRouted = await post(withoutFb, fb);
+    const shareLink = await post(withFb, fb, { link: 'https://www.facebook.com/share/r/1AbCdEfGh/' });
+    await make();
+    expect(await submissionOf(reel)).toMatchObject({ state: 'waiting', platform: 'facebook', campaign_url: CR });
+    expect((await submissionOf(reel))?.post_url).toMatch(/^https:\/\/www\.facebook\.com\/reel\/\d+\/$/);
+    expect(await submissionOf(sameClipIg)).toMatchObject({ state: 'waiting', platform: 'instagram' });
+    expect(await submissionOf(notRouted)).toBeUndefined();
+    // Made like any other, it then fails on its run: Cloudy never guesses at a link that names no video.
+    expect(await submissionOf(shareLink)).toMatchObject({ state: 'waiting', platform: 'facebook' });
+
+    const list = await send(owner, 'GET', '/api/clip-submissions');
+    expect(list.status).toBe(200);
+    const item = ((await list.json()) as ListClipSubmissionsResponse).items.find((i) => i.deliveryId === reel);
+    expect(item).toMatchObject({ platform: 'facebook', campaign: { name: 'Facebook Campaign' } });
+  });
+
+  it('the Facebook reels of the days before the release are never turned into missed alerts (ADR 0017 §6)', async () => {
+    // The release: migration 0013 finished a day ago on this install.
+    const release = new Date(Date.now() - 24 * 60 * MIN);
+    await tdb().dbs.owner.updateTable('schema_migrations').set({ finished_at: release }).where('version', '=', '0013').execute();
+    // Submit automatically on for days, Facebook posted by Cloudy all along.
+    const id = await campaign('Backlog Campaign', details({ platforms: { instagram: 'cloudy', facebook: 'cloudy' }, channelIds: [ig, fb] }));
+    await switchOn(id);
+    await tdb().dbs.owner.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 3 * 24 * 60 * MIN) }).where('id', '=', id).execute();
+    const oldReel = await post(id, fb, { liveAt: new Date(Date.now() - 2 * 24 * 60 * MIN) });
+    const oldIg = await post(id, ig, { liveAt: new Date(Date.now() - 2 * 24 * 60 * MIN) });
+    // After the release, before the campaign had any Facebook submission (the submit job was down for it).
+    const lateReel = await post(id, fb, { liveAt: new Date(Date.now() - 3 * 60 * MIN) });
+    const freshReel = await post(id, fb, { liveAt: new Date(Date.now() - 5 * MIN) });
+    await make();
+    // From before the release: left out, no row and no alert.
+    expect(await submissionOf(oldReel)).toBeUndefined();
+    expect(await eventsOf('submission.missed', oldReel)).toHaveLength(0);
+    // Instagram is as before: a post found after its window is recorded as missed.
+    expect(await submissionOf(oldIg)).toMatchObject({ state: 'missed', platform: 'instagram' });
+    // From after the release: missed with its alert, like any other post.
+    expect(await submissionOf(lateReel)).toMatchObject({ state: 'missed', platform: 'facebook' });
+    expect(await eventsOf('submission.missed', lateReel)).toHaveLength(1);
+    // A reel still inside its window is submitted.
+    expect(await submissionOf(freshReel)).toMatchObject({ state: 'waiting', platform: 'facebook' });
+    // The old reel stays left out on later runs.
+    await make(new Date(Date.now() + 60 * MIN));
+    expect(await submissionOf(oldReel)).toBeUndefined();
   });
 
   it('a post first seen after its window closed is recorded as missed, with one alert', async () => {
@@ -328,6 +388,15 @@ describe('Submit now and Try again', () => {
     expect(await problemCode(refused)).toBe('deadline_passed');
     const yours = await post(id, yt);
     expect(await problemCode(await send(owner, 'POST', '/api/clip-submissions', { deliveryId: yours }))).toBe('not_submittable');
+    // Facebook: refused while the campaign does not post it, taken once it does (ADR 0017).
+    const reel = await post(id, fb, { liveAt: new Date(Date.now() - 5 * MIN) });
+    const notListed = await send(owner, 'POST', '/api/clip-submissions', { deliveryId: reel });
+    expect(await problemCode(notListed)).toBe('not_submittable');
+    const fbCampaign = await campaign('Hand Facebook Campaign', details({ platforms: { facebook: 'cloudy' }, channelIds: [fb] }));
+    const reel2 = await post(fbCampaign, fb, { liveAt: new Date(Date.now() - 5 * MIN) });
+    const taken = await send(owner, 'POST', '/api/clip-submissions', { deliveryId: reel2 });
+    expect(taken.status, await taken.clone().text()).toBe(201);
+    expect(await submissionOf(reel2)).toMatchObject({ platform: 'facebook', state: 'waiting' });
     expect((await send(owner, 'POST', '/api/clip-submissions', { deliveryId: randomUUID() })).status).toBe(404);
   });
 

@@ -280,7 +280,7 @@ function AutoSubmitSection({ id, campaign }: { id: string; campaign: CampaignDet
       hint={
         auto.possible
           ? 'Cloudy submits each post of this campaign that goes live, Active or Stopped, to its Content Rewards page within the site’s minutes, and checks it shows on Submissions. Open Submissions in the menu to follow them.'
-          : 'Save the details first: marketplace "Content Rewards", its campaign link, "link submitted after posting", and Instagram or YouTube set to "Cloudy posts it".'
+          : 'Save the details first: marketplace "Content Rewards", its campaign link, "link submitted after posting", and Instagram, YouTube or Facebook set to "Cloudy posts it".'
       }
     >
       <Switch
@@ -423,7 +423,7 @@ export function CampaignDetailScreen({ id }: { id: string }) {
         id="where"
         icon={<RadioTower size={16} strokeWidth={2} className="text-tone-violet" aria-hidden="true" />}
         title="Platforms and channels"
-        hint="A platform set to Not posted gets nothing. Cloudy posts Instagram, YouTube and Facebook Pages; TikTok and X are posted by hand. Facebook posts are never submitted to the marketplace."
+        hint="A platform set to Not posted gets nothing. Cloudy posts Instagram, YouTube and Facebook Pages; TikTok and X are posted by hand. List only the platforms the campaign pays on: with Submit automatically on, Cloudy submits its live posts on each one it posts, Facebook included."
       >
         {CAMPAIGN_PLATFORMS.map((p) => (
           <Field key={p} label={PLATFORM_TEXT[p]}>

@@ -464,14 +464,14 @@ export async function topmost(page: Page): Promise<Locator> {
 }
 
 export interface PostTraces {
-  /** Links to Instagram, YouTube or TikTok posts anywhere in the page (in attributes or words), each once. */
+  /** Links to Instagram, YouTube, TikTok or Facebook posts anywhere in the page (in attributes or words), each once. */
   postLinks: string[];
   /** For each post id asked about: where the page holds it (`tag[attribute]` or `text`), if anywhere. */
   found: { id: string; where: string[] }[];
 }
 
 const TRACE_SCRIPT = (ids: readonly string[]) => `((ids) => {
-  const re = /(?:https?:\\/\\/)?(?:www\\.|m\\.)?(?:instagram\\.com|youtube\\.com|youtu\\.be|tiktok\\.com)\\/[^\\s"'<>)]+/gi;
+  const re = /(?:https?:\\/\\/)?(?:www\\.|m\\.|web\\.)?(?:instagram\\.com|youtube\\.com|youtu\\.be|tiktok\\.com|facebook\\.com|fb\\.watch)\\/[^\\s"'<>)]+/gi;
   const links = new Set();
   const found = ids.map(() => new Set());
   for (const el of document.querySelectorAll('*')) {

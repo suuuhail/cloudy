@@ -181,6 +181,9 @@ describe('what the source must never do', () => {
       // statement each, allowing the same values plus `take_back` / `cc.take_back`.
       'db/migrations-mariadb/0012_take_back.sql: ALTER TABLE engine_timer DROP CONSTRAINT engine_timer_kind_ck',
       'db/migrations-mariadb/0012_take_back.sql: ALTER TABLE queue_job DROP CONSTRAINT queue_job_queue_ck',
+      // 0013 (ADR 0017, 2026-11-29): the submission platform check re-made in the next statement,
+      // allowing the same platforms plus `facebook`.
+      'db/migrations-mariadb/0013_facebook_submissions.sql: ALTER TABLE clip_submission DROP CONSTRAINT clip_submission_platform_ck',
     ];
     expect(flatHits(DESTRUCTIVE_DDL, runner)).toEqual(REVIEWED);
     expect(hits(/foreign_key_checks|unique_checks|check_constraint_checks/i)).toEqual([]);

@@ -65,7 +65,7 @@ describe('0006 on an install the single owner already uses', () => {
 
     // The upgrade.
     // Later files (0008 onwards) come along; they do not touch what 0006 moved.
-    expect((await migrate(db.url, { dir: MIGRATIONS_DIR })).applied).toEqual(['0006_invited_users.sql', '0008_api_keys.sql', '0009_campaign_details.sql', '0010_api_key_campaigns_scope.sql', '0011_clip_submissions.sql', '0012_take_back.sql']);
+    expect((await migrate(db.url, { dir: MIGRATIONS_DIR })).applied).toEqual(['0006_invited_users.sql', '0008_api_keys.sql', '0009_campaign_details.sql', '0010_api_key_campaigns_scope.sql', '0011_clip_submissions.sql', '0012_take_back.sql', '0013_facebook_submissions.sql']);
 
     const app = await o.selectFrom('platform_app').selectAll().executeTakeFirstOrThrow();
     expect({ id: app.id, platform: app.platform, client_id: app.client_id, label: app.label, secret_id: app.secret_id }).toEqual({

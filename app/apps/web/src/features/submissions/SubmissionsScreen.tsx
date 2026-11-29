@@ -3,7 +3,7 @@
  * Content Rewards, what waits, and what needs you; the saved Content Rewards sign-in, with its end
  * date and a way to remove it. Users with Campaign tools only.
  */
-import type { ClipSubmission, ClipSubmissionState, MarketplaceSessionView } from '@cloudclipp/shared';
+import { SUBMITTED_PLATFORM_NAME, type ClipSubmission, type ClipSubmissionState, type MarketplaceSessionView } from '@cloudclipp/shared';
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { ExternalLink, ImageIcon, KeyRound, RotateCcw, Send } from 'lucide-react';
@@ -99,7 +99,7 @@ function Row({ item, onRetry, retrying, onShowShot }: { item: ClipSubmission; on
           <Chip tone={look.tone}>{look.label}</Chip>
           {item.dryRun ? <Chip tone="violet">Dry run</Chip> : null}
           <span className="text-sm font-semibold text-ink">{item.campaign.name}</span>
-          <span className="text-xs text-ink-2">{item.platform === 'instagram' ? 'Instagram' : 'YouTube'}</span>
+          <span className="text-xs text-ink-2">{SUBMITTED_PLATFORM_NAME[item.platform]}</span>
         </div>
         <p className="text-xs text-ink-2">
           Live {formatDateTime(item.liveAt, tz)} · window until {formatDateTime(item.deadlineAt, tz)}
