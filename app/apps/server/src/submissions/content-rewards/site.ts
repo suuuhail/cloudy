@@ -6,6 +6,8 @@
  *
  * Things are found by the words a person reads (button names, the link field's placeholder, the
  * agreement sentence), never by the page's styling, so a new colour or layout does not break them.
+ * Each part of the submit window has more than one way to be found (ADR 0016): the words of
+ * 2026-11-26 first, then the other ways, used only when the first finds nothing.
  */
 
 export const SITE_HOST = 'contentrewards.com';
@@ -22,14 +24,39 @@ export const WORDS = {
    * the clip has the SAME words, so the page's button is only ever pressed while it is the only one.
    */
   submitClip: /^\s*submit clip\s*$/i,
-  /** The submit window's link field (its placeholder). */
+  /**
+   * Second way to know the campaign page's button, only when no control says "Submit clip":
+   * "Submit a clip", "Submit your clip", "Submit content" and the like. Never a bare "Submit".
+   */
+  submitClipOther: /^\s*submit\s+(?:(?:a|an|your|new)\s+)?(?:clips?|post|video|reel|short|content)\s*$/i,
+  /**
+   * Second way to know the window's own send button, only inside the window and only when no
+   * control there says "Submit clip": "Submit", "Submit link", "Submit a clip" and the like.
+   */
+  sendOther: /^\s*submit(?:\s+(?:a|an|the|your|my|this|new))?(?:\s+(?:clips?|link|post|video|reel|short|content)){0,2}\s*$/i,
+  /** The submit window's link field (its placeholder), in the window of 2026-11-26. */
   pasteLink: /paste a link/i,
+  /** Second way to know the link field: its name ("Clip link", "Submit clip link", "Video URL"). */
+  linkFieldName: /\b(?:link|url)\b/i,
+  /** Third way: a placeholder that is itself a link ("https://www.tiktok.com/@username/video...", 2026-11-27). */
+  linkHint: /^\s*(?:https?:\/\/|www\.)|(?:tiktok|instagram|youtube)\.com|youtu\.be/i,
   /** The submit window's agreement box. */
   agreement: /i[’']ve read the requirements/i,
-  /** The submit window's three checks of a pasted link. */
-  checkLinked: /posted from one of your linked accounts/i,
-  checkNotSubmitted: /not already submitted to a campaign/i,
-  checkRecent: /posted within the last \d+ minutes/i,
+  /** Second way to know the agreement box, by its name only (a box, never other words, is clicked). */
+  agreementOther: /requirements|non-compliant|auto-rejected|\bterms\b|\bi (?:agree|accept)\b/i,
+  /**
+   * The submit window's three checks of a pasted link. 2026-11-27: "Not already submitted to any
+   * campaign" (it said "a campaign" the day before), so small changes of wording are taken.
+   */
+  checkLinked: /posted (?:from|by) (?:one of )?(?:your|a) linked accounts?/i,
+  checkNotSubmitted: /not (?:already )?submitted to (?:a |any |another )?campaigns?/i,
+  checkRecent: /posted within the (?:last|past) \d+ (?:minutes|mins?)/i,
+  /**
+   * Words that read as a refusal. Words of the window that Cloudy does not know are never taken as
+   * leave to send while they read like this (ADR 0016).
+   */
+  refusal:
+    /\bnot?\b|n[’']t\b|\bcannot\b|\balready\b|\bonly\b|\btoo\b|\bexpired?\b|\b(?:in)?valid\b|\berror\b|\bunable\b|\bfail|\breject|\bmust\b|\bwrong\b|\bdenied\b|\bblocked\b|\bineligible\b|\bunsupported\b|\bunknown\b|\bunrecogni[sz]ed\b|\bprivate\b|\bdeleted\b|\bremoved\b|\bmissing\b|\brequired\b|\blimit|\bsorry\b|\boops\b|\bwarning\b/i,
   /** The submit window's list of the account's posts it will not take. */
   cantSubmit: /posts? can[’']t be submitted/i,
   /** The Submissions page. */
@@ -174,24 +201,100 @@ export function submissionIdFromName(name: string): string | null {
   return m?.[1]?.toLowerCase() ?? null;
 }
 
-const CHECK_LINES = [/^posted from one of your linked accounts$/i, /^not already submitted to a campaign$/i, /^posted within the last \d+ minutes$/i];
+const CHECK_LINES = [
+  /^posted (?:from|by) (?:one of )?(?:your|a) linked accounts?$/i,
+  /^not (?:already )?submitted to (?:a |any |another )?campaigns?$/i,
+  /^posted within the (?:last|past) \d+ (?:minutes|mins?)$/i,
+];
+
+function isCheckLine(line: string): boolean {
+  return CHECK_LINES.some((re) => re.test(line));
+}
+
+/** The window's fixed lines above its checks, in the window of 2026-11-26. */
+function isFixedLine(line: string): boolean {
+  return WORDS.cantSubmit.test(line) || WORDS.openPlatform.test(line) || WORDS.postThenComeBack.test(line) || WORDS.noNewClips.test(line);
+}
+
+/** A window's words as a person reads them, one line each, without empty lines. */
+export function windowLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l !== '');
+}
+
+function sameLine(line: string): string {
+  return line.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/** True when `phrase` is in `text` as whole words. */
+function hasPhrase(text: string, phrase: string): boolean {
+  for (let at = text.indexOf(phrase); at >= 0; at = text.indexOf(phrase, at + 1)) {
+    const left = at > 0 ? (text[at - 1] ?? '') : '';
+    const right = text[at + phrase.length] ?? '';
+    if (!/\w/.test(left) && !/\w/.test(right)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a line of the window was already there before the link was pasted: it is one of the
+ * lines from before, or part of one (something shown after the paste can split a line in two).
+ */
+function shownBefore(before: readonly string[]): (line: string) => boolean {
+  const prior = before.map(sameLine).filter((l) => l !== '');
+  return (line) => {
+    const l = sameLine(line);
+    return prior.some((p) => p === l || hasPhrase(p, l));
+  };
+}
 
 /**
  * The submit window's reason why a pasted link cannot go in (the red line above its checks), from
  * the window's words; null when it shows none. The words before it are the window's fixed lines
  * (its heading, the 30-minute line, the "Open …" links, "N posts can't be submitted"), the words
  * after it the three checks.
+ *
+ * `before`: the window's lines before the link was pasted (ADR 0016). None of them is the site's
+ * answer to the link, so none is taken for the reason, whatever else the window shows above its
+ * checks (2026-11-27: a campaign card and "Submit clip link"). Without it, as before.
  */
-export function reasonFromWindowText(text: string): string | null {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '');
-  const firstCheck = lines.findIndex((l) => CHECK_LINES.some((re) => re.test(l)));
+export function reasonFromWindowText(text: string, before: readonly string[] = []): string | null {
+  const lines = windowLines(text);
+  const firstCheck = lines.findIndex(isCheckLine);
   if (firstCheck <= 0) return null;
   let from = 0;
   lines.slice(0, firstCheck).forEach((l, i) => {
-    if (WORDS.cantSubmit.test(l) || WORDS.openPlatform.test(l) || WORDS.postThenComeBack.test(l) || WORDS.noNewClips.test(l)) from = i + 1;
+    if (isFixedLine(l)) from = i + 1;
   });
-  const reason = lines.slice(from, firstCheck).join(' ').trim();
+  const old = shownBefore(before);
+  const reason = lines
+    .slice(from, firstCheck)
+    .filter((l) => !old(l))
+    .join(' ')
+    .trim();
   return reason === '' ? null : reason;
+}
+
+/**
+ * What the window shows now that it did not show before the link was pasted, wherever it shows it,
+ * except the checks and the agreement sentence: the site's words about the link, for a message.
+ * Null when nothing new shows.
+ */
+export function wordsAddedSince(text: string, before: readonly string[]): string | null {
+  const old = shownBefore(before);
+  const added = windowLines(text)
+    .filter((l) => !old(l) && !isCheckLine(l) && !WORDS.agreement.test(l))
+    .join(' ')
+    .trim();
+  if (added === '') return null;
+  return added.length > 300 ? `${added.slice(0, 299)}…` : added;
+}
+
+/** True when words of the window read as a refusal ("isn't linked", "already in", "too late", "invalid"). */
+export function soundsLikeRefusal(words: string): boolean {
+  return WORDS.refusal.test(words);
 }
 
 export type ReasonKind =

@@ -337,3 +337,19 @@ does for Instagram (`APP_URL/m/…`, or `MEDIA_RELAY_URL` when set). So:
 
 Reels are 3 to 90 seconds; a longer clip is refused before its time. Facebook allows 30 posts per
 Page per rolling 24 hours through the API.
+
+## Content Rewards: a second submit window (ADR 0016, no migration)
+
+On 2026-11-27 Content Rewards showed a different submit window for one try (its link field said
+`https://www.tiktok.com/@username/video...` instead of "Paste a link"), and Cloudy stopped that
+reel as "needs you". This release finds each part of the window in more than one way, and tries a
+window it does not recognise again on the next runs instead of stopping at once. It adds no table,
+no variable and no cron job, so:
+
+1. Push. There is **no** `migrate.js` step for this release.
+
+**What you will see.** Submissions go in from either window. If the site shows a window Cloudy
+still cannot use, the Submissions page shows that post as **waiting** with what Cloudy saw and a
+screenshot, and Cloudy tries again every 2 minutes; after the 4th try it says **needs you**
+("Tried 4 times without success"), and the bell rings. The 15-minute alert is unchanged. A post
+already marked needs you before this release stays so until you press **Try again**.

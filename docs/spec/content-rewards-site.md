@@ -1,6 +1,6 @@
 # Content Rewards: site map
 
-*Status: v1, 2026-11-26. From the owner's narrated recording (2026-11-26) and one read-only `cloudy-push cr-map` run on the real site (Social Media Justice, 2026-11-26 08:24 UTC, Chrome without a window, pictures and video not loaded, signed in through `cr-session` from a US connection). Nothing was submitted. Plan: [content-rewards-plan.md](../content-rewards-plan.md). Code: `app/apps/server/src/submissions/content-rewards/` (`site.ts`, `steps.ts`).*
+*Status: v2, 2026-11-28: adds the second submit window, seen on 2026-11-27, and how Cloudy finds each part ([ADR 0016](../adr/0016-content-rewards-window-fallbacks.md)). v1, 2026-11-26. From the owner's narrated recording (2026-11-26) and one read-only `cloudy-push cr-map` run on the real site (Social Media Justice, 2026-11-26 08:24 UTC, Chrome without a window, pictures and video not loaded, signed in through `cr-session` from a US connection). Nothing was submitted. Plan: [content-rewards-plan.md](../content-rewards-plan.md). Code: `app/apps/server/src/submissions/content-rewards/` (`site.ts`, `steps.ts`).*
 
 This is what Content Rewards shows and how Cloudy finds each thing. Things are found by the words a person reads and by roles a screen reader gets, never by styling. Where only styling carries a meaning (the check icons), it is noted as a hint, never relied on.
 
@@ -49,6 +49,34 @@ A second view of the same dialog: button **"Back"**, heading **"Can't be submitt
 - **Older clips**: each with "Posted yesterday" (and so on); "Show 30 more".
 
 Cloudy reads it only for messages: when a post cannot go in, the row with its caption says why.
+
+### The second window (seen 2026-11-27)
+
+On 2026-11-27 at 18:03 UTC the Social Media Justice campaign's **Submit clip** opened another window (a screenshot Cloudy kept; pictures not loaded). Three minutes later the same campaign showed the window above again, and so did three other campaigns an hour later: the site seems to show either. What differs:
+
+| Part | The window of 2026-11-26 | The window of 2026-11-27 |
+|---|---|---|
+| Top | "No new clips yet", "Post your clip, then come back…", "Open …" links, "N posts can't be submitted" | a campaign card: picture, campaign name, "$3.00 per 1K views", "Max $300 per clip", the budget bar "$1.3K/$20.8K"; then **"Submit clip link"** with TikTok, Instagram and YouTube icons |
+| Link field | hint **"Paste a link"**, named "Clip link" | hint **`https://www.tiktok.com/@username/video...`** |
+| Checks | shown after a link is pasted; "Not already submitted to **a** campaign" | shown before anything is pasted, each with an empty circle on the right; "Not already submitted to **any** campaign" |
+| Agreement | the same sentence and box | the same sentence and box |
+| Buttons | **Submit clip** (greyed out until it may be pressed) | **Cancel** and **Submit clip** (greyed out until it may be pressed) |
+
+Not yet seen in this window: a pasted link, its red reason, and what it shows after **Submit clip**.
+
+### How Cloudy finds each part
+
+The first way is the one of 2026-11-26; the others are tried only when it finds nothing, only inside the window, and take a part only when exactly one matches ([ADR 0016](../adr/0016-content-rewards-window-fallbacks.md)).
+
+| Part | Ways, in order |
+|---|---|
+| Campaign page's button | exactly one control "Submit clip"; else exactly one "Submit a clip", "Submit your clip", "Submit content" (never a bare "Submit") |
+| Link field | hint "Paste a link"; the one text box named like "Clip link" or "Video URL"; the one whose hint is itself a link (the window of 2026-11-27); the window's only text box, when the window shows the agreement sentence or a "Submit clip" button |
+| The window | the dialog holding the "Paste a link" field; else the topmost dialog holding a link field found another way, the agreement sentence or box, or a "Submit clip" button |
+| Its reason | the lines above the first check, after the fixed lines of 2026-11-26, leaving out every line (or part of a line) the window showed before the link was pasted, such as the campaign card |
+| Checks | "Posted from one of your linked accounts", "Not already submitted to a / any campaign", "Posted within the last / past N minutes" |
+| Agreement box | the box named "I've read the requirements…"; the window's only box; the one box named with "requirements", "I agree" or "terms" |
+| Send button | exactly one "Submit clip" in the window; else exactly one button named like "Submit" or "Submit link"; else the window's only submit-type button |
 
 ## Your submissions
 

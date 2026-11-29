@@ -10,12 +10,18 @@
  *
  * Chrome shows itself as what it is: nothing here hides that a program drives it. A bot check or a
  * sign-in page is reported, never answered.
+ *
+ * Each part of the submit window can be found in more than one way (ADR 0016: on 2026-11-27 the
+ * site showed a second kind of window, whose link field had no "Paste a link" hint). The way of
+ * 2026-11-26 is always tried first, exactly as before; the other ways are tried only when it finds
+ * nothing, look only inside the window (never at the page behind it), and take a part only when
+ * exactly one matches.
  */
 import type { Browser, BrowserContext, Locator, Page } from 'playwright-core';
 import { looksLikeBotCheck } from '../../cli/browser-check';
-import { looksSignedOut, reasonFromWindowText, SUBMISSIONS_URL, submissionIdFromName, WORDS } from './site';
+import { looksSignedOut, postFromLink, reasonFromWindowText, SUBMISSIONS_URL, submissionIdFromName, windowLines, wordsAddedSince, WORDS } from './site';
 
-export type { Browser, BrowserContext, Page };
+export type { Browser, BrowserContext, Locator, Page };
 
 /** What a browser context takes as a saved session: the site's cookies and stored data. */
 export type SessionState = Exclude<NonNullable<NonNullable<Parameters<Browser['newContext']>[0]>['storageState']>, string>;
@@ -107,14 +113,79 @@ async function visible(l: Locator): Promise<Locator[]> {
   return out;
 }
 
-/** The submit window's link field. */
+/** The submit window's link field as the window of 2026-11-26 shows it: its "Paste a link" hint. */
 export function linkField(page: Page): Locator {
   return page.getByPlaceholder(WORDS.pasteLink);
 }
 
-/** True while a submit window is open (its link field shows). */
+/** The windows the page shows: dialogs, as the site marks them. */
+function dialogs(page: Page): Locator {
+  return page.getByRole('dialog').or(page.getByRole('alertdialog'));
+}
+
+/** True when a window is a submit window by its other parts: the agreement sentence or box, or a "Submit clip" button shows in it. */
+async function looksLikeSubmitWindow(dialog: Locator): Promise<boolean> {
+  if ((await visible(dialog.getByText(WORDS.agreement))).length > 0) return true;
+  if ((await visible(dialog.getByRole('checkbox', { name: WORDS.agreement }))).length > 0) return true;
+  return (await visible(dialog.getByRole('button', { name: WORDS.submitClip }))).length > 0;
+}
+
+/** How the link field was found (ADR 0016), in the order the ways are tried. */
+export const LINK_FIELD_WAYS = ['its "Paste a link" hint', 'its name', 'a hint that is a link', "the window's only text box"] as const;
+export type LinkFieldWay = (typeof LINK_FIELD_WAYS)[number];
+
+/** Ways 2 and 3 inside one window: the one text box named like "Clip link", or else the one whose hint is a link. */
+async function linkFieldIn(dialog: Locator): Promise<{ field: Locator; way: LinkFieldWay } | null> {
+  const named = await visible(dialog.getByRole('textbox', { name: WORDS.linkFieldName }));
+  if (named.length === 1 && named[0]) return { field: named[0], way: LINK_FIELD_WAYS[1] };
+  const hinted = await visible(dialog.getByPlaceholder(WORDS.linkHint));
+  if (hinted.length === 1 && hinted[0]) return { field: hinted[0], way: LINK_FIELD_WAYS[2] };
+  return null;
+}
+
+/**
+ * The submit window's link field, found in one of four ways, in this order (ADR 0016):
+ *  1. its hint "Paste a link", anywhere on the page (the window of 2026-11-26; as before);
+ *  2. inside a window: the one text box named like "Clip link" or "Video URL";
+ *  3. inside a window: the one text box whose hint is itself a link ("https://www.tiktok.com/...",
+ *     the window of 2026-11-27);
+ *  4. the only text box of a window that shows the agreement sentence or a "Submit clip" button.
+ * Null when no way finds one.
+ */
+export async function findLinkField(page: Page): Promise<{ field: Locator; way: LinkFieldWay } | null> {
+  const first = (await visible(linkField(page)))[0];
+  if (first) return { field: first, way: LINK_FIELD_WAYS[0] };
+  const windows = (await visible(dialogs(page))).reverse(); // the topmost first
+  for (const w of windows) {
+    const found = await linkFieldIn(w);
+    if (found) return found;
+  }
+  for (const w of windows) {
+    if (!(await looksLikeSubmitWindow(w))) continue;
+    const boxes = await visible(w.getByRole('textbox'));
+    if (boxes.length === 1 && boxes[0]) return { field: boxes[0], way: LINK_FIELD_WAYS[3] };
+  }
+  return null;
+}
+
+/** Looks for the link field every quarter second for up to `limitMs`. */
+async function waitForLinkField(page: Page, limitMs: number): Promise<{ field: Locator; way: LinkFieldWay } | null> {
+  const until = Date.now() + limitMs;
+  for (;;) {
+    const found = await findLinkField(page);
+    if (found || Date.now() >= until) return found;
+    await page.waitForTimeout(250);
+  }
+}
+
+/**
+ * True while a submit window is open: its "Paste a link" field shows (as before), or a window shows
+ * the agreement sentence or box or a "Submit clip" button (ADR 0016).
+ */
 export async function submitWindowOpen(page: Page): Promise<boolean> {
-  return (await visible(linkField(page))).length > 0;
+  if ((await visible(linkField(page))).length > 0) return true;
+  for (const w of await visible(dialogs(page))) if (await looksLikeSubmitWindow(w)) return true;
+  return false;
 }
 
 /** Controls that say "Submit clip": a button, or a link made to look like one. */
@@ -122,41 +193,106 @@ function submitClipControls(scope: Page | Locator): Locator {
   return scope.getByRole('button', { name: WORDS.submitClip }).or(scope.getByRole('link', { name: WORDS.submitClip }));
 }
 
-/** The open submit window: the dialog holding the link field, or the whole page when the site marks no dialog. */
+/**
+ * The open submit window: the dialog holding the "Paste a link" field (as before); else the
+ * topmost dialog holding a link field found another way, the agreement or a "Submit clip" button
+ * (ADR 0016); else the whole page, when the site marks no dialog.
+ */
 export async function submitWindow(page: Page): Promise<{ scope: Locator; isDialog: boolean }> {
-  const dialogs = page.getByRole('dialog').or(page.getByRole('alertdialog')).filter({ has: linkField(page) });
-  if ((await dialogs.count()) > 0) return { scope: dialogs.last(), isDialog: true };
+  const holding = dialogs(page).filter({ has: linkField(page) });
+  if ((await holding.count()) > 0) return { scope: holding.last(), isDialog: true };
+  for (const w of (await visible(dialogs(page))).reverse()) {
+    if ((await linkFieldIn(w)) || (await looksLikeSubmitWindow(w))) return { scope: w, isDialog: true };
+  }
   return { scope: page.locator('body'), isDialog: false };
+}
+
+/** The words of the topmost window, for a message. */
+async function openWindowWords(page: Page): Promise<string> {
+  const top = (await visible(dialogs(page))).pop();
+  if (!top) return '';
+  return (await top.innerText({ timeout: 5_000 }).catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200);
+}
+
+/**
+ * The campaign page's control that opens the submit window: exactly one control that says "Submit
+ * clip" (as before); only when none does, exactly one named like "Submit a clip" or "Submit
+ * content" (ADR 0016).
+ */
+async function pageSubmitControl(page: Page): Promise<{ ok: true; control: Locator } | { ok: false; reason: string }> {
+  const shown = await visible(submitClipControls(page));
+  if (shown.length === 1 && shown[0]) return { ok: true, control: shown[0] };
+  if (shown.length === 0) {
+    const other = await visible(page.getByRole('button', { name: WORDS.submitClipOther }).or(page.getByRole('link', { name: WORDS.submitClipOther })));
+    if (other.length === 1 && other[0]) return { ok: true, control: other[0] };
+  }
+  return { ok: false, reason: `expected exactly one "Submit clip" button on the campaign page, found ${shown.length}` };
 }
 
 /**
  * Opens the submit window with the campaign page's "Submit clip" button. Refuses while a submit
  * window is open, and unless exactly one "Submit clip" control shows: the window's own button,
- * which sends the clip, has the same words.
+ * which sends the clip, has the same words. Then waits up to 15 s for the window's link field,
+ * found in any of its four ways (findLinkField).
  */
 export async function openSubmitWindow(page: Page): Promise<StepResult> {
   if (await submitWindowOpen(page)) return { ok: false, reason: 'a submit window is already open, so its own "Submit clip" button could be the one pressed; not pressing anything' };
-  const shown = await visible(submitClipControls(page));
-  const only = shown[0];
-  if (shown.length !== 1 || !only) return { ok: false, reason: `expected exactly one "Submit clip" button on the campaign page, found ${shown.length}` };
-  await only.click({ timeout: 10_000 });
-  try {
-    await linkField(page).first().waitFor({ state: 'visible', timeout: 15_000 });
-  } catch {
-    return { ok: false, reason: 'the submit window did not show its "Paste a link" field within 15 s' };
+  const opener = await pageSubmitControl(page);
+  if (!opener.ok) return opener;
+  await opener.control.click({ timeout: 10_000 });
+  if (!(await waitForLinkField(page, 15_000))) {
+    const said = await openWindowWords(page);
+    return {
+      ok: false,
+      reason: `the submit window did not show a link field within 15 s (Cloudy looks for its "Paste a link" hint, a box named like "Clip link", a hint that is a link, and the window's only text box)${said ? `; the window said: "${said}"` : ''}`,
+    };
   }
   await settle(page, 8_000);
   return { ok: true };
 }
 
+/** True when the field holds the link, or at least its post id; true too when that cannot be read. */
+async function holdsLink(field: Locator, link: string): Promise<boolean> {
+  let value: string;
+  try {
+    value = await field.inputValue({ timeout: 2_000 });
+  } catch {
+    return true;
+  }
+  const id = postFromLink(link)?.id;
+  return value.includes(link.trim()) || (id !== undefined && value.includes(id));
+}
+
+export type PasteResult =
+  /** `before`: the window's lines before the link went in. `way`: how the link field was found. */
+  | { ok: true; before: string[]; way: LinkFieldWay }
+  | { ok: false; reason: string };
+
 /** Types a post's link into the submit window's field (Enter is never pressed) and waits while the window checks it. */
 export async function pasteLink(page: Page, link: string): Promise<StepResult> {
-  const fieldShown = (await visible(linkField(page)))[0];
-  if (!fieldShown) return { ok: false, reason: 'the "Paste a link" field is not showing' };
-  await fieldShown.fill(link, { timeout: 10_000 });
+  const pasted = await pasteLinkNoting(page, link);
+  return pasted.ok ? { ok: true } : pasted;
+}
+
+/**
+ * pasteLink, noting the window's lines from before the link went in (`before`), so the site's
+ * answer can be told from what the window shows anyway, and how the field was found (ADR 0016).
+ * When the field does not hold the link once it is filled in, the link is typed key by key, once
+ * (still no Enter).
+ */
+export async function pasteLinkNoting(page: Page, link: string): Promise<PasteResult> {
+  const found = await findLinkField(page);
+  if (!found) return { ok: false, reason: 'the link field is not showing' };
+  const { scope } = await submitWindow(page);
+  const before = windowLines(await scope.innerText({ timeout: 10_000 }).catch(() => ''));
+  await found.field.fill(link, { timeout: 10_000 });
+  if (!(await holdsLink(found.field, link))) {
+    await found.field.fill('', { timeout: 5_000 }).catch(() => undefined);
+    await found.field.pressSequentially(link, { delay: 20, timeout: 30_000 });
+  }
   await settle(page, 10_000);
   await page.waitForTimeout(2_000);
-  return { ok: true };
+  return { ok: true, before, way: found.way };
 }
 
 export type CheckName = 'linked' | 'notSubmitted' | 'recent';
@@ -170,6 +306,11 @@ export interface SubmitWindowState {
   checks: { name: CheckName; shown: boolean }[];
   /** The window's red reason why a pasted link cannot go in; null when it shows none. */
   reason: string | null;
+  /**
+   * What the window shows that it did not show before the link was pasted, anywhere in it (its
+   * checks and agreement left out): null when nothing, or when the lines from before were not given.
+   */
+  added: string | null;
   /** The agreement box: ticked or not; null when none was found. */
   agreementTicked: boolean | null;
   /** Whether the window's own "Submit clip" button can be pressed (it is never pressed here); null when not exactly one was found in the window. */
@@ -184,28 +325,85 @@ const CHECKS: readonly (readonly [CheckName, RegExp])[] = [
   ['recent', WORDS.checkRecent],
 ];
 
-/** Reads the open submit window. Presses nothing. */
-export async function readSubmitWindow(page: Page): Promise<SubmitWindowState> {
+/**
+ * The window's own send button when nothing in it says "Submit clip" (ADR 0016): exactly one button
+ * named like "Submit" or "Submit link", or else the window's only submit-type button. Null when
+ * neither way finds exactly one: Cloudy never guesses between several. Never pressed here.
+ */
+export async function otherSendButton(scope: Locator): Promise<Locator | null> {
+  const named = await visible(scope.getByRole('button', { name: WORDS.sendOther }));
+  if (named.length === 1 && named[0]) return named[0];
+  if (named.length > 1) return null;
+  const typed = await visible(scope.locator('button[type="submit"], input[type="submit"]'));
+  return typed.length === 1 && typed[0] ? typed[0] : null;
+}
+
+/**
+ * The window's own send control: exactly one control in it that says "Submit clip" (as before);
+ * only when none does, the button found another way (otherSendButton). Never pressed here.
+ */
+async function sendControl(scope: Locator): Promise<Locator | null> {
+  const exact = submitClipControls(scope);
+  const n = await exact.count();
+  if (n === 1) return exact.first();
+  if (n > 1) return null;
+  return otherSendButton(scope);
+}
+
+/**
+ * Reads the open submit window. Presses nothing. `before`: the window's lines before the link was
+ * pasted (pasteLink), so that what it showed anyway is never taken for its reason.
+ */
+export async function readSubmitWindow(page: Page, opts: { before?: readonly string[] } = {}): Promise<SubmitWindowState> {
   const { scope, isDialog } = await submitWindow(page);
   const text = (await scope.innerText({ timeout: 10_000 }).catch(() => '')).slice(0, 4000);
   const box = await agreementBox(scope, isDialog);
   const agreementTicked = box ? await box.isChecked().catch(() => null) : null;
   let sendEnabled: boolean | null = null;
   if (isDialog) {
-    const send = submitClipControls(scope);
-    if ((await send.count()) === 1) sendEnabled = await send.first().isEnabled().catch(() => null);
+    const send = await sendControl(scope);
+    if (send) sendEnabled = await send.isEnabled().catch(() => null);
   }
   const outline = await scope.ariaSnapshot({ timeout: 10_000 }).catch((err: unknown) => `(no outline: ${message(err)})`);
-  return { isDialog, text, checks: CHECKS.map(([name, re]) => ({ name, shown: re.test(text) })), reason: reasonFromWindowText(text), agreementTicked, sendEnabled, outline };
+  return {
+    isDialog,
+    text,
+    checks: CHECKS.map(([name, re]) => ({ name, shown: re.test(text) })),
+    reason: reasonFromWindowText(text, opts.before),
+    added: opts.before ? wordsAddedSince(text, opts.before) : null,
+    agreementTicked,
+    sendEnabled,
+    outline,
+  };
 }
 
-/** The agreement box: the checkbox named by the agreement sentence, or the only checkbox of a dialog. */
+/**
+ * Reads the window again once a second, for up to `limitMs`, until its send button can be pressed:
+ * the site may still be checking the link (ADR 0016). Presses nothing. Returns the last reading.
+ */
+export async function waitForSendEnabled(page: Page, opts: { before?: readonly string[]; limitMs: number }): Promise<SubmitWindowState> {
+  const until = Date.now() + opts.limitMs;
+  let state = await readSubmitWindow(page, { before: opts.before });
+  while (state.sendEnabled !== true && Date.now() < until) {
+    await page.waitForTimeout(1_000);
+    state = await readSubmitWindow(page, { before: opts.before });
+  }
+  return state;
+}
+
+/**
+ * The agreement box: the checkbox named by the agreement sentence, or the only checkbox of a
+ * dialog; else, in a dialog, the one checkbox named with the agreement's other words
+ * ("requirements", "I agree", "terms"; ADR 0016).
+ */
 async function agreementBox(scope: Locator, isDialog: boolean): Promise<Locator | null> {
   const named = scope.getByRole('checkbox', { name: WORDS.agreement });
   if ((await named.count()) > 0) return named.first();
   if (!isDialog) return null;
   const boxes = scope.getByRole('checkbox');
-  return (await boxes.count()) === 1 ? boxes.first() : null;
+  if ((await boxes.count()) === 1) return boxes.first();
+  const other = await visible(scope.getByRole('checkbox', { name: WORDS.agreementOther }));
+  return other.length === 1 && other[0] ? other[0] : null;
 }
 
 /** Ticks the agreement box (or clicks its sentence). Presses nothing else. */

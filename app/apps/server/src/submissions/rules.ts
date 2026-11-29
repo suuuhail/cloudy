@@ -25,8 +25,10 @@ export const RUN_BUDGET_MS = 4 * MINUTE;
 export const SCREENSHOT_KEEP_MS = 14 * 24 * 60 * MINUTE;
 /** The "your sign-in ends soon" reminder comes this long before the end. */
 export const SESSION_REMINDER_MS = 3 * 24 * 60 * MINUTE;
-/** Where a submission waits after a temporary problem. */
+/** Where a submission waits after a temporary problem, or after a page Cloudy did not recognise (ADR 0016). */
 export const RETRY_AFTER_MS = 2 * MINUTE;
+/** After the agreement box is ticked, a greyed-out send button is given this long to become pressable (ADR 0016). */
+export const SEND_WAIT_MS = 10_000;
 
 export const MESSAGE_MAX = 1000;
 

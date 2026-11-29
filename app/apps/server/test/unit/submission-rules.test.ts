@@ -4,7 +4,16 @@
  */
 import { emptyCampaignDetails, type CampaignDetails } from '@cloudclipp/shared';
 import { describe, expect, it } from 'vitest';
-import { reasonFromWindowText, reasonKind, sessionEndsAt, siteCampaignNameFromTitle, submissionIdFromName } from '../../src/submissions/content-rewards/site';
+import {
+  reasonFromWindowText,
+  reasonKind,
+  sessionEndsAt,
+  siteCampaignNameFromTitle,
+  soundsLikeRefusal,
+  submissionIdFromName,
+  windowLines,
+  wordsAddedSince,
+} from '../../src/submissions/content-rewards/site';
 import { alertDue, canMove, cleanMessage, deadlineFor, postIdOf, submitTarget, MESSAGE_MAX } from '../../src/submissions/rules';
 
 const CR = 'https://contentrewards.com/c/campaigns/cc01471a-0dd5-471d-95b7-90955b037974';
@@ -90,6 +99,65 @@ describe('the site\'s words (site map, 2026-11-26)', () => {
     expect(reasonFromWindowText(window('Posted yesterday. Clips can be submitted for 30 minutes after posting.'))).toBe('Posted yesterday. Clips can be submitted for 30 minutes after posting.');
     expect(reasonFromWindowText(window(null))).toBeNull();
     expect(reasonFromWindowText('Something else entirely')).toBeNull();
+  });
+
+  // The window of 2026-11-27 (the owner's screenshot): a campaign card above the link field, and "any campaign".
+  const newWindow = (reason: string | null, extra: readonly string[] = []) =>
+    [
+      '$20,000+ Social Media Justice Clipping Campaign',
+      '$3.00 per 1K views',
+      'Max $300 per clip',
+      '$1.3K/$20.8K',
+      'Submit clip link',
+      ...extra,
+      ...(reason ? [reason] : []),
+      'Posted from one of your linked accounts',
+      'Not already submitted to any campaign',
+      'Posted within the last 30 minutes',
+      "I've read the requirements and accept that non-compliant clips may be auto-rejected.",
+      'Cancel',
+      'Submit clip',
+    ].join('\n');
+
+  it('never takes a line the window showed before the link was pasted for its reason (ADR 0016)', () => {
+    const before = windowLines(newWindow(null));
+    const elsewhere = 'This clip is already in GTA 6 Clipping Campaign - Tokyo Girl. A clip can only earn once.';
+    // Without the lines from before, the campaign card would be read as a reason.
+    expect(reasonFromWindowText(newWindow(null))).toBe('$20,000+ Social Media Justice Clipping Campaign $3.00 per 1K views Max $300 per clip $1.3K/$20.8K Submit clip link');
+    expect(reasonFromWindowText(newWindow(null), before)).toBeNull();
+    expect(reasonFromWindowText(newWindow(elsewhere), before)).toBe(elsewhere);
+    expect(reasonFromWindowText(newWindow(null, ['@brand.ig · Instagram reel · 2 minutes ago']), before)).toBe('@brand.ig · Instagram reel · 2 minutes ago');
+    // The window of 2026-11-26 reads as before, with or without the lines from before.
+    const oldBefore = windowLines(window(null));
+    expect(reasonFromWindowText(window('Posted yesterday. Clips can be submitted for 30 minutes after posting.'), oldBefore)).toBe('Posted yesterday. Clips can be submitted for 30 minutes after posting.');
+    expect(reasonFromWindowText(window(null), oldBefore)).toBeNull();
+    // Something shown after the paste can split a line of before in two: its parts are not new.
+    const split = ['New submission', "Video URL I've read the requirements and accept that non-compliant clips may be auto-rejected. Back Submit"];
+    const after = ['New submission', 'Video URL', 'Posted from one of your linked accounts', 'Not already submitted to a campaign', 'Posted within the last 30 minutes', "I've read the requirements and accept that non-compliant clips may be auto-rejected. Back Submit"].join('\n');
+    expect(reasonFromWindowText(after, split)).toBeNull();
+    expect(reasonFromWindowText(after.replace('Video URL', 'Video URL\nInvalid link'), split)).toBe('Invalid link');
+  });
+
+  it('says what the window shows that is new since the link went in, wherever it shows it', () => {
+    const before = windowLines(newWindow(null));
+    expect(wordsAddedSince(newWindow(null), before)).toBeNull();
+    expect(wordsAddedSince(`${newWindow(null)}\nThis account is not linked to Content Rewards.`, before)).toBe('This account is not linked to Content Rewards.');
+  });
+
+  it('knows words that read as a refusal, and words about a post that do not', () => {
+    for (const refusal of [
+      "This account isn't part of this campaign",
+      'This account is not linked.',
+      'Please paste a valid link',
+      'Unsupported platform',
+      'This clip is already in Another Campaign. A clip can only earn once.',
+      'Link not recognised',
+      'Posted too long ago',
+      'Something went wrong',
+    ]) {
+      expect(soundsLikeRefusal(refusal), refusal).toBe(true);
+    }
+    for (const fine of ['@brand.ig · Instagram reel · 2 minutes ago', '$1.3K/$20.8K', 'Max $300 per clip', 'Posted 2 minutes ago']) expect(soundsLikeRefusal(fine), fine).toBe(false);
   });
 
   it('tells "already in this campaign" from "already in another", and a late post', () => {
