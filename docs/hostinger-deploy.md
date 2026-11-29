@@ -363,7 +363,7 @@ on. It changes one database check (a submission's platform may now be `facebook`
 1. A database backup is still good practice before any migration.
 2. Push, then **run `migrate.js` once** (section 3). It should say `applied 1 migration(s)` (0013).
    The website, the publisher and the submit job refuse to start until it has run, so do both
-   **outside the 30 minutes after a posting slot** (05:30, 09:00, 23:30 IST, and each campaign's
+   **outside the 30 minutes after a posting slot** (00:05, 05:30 and 23:30 IST, and each campaign's
    10-minute offsets): a post that goes live while the submit job waits can miss its window.
 3. On Content Rewards, link the **Facebook Page** Cloudy posts to as one of your accounts. Until it
    is linked, the site refuses each Facebook link ("Posted from one of your linked accounts") and
