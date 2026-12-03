@@ -6,12 +6,16 @@
  * - `in_use`: a delivery that is not finished reaches the upload through its piece (piece_asset)
  *   or through one of its parts (part_asset);
  * - `kept`: a piece or part still points at it, but every such delivery is finished;
- * - `unused`: nothing points at it.
+ * - `unused`: nothing points at it;
+ * - `freed`: its bytes were removed (ADR 0018); the row stays as its posts' record.
+ *
+ * Each upload also says which campaigns its posts carry (the Media page's campaign filter, ADR
+ * 0019 §2), and the list says how long files stay (`workspace.media_keep_days`, ADR 0019 §3).
  *
  * MariaDB has no row-level security: every statement names the workspace, also on each joined
  * table (test/helpers/workspace-filter.ts reads them all under the test suite).
  */
-import { displaySize, MEDIA_LIST_LIMIT, mediaProbeSchema, TERMINAL_STATES, type ListMediaResponse, type MediaListItem, type MediaUse } from '@cloudclipp/shared';
+import { displaySize, MEDIA_KEEP_DAYS_DEFAULT, MEDIA_LIST_LIMIT, mediaProbeSchema, TERMINAL_STATES, type ListMediaResponse, type MediaListItem, type MediaUse } from '@cloudclipp/shared';
 import type { Queryable } from '../db/index';
 import { storageUse } from './storage-cap';
 
@@ -24,7 +28,7 @@ export async function listWorkspaceMedia(db: Queryable, workspaceId: string, lim
 
   const assets = await db
     .selectFrom('asset')
-    .select(['id', 'kind', 'mime', 'bytes', 'original_name', 'probe', 'created_at'])
+    .select(['id', 'kind', 'mime', 'bytes', 'original_name', 'probe', 'created_at', 'freed_at', 'free_requested_at'])
     .where('workspace_id', '=', workspaceId)
     .orderBy('created_at', 'desc')
     .orderBy('id', 'desc')
@@ -35,7 +39,7 @@ export async function listWorkspaceMedia(db: Queryable, workspaceId: string, lim
 
   const totals = await db
     .selectFrom('asset')
-    .select((eb) => [eb.fn.countAll<number | string>().as('n'), eb.fn.sum<number | string | null>('bytes').as('bytes')])
+    .select((eb) => [eb.fn.countAll<number | string>().as('n'), eb.fn.sum<number | string | null>(eb.case().when('freed_at', 'is', null).then(eb.ref('bytes')).else(0).end()).as('bytes')])
     .where('workspace_id', '=', workspaceId)
     .executeTakeFirst();
 
@@ -74,6 +78,29 @@ export async function listWorkspaceMedia(db: Queryable, workspaceId: string, lim
     .where('d.state', 'not in', finished)
     .execute();
 
+  // The campaigns of each upload's posts, removed campaigns included.
+  const tagged = await db
+    .selectFrom('piece_asset as pa')
+    .innerJoin('piece as p', (j) => j.onRef('p.workspace_id', '=', 'pa.workspace_id').onRef('p.id', '=', 'pa.piece_id'))
+    .select(['pa.asset_id', 'p.campaign_id'])
+    .distinct()
+    .where('pa.workspace_id', '=', workspaceId)
+    .where('p.workspace_id', '=', workspaceId)
+    .where('p.campaign_id', 'is not', null)
+    .execute();
+  const campaignsBy = new Map<string, string[]>();
+  for (const t of tagged) {
+    if (!t.campaign_id) continue;
+    const list = campaignsBy.get(t.asset_id) ?? [];
+    list.push(t.campaign_id);
+    campaignsBy.set(t.asset_id, list);
+  }
+  const listedIds = new Set(assets.flatMap((a) => campaignsBy.get(a.id) ?? []));
+  const campaignRows = listedIds.size
+    ? await db.selectFrom('campaign').select(['id', 'name', 'archived_at']).where('workspace_id', '=', workspaceId).where('id', 'in', [...listedIds]).orderBy('name').execute()
+    : [];
+  const ws = await db.selectFrom('workspace').select('media_keep_days').where('id', '=', workspaceId).executeTakeFirst();
+
   const copiesBy = new Map(copies.map((r) => [r.asset_id, { n: num(r.n), bytes: num(r.bytes) }]));
   const postsBy = new Map(viaPieces.map((r) => [r.asset_id, num(r.posts)]));
   const referenced = new Set<string>([...viaPieces.map((r) => r.asset_id), ...viaParts.map((r) => r.asset_id)]);
@@ -82,7 +109,7 @@ export async function listWorkspaceMedia(db: Queryable, workspaceId: string, lim
   const items: MediaListItem[] = assets.map((a) => {
     const probe = mediaProbeSchema.safeParse(a.probe);
     const size = probe.success ? displaySize(probe.data) : null;
-    const use: MediaUse = active.has(a.id) ? 'in_use' : referenced.has(a.id) ? 'kept' : 'unused';
+    const use: MediaUse = a.freed_at ? 'freed' : active.has(a.id) ? 'in_use' : referenced.has(a.id) ? 'kept' : 'unused';
     const c = copiesBy.get(a.id);
     return {
       id: a.id,
@@ -97,6 +124,9 @@ export async function listWorkspaceMedia(db: Queryable, workspaceId: string, lim
       copiesBytes: c?.bytes ?? 0,
       posts: postsBy.get(a.id) ?? 0,
       use,
+      freedAt: a.freed_at ? a.freed_at.toISOString() : null,
+      freeRequested: a.free_requested_at !== null && !a.freed_at,
+      campaignIds: campaignsBy.get(a.id) ?? [],
       contentUrl: `/api/media/${a.id}/content`,
       createdAt: a.created_at.toISOString(),
     };
@@ -108,5 +138,7 @@ export async function listWorkspaceMedia(db: Queryable, workspaceId: string, lim
     total: { count: num(totals?.n), bytes: num(totals?.bytes) },
     more,
     storage: { usedBytes: storage.usedBytes, limitMb: storage.limitMb },
+    campaigns: campaignRows.map((c) => ({ id: c.id, name: c.name, removed: c.archived_at !== null })),
+    retention: { keepDays: ws?.media_keep_days ?? MEDIA_KEEP_DAYS_DEFAULT },
   };
 }

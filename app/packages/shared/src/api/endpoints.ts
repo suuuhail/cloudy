@@ -25,9 +25,12 @@ import {
   setAutoSubmitBodySchema,
 } from './clip-submissions';
 import {
+  campaignCleanUpPreviewSchema,
+  cancelPostsResultSchema,
   createCampaignBodySchema,
   createCampaignResponseSchema,
   listCampaignsResponseSchema,
+  removeCampaignFilesResultSchema,
   setPieceCampaignBodySchema,
   setPieceCampaignResponseSchema,
 } from './campaigns';
@@ -61,7 +64,7 @@ import {
   patchPieceBodySchema,
   pieceDetailResponseSchema,
 } from './deliveries';
-import { listMediaResponseSchema, mediaAssetResponseSchema, mediaFixBodySchema, mediaFixResponseSchema } from './media';
+import { listMediaResponseSchema, mediaAssetResponseSchema, mediaFixBodySchema, mediaFixResponseSchema, mediaSettingsSchema } from './media';
 import { meResponseSchema, workspacePatchResponseSchema, workspacePatchSchema } from './me';
 import {
   doctorResponseSchema,
@@ -150,6 +153,10 @@ export const endpoints = {
   getMedia: { method: 'GET', path: '/api/media/:id', response: mediaAssetResponseSchema, status: 200, keyScope: 'read' },
   deleteMedia: { method: 'DELETE', path: '/api/media/:id', response: null, status: 204, keyScope: 'media' },
   fixMedia: { method: 'POST', path: '/api/media/:id/fix', body: mediaFixBodySchema, response: mediaFixResponseSchema, status: 202, keyScope: 'media' },
+  // ADR 0018: remove the bytes of a file whose posts are all finished; the posts keep their record.
+  freeMedia: { method: 'POST', path: '/api/media/:id/free', response: null, status: 204, keyScope: 'media' },
+  // ADR 0019 §3: how long files stay. Session only.
+  putMediaSettings: { method: 'PUT', path: '/api/media/settings', body: mediaSettingsSchema, response: mediaSettingsSchema, status: 200 },
 
   // pieces.ts
   // A key needs `drafts`, and `schedule` as well for a post with a time (routes/pieces.ts).
@@ -170,6 +177,10 @@ export const endpoints = {
   listCampaigns: { method: 'GET', path: '/api/campaigns', response: listCampaignsResponseSchema, status: 200, keyScope: 'read' },
   createCampaign: { method: 'POST', path: '/api/campaigns', body: createCampaignBodySchema, response: createCampaignResponseSchema, status: 201, keyScope: 'drafts' },
   deleteCampaign: { method: 'DELETE', path: '/api/campaigns/:id', response: null, status: 204 },
+  // ADR 0019 §1, §2: cleaning a campaign up. Session only (removed campaigns included).
+  campaignCleanUp: { method: 'GET', path: '/api/campaigns/:id/clean-up', response: campaignCleanUpPreviewSchema, status: 200 },
+  cancelCampaignPosts: { method: 'POST', path: '/api/campaigns/:id/cancel-posts', response: cancelPostsResultSchema, status: 200 },
+  removeCampaignFiles: { method: 'POST', path: '/api/campaigns/:id/remove-files', response: removeCampaignFilesResultSchema, status: 200 },
 
   // campaign-details.ts (ADR 0012): users with Campaign tools only; 404 for anyone else. A key
   // reads them with `read` and saves them, or flips Active, with `campaigns` (2026-11-26).

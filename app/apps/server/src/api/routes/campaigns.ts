@@ -7,17 +7,28 @@
  * DELETE /api/campaigns/:id         -> 204 (leaves the selector; posts that carry it keep the label)
  * PUT    /api/pieces/:id/campaign   body setPieceCampaignBodySchema -> setPieceCampaignResponseSchema
  *                                   (allowed in every delivery state: it changes a label, not the post)
+ *
+ * Cleaning a campaign up (ADR 0019 §1, §2), session only, removed campaigns included:
+ * GET    /api/campaigns/:id/clean-up     -> campaignCleanUpPreviewSchema (counts for the confirm dialogs)
+ * POST   /api/campaigns/:id/cancel-posts -> cancelPostsResultSchema (the person's Cancel for every
+ *                                         post of the campaign not yet posted)
+ * POST   /api/campaigns/:id/remove-files -> removeCampaignFilesResultSchema (the same, then its files freed)
  */
 import { Hono } from 'hono';
 import {
   CAMPAIGN_LIMIT,
+  campaignCleanUpPreviewSchema,
+  cancelPostsResultSchema,
   createCampaignBodySchema,
   createCampaignResponseSchema,
   listCampaignsResponseSchema,
+  removeCampaignFilesResultSchema,
   setPieceCampaignBodySchema,
   setPieceCampaignResponseSchema,
 } from '@cloudclipp/shared';
+import { campaignCleanUpPreview, CampaignNotFoundError, cancelCampaignPosts, removeCampaignFiles } from '../../campaign-clean-up';
 import { addCampaign, assignCampaign, listCampaigns, removeCampaign, type AssignCampaignResult } from '../../campaigns';
+import { serviceCore } from '../../engine/service';
 import { isUuid, retryOnDeadlock, withWorkspaceOn } from '../../db/index';
 import { ProblemError, problems } from '../problem';
 import type { AppDeps, AppEnv } from '../types';
@@ -32,8 +43,20 @@ export function campaignProblem(reason: Exclude<AssignCampaignResult, { ok: true
   return problems.unprocessable('That campaign does not exist. Pick another, or None.', { code: 'campaign_not_found', errors: [{ path: 'campaignId', message: 'Unknown campaign.' }] });
 }
 
+/** A campaign the clean-up cannot find: 404, like every route here. */
+async function orNotFound<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof CampaignNotFoundError) throw problems.notFound('Campaign');
+    throw err;
+  }
+}
+
 export function campaignRoutes(deps: AppDeps): Hono<AppEnv> {
   const r = new Hono<AppEnv>();
+  const core = serviceCore(deps);
+  const log = deps.log.child({ component: 'campaign-clean-up' });
 
   r.get('/api/campaigns', async (c) => {
     const workspaceId = c.var.workspaceId;
@@ -61,6 +84,25 @@ export function campaignRoutes(deps: AppDeps): Hono<AppEnv> {
     const found = await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => removeCampaign(trx, workspaceId, id, deps.now()));
     if (!found) throw problems.notFound('Campaign');
     return c.body(null, 204);
+  });
+
+  r.get('/api/campaigns/:id/clean-up', async (c) => {
+    const id = uuidParam(c, 'id');
+    const workspaceId = c.var.workspaceId;
+    const body = await orNotFound(() => withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => campaignCleanUpPreview(trx, workspaceId, id)));
+    return respond(c, campaignCleanUpPreviewSchema, body);
+  });
+
+  r.post('/api/campaigns/:id/cancel-posts', async (c) => {
+    const id = uuidParam(c, 'id');
+    const body = await orNotFound(() => cancelCampaignPosts(core, deps.dbs.app, c.var.workspaceId, id, log));
+    return respond(c, cancelPostsResultSchema, body);
+  });
+
+  r.post('/api/campaigns/:id/remove-files', async (c) => {
+    const id = uuidParam(c, 'id');
+    const body = await orNotFound(() => removeCampaignFiles(core, deps.dbs.app, deps.media, c.var.workspaceId, id, log, deps.now));
+    return respond(c, removeCampaignFilesResultSchema, body);
   });
 
   r.put('/api/pieces/:id/campaign', async (c) => {

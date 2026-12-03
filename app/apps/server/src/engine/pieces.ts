@@ -98,6 +98,8 @@ async function loadAssets(trx: Trx, workspaceId: string, inputs: readonly AssetI
     const row = rows.find((r) => r.id === id);
     if (!row) errors.push({ path: `assets.${i}.assetId`, message: 'This media item does not exist.' });
     else if (row.status !== 'ready') errors.push({ path: `assets.${i}.assetId`, message: `This media item is not ready (${row.status}).` });
+    // ADR 0018: a freed file's bytes are gone; a post can never be given it.
+    else if (row.freed_at) errors.push({ path: `assets.${i}.assetId`, message: 'This file was removed from the server. Upload it again.' });
     else ordered.push(row);
   });
   if (errors.length) throw new ServiceError(400, 'invalid_assets', 'Invalid request', 'Some media items cannot be used.', { fieldErrors: errors });

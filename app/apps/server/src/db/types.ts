@@ -185,6 +185,8 @@ export interface WorkspaceTable {
   max_lateness_minutes: WithDefault<number>;
   /** The most media (MB) the workspace may keep; NULL: no limit (the owner's). ADR 0009 §3. */
   storage_limit_mb: ColumnType<number | null, number | null | undefined, number | null>;
+  /** Files are removed this many days after their last post finished (0: never). ADR 0019 §3. */
+  media_keep_days: WithDefault<number>;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
 }
@@ -522,6 +524,12 @@ export interface AssetTable {
   kind: AssetKind;
   probe: ColumnType<JsonObject | null, string | null | undefined, string | null>;
   status: WithDefault<AssetStatus>;
+  /** The bytes were removed (ADR 0018); the row stays as its posts' record. */
+  freed_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  /** "Remove this campaign's files" (ADR 0019 §2): freed once every post that has it is finished. */
+  free_requested_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  /** sha256 while the bytes are kept: the workspace's one-asset-per-file key (0014). Never written. */
+  live_sha256: GeneratedAlways<string | null>;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
 }
@@ -586,6 +594,14 @@ export interface NotificationTable {
   body: WithDefault<string>;
   level: WithDefault<NotificationLevel>;
   read_at: NullableTimestamp;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+/** When each once-a-day job last finished (ADR 0019 §5). Install-wide: no workspace. */
+export interface MaintenanceRunTable {
+  name: string;
+  last_run_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
   created_at: CreatedAt;
   updated_at: UpdatedAt;
 }
@@ -734,6 +750,7 @@ export interface DB {
   event: EventTable;
   notification: NotificationTable;
   outbox_cursor: OutboxCursorTable;
+  maintenance_run: MaintenanceRunTable;
   schema_migrations: SchemaMigrationsTable;
   engine_timer: EngineTimerTable;
   engine_job: EngineJobTable;

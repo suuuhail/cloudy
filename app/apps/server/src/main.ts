@@ -28,6 +28,7 @@ import { join } from 'node:path';
 import { createApp } from './api/app';
 import { createAuth } from './auth/index';
 import { remindNextBatch } from './campaign-stock';
+import { runMaintenance } from './maintenance/daily';
 import { loadConfigOrExit } from './config/index';
 import { HttpClient } from './connectors/http';
 import { CONNECTORS } from './connectors/registry';
@@ -137,7 +138,21 @@ async function main(): Promise<void> {
   if (!config.hosted) {
     await startEngine({ config, dbs, log, vault, media, http, connectors: CONNECTORS });
     await media.startWorkers();
-    const remind = () => void remindNextBatch(dbs.worker, new Date()).catch((err: unknown) => log.warn({ err }, 'the next-batch reminders failed'));
+    // Also the maintenance the cron publisher does after its minute (ADR 0019 §5), one at a time.
+    let maintaining = false;
+    const maintain = () => {
+      if (maintaining) return;
+      maintaining = true;
+      void runMaintenance({ db: dbs.worker, media, log: log.child({ component: 'maintenance' }) })
+        .catch((err: unknown) => log.warn({ err }, 'maintenance failed'))
+        .finally(() => {
+          maintaining = false;
+        });
+    };
+    const remind = () => {
+      void remindNextBatch(dbs.worker, new Date()).catch((err: unknown) => log.warn({ err }, 'the next-batch reminders failed'));
+      maintain();
+    };
     remind();
     reminders = setInterval(remind, 60_000);
     reminders.unref();

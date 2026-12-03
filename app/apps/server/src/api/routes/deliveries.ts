@@ -29,6 +29,7 @@ import type { JsonObject } from '../../db/types';
 import { applyDeliveryAction } from '../../engine/actions';
 import { serviceCore } from '../../engine/service';
 import { attemptDto, channelDto, deliverySummaries, deliverySummary, partDto, stateChangeDto, validationList } from '../../engine/views';
+import { deliveryHasFreedFile } from '../../media/index';
 import { withSubmissions } from '../../submissions/store';
 import { problems } from '../problem';
 import type { AppDeps, AppEnv } from '../types';
@@ -103,6 +104,10 @@ export function deliveryRoutes(deps: AppDeps): Hono<AppEnv> {
     const workspaceId = c.var.workspaceId;
     try {
       const delivery = await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {
+        // A post whose file was removed from the server (ADR 0018, 0019) cannot be sent again.
+        if (body.action === 'publish_now' && (await deliveryHasFreedFile(trx, workspaceId, id))) {
+          throw problems.conflict('The file of this post was removed from the server, so it cannot be published again. Upload the file again in a new post.', { code: 'media_freed' });
+        }
         const row = await applyDeliveryAction(core, trx, { workspaceId }, id, body);
         return deliverySummary(trx, workspaceId, row);
       });

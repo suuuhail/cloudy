@@ -8,6 +8,10 @@
  *                                with fixed copies, and whether it may be deleted; media/list.ts)
  * GET    /api/media/:id          -> mediaAssetResponseSchema (asset, renditions, validation matrix)
  * DELETE /api/media/:id          -> 204; 409 while a non-terminal delivery references it
+ * POST   /api/media/:id/free     -> 204: removes the file's bytes and keeps the row for its posts'
+ *                                record (ADR 0018); 409 while a post that is not finished has it
+ * PUT    /api/media/settings     body mediaSettingsSchema -> mediaSettingsSchema: how many days files
+ *                                stay before Cloudy removes them (ADR 0019 §3); session only
  * POST   /api/media/:id/fix      body mediaFixBodySchema -> 202 mediaFixResponseSchema
  * GET    /api/media/:id/content  authenticated bytes for previews (Range, HEAD; ?rendition=<id>)
  *
@@ -24,6 +28,7 @@ import {
   mediaFixBodySchema,
   mediaFixResponseSchema,
   mediaProbeSchema,
+  mediaSettingsSchema,
   type Asset,
   type Rendition,
 } from '@cloudclipp/shared';
@@ -171,6 +176,19 @@ export function mediaRoutes(deps: AppDeps): Hono<AppEnv> {
     const id = uuidParam(c, 'id');
     await guard(() => deps.media.deleteAsset(c.var.workspaceId, id));
     return c.body(null, 204);
+  });
+
+  r.post('/api/media/:id/free', async (c) => {
+    const id = uuidParam(c, 'id');
+    await guard(() => deps.media.freeAsset(c.var.workspaceId, id));
+    return c.body(null, 204);
+  });
+
+  r.put('/api/media/settings', async (c) => {
+    const body = await parseJson(c, mediaSettingsSchema);
+    const workspaceId = c.var.workspaceId;
+    await withWorkspaceOn(deps.dbs.app, workspaceId, (trx) => trx.updateTable('workspace').set({ media_keep_days: body.keepDays }).where('id', '=', workspaceId).execute());
+    return respond(c, mediaSettingsSchema, { keepDays: body.keepDays });
   });
 
   r.post('/api/media/:id/fix', async (c) => {

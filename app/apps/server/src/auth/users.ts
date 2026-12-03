@@ -284,17 +284,22 @@ export async function listUsers(db: Queryable): Promise<UserListEntry[]> {
         .where('deleted_at', 'is', null)
         .groupBy('workspace_id')
         .execute(),
+      // A freed upload (ADR 0018) and its fixed copies count 0.
       db
         .selectFrom('asset')
         .select((eb) => ['workspace_id', eb.fn.sum<number | string | null>('bytes').as('n')])
         .where('workspace_id', 'in', wsIds)
+        .where('freed_at', 'is', null)
         .groupBy('workspace_id')
         .execute(),
       db
-        .selectFrom('rendition')
-        .select((eb) => ['workspace_id', eb.fn.sum<number | string | null>('bytes').as('n')])
-        .where('workspace_id', 'in', wsIds)
-        .groupBy('workspace_id')
+        .selectFrom('rendition as r')
+        .innerJoin('asset as a', (j) => j.onRef('a.workspace_id', '=', 'r.workspace_id').onRef('a.id', '=', 'r.asset_id'))
+        .select((eb) => ['r.workspace_id', eb.fn.sum<number | string | null>('r.bytes').as('n')])
+        .where('r.workspace_id', 'in', wsIds)
+        .where('a.workspace_id', 'in', wsIds)
+        .where('a.freed_at', 'is', null)
+        .groupBy('r.workspace_id')
         .execute(),
       db.selectFrom('workspace').select(['id', 'storage_limit_mb']).where('id', 'in', wsIds).execute(),
     ]);

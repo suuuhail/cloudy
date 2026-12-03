@@ -89,7 +89,7 @@ export type MediaFixResponse = z.infer<typeof mediaFixResponseSchema>;
  * - `in_use`: a post that is not finished has it (409 `asset_in_use`);
  * - `kept`: only finished posts have it; it is kept for their history (409 `asset_in_history`).
  */
-export const MEDIA_USES = ['unused', 'in_use', 'kept'] as const;
+export const MEDIA_USES = ['unused', 'in_use', 'kept', 'freed'] as const;
 export type MediaUse = (typeof MEDIA_USES)[number];
 
 /** Most uploads GET /api/media lists (the newest first). */
@@ -112,6 +112,12 @@ export const mediaListItemSchema = z.object({
   /** Posts it is attached to. */
   posts: z.number().int(),
   use: z.enum(MEDIA_USES),
+  /** When its bytes were removed (ADR 0018); null while it is kept. */
+  freedAt: isoDateTimeSchema.nullable(),
+  /** "Remove this campaign's files" marked it: it is removed once its posts are finished (ADR 0019 §2). */
+  freeRequested: z.boolean(),
+  /** The campaigns of the posts it is in (ids from `campaigns` of the list). */
+  campaignIds: z.array(uuidSchema),
   contentUrl: z.string(),
   createdAt: isoDateTimeSchema,
 });
@@ -126,5 +132,21 @@ export const listMediaResponseSchema = z.object({
   more: z.boolean(),
   /** The storage meter (ADR 0009 §3): uploads plus fixed copies, against the cap (null: none). */
   storage: z.object({ usedBytes: z.number().int(), limitMb: z.number().int().nullable() }),
+  /** Every campaign a listed upload's posts carry, removed ones included (for the filter). */
+  campaigns: z.array(z.object({ id: uuidSchema, name: z.string(), removed: z.boolean() })),
+  /** How long files stay (ADR 0019 §3). */
+  retention: z.object({ keepDays: z.number().int() }),
 });
 export type ListMediaResponse = z.infer<typeof listMediaResponseSchema>;
+
+/**
+ * How many days files stay after their last post finished, and unused uploads after they were
+ * uploaded, before Cloudy removes them by itself (ADR 0019 §3). 0: never.
+ */
+export const MEDIA_KEEP_DAYS_DEFAULT = 30;
+export const MEDIA_KEEP_DAYS_MAX = 365;
+
+export const mediaSettingsSchema = z.object({
+  keepDays: z.number().int().min(0).max(MEDIA_KEEP_DAYS_MAX),
+});
+export type MediaSettings = z.infer<typeof mediaSettingsSchema>;

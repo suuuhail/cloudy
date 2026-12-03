@@ -58,3 +58,55 @@ export const setPieceCampaignBodySchema = z.object({ campaignId: uuidSchema.null
 export type SetPieceCampaignBody = z.input<typeof setPieceCampaignBodySchema>;
 export const setPieceCampaignResponseSchema = z.object({ campaign: campaignRefSchema.nullable() });
 export type SetPieceCampaignResponse = z.infer<typeof setPieceCampaignResponseSchema>;
+
+// ------------------------------------------------------------------------------------------------
+// Cleaning a campaign up (ADR 0019 §1, §2): the person's own Cancel for every post of the campaign
+// that has not gone out, and removing the campaign's files. Session only.
+// ------------------------------------------------------------------------------------------------
+
+/** GET /api/campaigns/:id/clean-up: what the two buttons would touch, for their confirm dialogs. */
+export const campaignCleanUpPreviewSchema = z.object({
+  campaign: z.object({ id: uuidSchema, name: z.string(), removed: z.boolean() }),
+  posts: z.object({
+    /** Posts not finished (every state but published, failed, missed and cancelled). */
+    waiting: z.number().int(),
+    /** Of them, with a time (scheduled and later states). */
+    scheduled: z.number().int(),
+    /** Of them, drafts (draft, changes requested). */
+    drafts: z.number().int(),
+    /** Already live (published or partly published): they stay live. */
+    live: z.number().int(),
+  }),
+  files: z.object({
+    /** Files of the campaign's posts that are still on the server. */
+    count: z.number().int(),
+    /** What the files that would go take, with their fixed copies (shared ones left out). */
+    bytes: z.number().int(),
+    /** Of them, files a post of another campaign (or of none) still waits on: they stay. */
+    shared: z.number().int(),
+  }),
+});
+export type CampaignCleanUpPreview = z.infer<typeof campaignCleanUpPreviewSchema>;
+
+export const cancelPostsResultSchema = z.object({
+  /** Cancelled at once. */
+  cancelled: z.number().int(),
+  /** Held by the platform for their time: being taken back first, then cancelled (ADR 0014). */
+  takingBack: z.number().int(),
+  /** Publishing right now: they stop after the current part. */
+  stopping: z.number().int(),
+  /** Not cancelled, with the reason; the person decides on the post's page. */
+  refused: z.array(z.object({ deliveryId: uuidSchema, title: z.string().nullable(), reason: z.string() })),
+});
+export type CancelPostsResult = z.infer<typeof cancelPostsResultSchema>;
+
+export const removeCampaignFilesResultSchema = cancelPostsResultSchema.extend({
+  /** Files removed now. */
+  freed: z.number().int(),
+  freedBytes: z.number().int(),
+  /** Files removed as soon as their posts finish (a take-back or a stop still running). */
+  waiting: z.number().int(),
+  /** Files a post of another campaign (or of none) still waits on: they stay. */
+  shared: z.number().int(),
+});
+export type RemoveCampaignFilesResult = z.infer<typeof removeCampaignFilesResultSchema>;

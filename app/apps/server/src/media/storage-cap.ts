@@ -13,17 +13,21 @@ import type { Queryable } from '../db/index';
 
 export const BYTES_PER_MB = 1024 * 1024;
 
-/** Media bytes a workspace keeps: uploads plus their fixed copies. */
+/** Media bytes a workspace keeps: uploads plus their fixed copies. A freed upload (ADR 0018) counts 0. */
 export async function storageUsedBytes(db: Queryable, workspaceId: string): Promise<number> {
   const assets = await db
     .selectFrom('asset')
     .select((eb) => eb.fn.sum<number | string | null>('bytes').as('n'))
     .where('workspace_id', '=', workspaceId)
+    .where('freed_at', 'is', null)
     .executeTakeFirst();
   const renditions = await db
-    .selectFrom('rendition')
-    .select((eb) => eb.fn.sum<number | string | null>('bytes').as('n'))
-    .where('workspace_id', '=', workspaceId)
+    .selectFrom('rendition as r')
+    .innerJoin('asset as a', (j) => j.onRef('a.workspace_id', '=', 'r.workspace_id').onRef('a.id', '=', 'r.asset_id'))
+    .select((eb) => eb.fn.sum<number | string | null>('r.bytes').as('n'))
+    .where('r.workspace_id', '=', workspaceId)
+    .where('a.workspace_id', '=', workspaceId)
+    .where('a.freed_at', 'is', null)
     .executeTakeFirst();
   return Number(assets?.n ?? 0) + Number(renditions?.n ?? 0);
 }

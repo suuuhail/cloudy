@@ -14,6 +14,7 @@ export type MediaErrorCode =
   | 'channel_not_found'
   | 'asset_in_use'
   | 'asset_in_history'
+  | 'media_freed'
   | 'nothing_to_fix'
   | 'range_not_satisfiable'
   | 'public_url_not_configured'
@@ -31,6 +32,7 @@ const STATUS: Readonly<Record<MediaErrorCode, number>> = {
   channel_not_found: 404,
   asset_in_use: 409,
   asset_in_history: 409,
+  media_freed: 410,
   nothing_to_fix: 422,
   range_not_satisfiable: 416,
   public_url_not_configured: 409,

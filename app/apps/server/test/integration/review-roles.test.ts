@@ -64,8 +64,9 @@ function hits(pattern: RegExp, skip: (rel: string) => boolean = () => false): st
 /**
  * The only code that may set @cloudy_maintenance, each path relative to apps/server/src:
  *
- * - the daily maintenance job, to prune old ledger rows (engine.md §13). It does not exist yet;
- *   whoever writes it adds its path here;
+ * - maintenance/housekeeping.ts, the daily maintenance job: it thins out the records of posts that
+ *   finished more than 30 days ago (attempts, all but the last state change) and old events
+ *   (ADR 0019 §4);
  * - auth/remove-user.ts, which deletes the rows of an invited user's workspace when the owner
  *   deletes that user (ADR 0009 §3), after it has made sure nothing of theirs is in flight.
  *
@@ -73,7 +74,7 @@ function hits(pattern: RegExp, skip: (rel: string) => boolean = () => false): st
  * which is closed afterwards: never on a pooled connection, where one missed reset would leave a
  * session that can delete the ledger.
  */
-const MAINTENANCE_MODULES: readonly string[] = ['auth/remove-user.ts'];
+const MAINTENANCE_MODULES: readonly string[] = ['auth/remove-user.ts', 'maintenance/housekeeping.ts'];
 
 /** A file's text with every run of white space made one blank, so a rule cannot be dodged with a line break. */
 const flat = (text: string): string => text.replace(/\s+/g, ' ');
@@ -184,6 +185,10 @@ describe('what the source must never do', () => {
       // 0013 (ADR 0017, 2026-11-29): the submission platform check re-made in the next statement,
       // allowing the same platforms plus `facebook`.
       'db/migrations-mariadb/0013_facebook_submissions.sql: ALTER TABLE clip_submission DROP CONSTRAINT clip_submission_platform_ck',
+      // 0014 (ADR 0018 §3, 2026-12-03): the one-asset-per-file key moves from sha256 to
+      // live_sha256 (the sha256 of a file that was not freed); the new key and a plain lookup
+      // index are made in the statements before.
+      'db/migrations-mariadb/0014_free_files_and_retention.sql: ALTER TABLE asset DROP KEY asset_ws_sha_uq',
     ];
     expect(flatHits(DESTRUCTIVE_DDL, runner)).toEqual(REVIEWED);
     expect(hits(/foreign_key_checks|unique_checks|check_constraint_checks/i)).toEqual([]);

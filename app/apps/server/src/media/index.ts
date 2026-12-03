@@ -135,6 +135,12 @@ export interface MediaService {
   listRenditions(workspaceId: string, assetId: string): Promise<RenditionRow[]>;
   /** Refuses (409) while any non-terminal delivery references the asset. */
   deleteAsset(workspaceId: string, assetId: string): Promise<void>;
+  /**
+   * Removes the bytes of an asset (its file and fixed copies) and keeps the row, with `freed_at`,
+   * as the record of the posts that had it (ADR 0018). Refuses (409 asset_in_use) while a post
+   * that is not finished has it. A freed asset is freed again without error. Returns the bytes freed.
+   */
+  freeAsset(workspaceId: string, assetId: string): Promise<{ freedBytes: number }>;
   /** Bytes of an asset or one of its renditions; `range` inclusive like HTTP Range. */
   openStream(workspaceId: string, ref: MediaRef, range?: { start: number; end?: number }): Promise<OpenedMedia>;
   /** `MEDIA_PUBLIC_URL + /m/:token`. Throws when MEDIA_PUBLIC_URL is not configured. */
@@ -200,16 +206,83 @@ const CONTENT_LOCK_WAIT_MS = 30_000;
  * Is a stored file still referenced by an asset or rendition row of ANY workspace? Identical
  * uploads in two workspaces share one file on disk, so this question has no workspace filter.
  * Real rows are selected (no EXISTS), so no 0/1 has to be decoded.
+ * Freed assets do not count: their bytes are gone (ADR 0018).
  */
 async function storageKeyReferenced(db: Queryable, key: string): Promise<boolean> {
+  // A freed asset (ADR 0018) no longer has its file: it does not keep the file on disk.
   const a = await acrossWorkspaces({ reason: 'media: is a stored file still referenced by an asset of any workspace', tables: ['asset'] }, () =>
-    db.selectFrom('asset').select('id').where('storage_key', '=', key).limit(1).execute(),
+    db.selectFrom('asset').select('id').where('storage_key', '=', key).where('freed_at', 'is', null).limit(1).execute(),
   );
   if (a.length > 0) return true;
   const r = await acrossWorkspaces({ reason: 'media: is a stored file still referenced by a rendition of any workspace', tables: ['rendition'] }, () =>
     db.selectFrom('rendition').select('id').where('storage_key', '=', key).limit(1).execute(),
   );
   return r.length > 0;
+}
+
+/**
+ * Does a post that is not finished (its delivery is not in a terminal state) have this asset,
+ * through its piece or one of its parts? The rule that keeps a file a post still needs.
+ */
+export async function waitingPostHas(db: Queryable, workspaceId: string, assetId: string): Promise<boolean> {
+  const finished = [...TERMINAL_STATES];
+  const viaPiece = await db
+    .selectFrom('piece_asset as pa')
+    .innerJoin('delivery as d', (j) => j.onRef('d.workspace_id', '=', 'pa.workspace_id').onRef('d.piece_id', '=', 'pa.piece_id'))
+    .select('d.id')
+    .where('pa.workspace_id', '=', workspaceId)
+    .where('d.workspace_id', '=', workspaceId)
+    .where('pa.asset_id', '=', assetId)
+    .where('d.state', 'not in', finished)
+    .limit(1)
+    .executeTakeFirst();
+  if (viaPiece) return true;
+  const viaPart = await db
+    .selectFrom('part_asset as pt')
+    .innerJoin('part as p', (j) => j.onRef('p.workspace_id', '=', 'pt.workspace_id').onRef('p.id', '=', 'pt.part_id'))
+    .innerJoin('delivery as d', (j) => j.onRef('d.workspace_id', '=', 'p.workspace_id').onRef('d.id', '=', 'p.delivery_id'))
+    .select('d.id')
+    .where('pt.workspace_id', '=', workspaceId)
+    .where('p.workspace_id', '=', workspaceId)
+    .where('d.workspace_id', '=', workspaceId)
+    .where('pt.asset_id', '=', assetId)
+    .where('d.state', 'not in', finished)
+    .limit(1)
+    .executeTakeFirst();
+  return viaPart !== undefined;
+}
+
+/**
+ * Was a file of this post freed (ADR 0018)? Then it cannot be published again: "Publish now" on a
+ * missed post answers 409 media_freed instead of failing later.
+ */
+export async function deliveryHasFreedFile(db: Queryable, workspaceId: string, deliveryId: string): Promise<boolean> {
+  const viaPiece = await db
+    .selectFrom('delivery as d')
+    .innerJoin('piece_asset as pa', (j) => j.onRef('pa.workspace_id', '=', 'd.workspace_id').onRef('pa.piece_id', '=', 'd.piece_id'))
+    .innerJoin('asset as a', (j) => j.onRef('a.workspace_id', '=', 'pa.workspace_id').onRef('a.id', '=', 'pa.asset_id'))
+    .select('a.id')
+    .where('d.workspace_id', '=', workspaceId)
+    .where('pa.workspace_id', '=', workspaceId)
+    .where('a.workspace_id', '=', workspaceId)
+    .where('d.id', '=', deliveryId)
+    .where('a.freed_at', 'is not', null)
+    .limit(1)
+    .executeTakeFirst();
+  if (viaPiece) return true;
+  const viaPart = await db
+    .selectFrom('part as p')
+    .innerJoin('part_asset as pt', (j) => j.onRef('pt.workspace_id', '=', 'p.workspace_id').onRef('pt.part_id', '=', 'p.id'))
+    .innerJoin('asset as a', (j) => j.onRef('a.workspace_id', '=', 'pt.workspace_id').onRef('a.id', '=', 'pt.asset_id'))
+    .select('a.id')
+    .where('p.workspace_id', '=', workspaceId)
+    .where('pt.workspace_id', '=', workspaceId)
+    .where('a.workspace_id', '=', workspaceId)
+    .where('p.delivery_id', '=', deliveryId)
+    .where('a.freed_at', 'is not', null)
+    .limit(1)
+    .executeTakeFirst();
+  return viaPart !== undefined;
 }
 
 function info(rule: string, message: string, assetId: string, severity: 'info' | 'warning' = 'info'): ValidationResult {
@@ -326,7 +399,8 @@ export class LocalMediaService implements MediaService {
       // Fast path: the workspace already has this file.
       const db = this.#app;
       const findBySha = (): Promise<AssetRow | undefined> =>
-        db.selectFrom('asset').selectAll().where('workspace_id', '=', input.workspaceId).where('sha256', '=', sha256).executeTakeFirst();
+        // A freed asset (ADR 0018) is never reused: the upload makes a new asset.
+        db.selectFrom('asset').selectAll().where('workspace_id', '=', input.workspaceId).where('sha256', '=', sha256).where('freed_at', 'is', null).executeTakeFirst();
       const existing = await findBySha();
       if (existing) return { asset: existing, deduplicated: true };
 
@@ -398,11 +472,12 @@ export class LocalMediaService implements MediaService {
     const row = await (async () => {
       const asset = await db
         .selectFrom('asset')
-        .select(['id', 'storage_key', 'mime', 'sha256', 'status'])
+        .select(['id', 'storage_key', 'mime', 'sha256', 'status', 'freed_at'])
         .where('workspace_id', '=', workspaceId)
         .where('id', '=', ref.assetId)
         .executeTakeFirst();
       if (!asset || asset.status !== 'ready') return null;
+      if (asset.freed_at) return 'freed' as const;
       if (!ref.renditionId) return { key: asset.storage_key, mime: asset.mime, etag: `"${asset.sha256 ?? asset.id}"` };
       const r = await db
         .selectFrom('rendition')
@@ -415,6 +490,7 @@ export class LocalMediaService implements MediaService {
       return { key: r.storage_key, mime: r.mime ?? 'application/octet-stream', etag: `"r-${r.id}-${r.updated_at.getTime()}"` };
     })();
     if (!row) throw new MediaError('not_found', 'Media not found.');
+    if (row === 'freed') throw new MediaError('media_freed', 'This file was removed from the server. Its posts keep their record.');
     let path: string;
     let size: number;
     try {
@@ -909,6 +985,63 @@ export class LocalMediaService implements MediaService {
     if (lock.lost || !(await this.storage.remove(deleted.storage_key))) {
       this.#log.warn({ asset_id: deleted.id }, 'could not remove the media file (it may be open); it will stay on disk');
     }
+  }
+
+  // ------------------------------------------------------------------------------------------------
+  // Free (ADR 0018): the bytes go, the row stays as its posts' record
+  // ------------------------------------------------------------------------------------------------
+
+  async freeAsset(workspaceId: string, assetId: string): Promise<{ freedBytes: number }> {
+    const head = await this.#app.selectFrom('asset').select(['id', 'sha256']).where('workspace_id', '=', workspaceId).where('id', '=', assetId).executeTakeFirst();
+    if (!head) throw new MediaError('not_found', 'Media not found.');
+    const freedBytes = head.sha256
+      ? await this.#withContentLock(head.sha256, (lock) => this.#freeAsset(workspaceId, assetId, lock))
+      : await this.#freeAsset(workspaceId, assetId, null);
+    if (freedBytes > 0) this.#log.info({ asset_id: head.id, bytes: freedBytes }, 'media freed');
+    return { freedBytes };
+  }
+
+  async #freeAsset(workspaceId: string, assetId: string, lock: NamedLock | null): Promise<number> {
+    // The check and the mark in one transaction, under the content lock, as the delete does; the
+    // files are removed after commit.
+    const freed = await retryOnDeadlock(this.#app, async (trx) => {
+      const asset = await trx
+        .selectFrom('asset')
+        .select(['id', 'sha256', 'storage_key', 'bytes', 'freed_at'])
+        .where('workspace_id', '=', workspaceId)
+        .where('id', '=', assetId)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!asset) throw new MediaError('not_found', 'Media not found.');
+      if (asset.freed_at) return null;
+      if (await waitingPostHas(trx, workspaceId, asset.id)) {
+        throw new MediaError('asset_in_use', 'This file is used by a post that is not finished yet. Cancel or finish that post first.');
+      }
+      const renditions = await trx.selectFrom('rendition').select(['storage_key', 'bytes']).where('workspace_id', '=', workspaceId).where('asset_id', '=', asset.id).execute();
+      await trx.updateTable('asset').set({ freed_at: this.#now(), free_requested_at: null }).where('workspace_id', '=', workspaceId).where('id', '=', asset.id).execute();
+      return {
+        ...asset,
+        renditionKeys: renditions.map((r) => r.storage_key).filter((k): k is string => k !== null),
+        bytes: Number(asset.bytes) + renditions.reduce((n, r) => n + Number(r.bytes ?? 0), 0),
+      };
+    });
+    if (!freed) return 0;
+
+    // Files: the fixed copies belong to this asset only. The original may be shared by identical
+    // uploads that still keep it (another workspace, or a newer upload of the same file in this
+    // one): it goes only when no asset that keeps its bytes references it, asked under the lock.
+    for (const key of freed.renditionKeys) await this.storage.remove(key);
+    await this.storage.removeDir(this.storage.renditionDir(freed.id)).catch(() => undefined);
+    if (!freed.sha256) return freed.bytes;
+    if (!lock || lock.lost) {
+      this.#log.warn({ asset_id: freed.id }, 'the content lock was lost while freeing; the media file stays on disk');
+      return freed.bytes;
+    }
+    if (await storageKeyReferenced(this.#app, freed.storage_key)) return freed.bytes;
+    if (lock.lost || !(await this.storage.remove(freed.storage_key))) {
+      this.#log.warn({ asset_id: freed.id }, 'could not remove the media file (it may be open); it will stay on disk');
+    }
+    return freed.bytes;
   }
 
   // ------------------------------------------------------------------------------------------------
