@@ -89,6 +89,7 @@ export function stubMedia(): MediaService {
     getAsset: async () => null,
     listRenditions: async () => [],
     deleteAsset: async () => todo('deleteAsset'),
+    freeAsset: async () => todo('freeAsset'),
     openStream: async () => todo('openStream'),
     publicUrl: () => todo('publicUrl'),
     verifyToken: () => null,

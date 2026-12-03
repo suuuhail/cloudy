@@ -23,6 +23,7 @@ export const qk = {
   campaigns: ['campaigns'] as const,
   campaignDetails: ['campaign-details'] as const,
   campaignDetail: (id: string) => ['campaign-details', id] as const,
+  campaignCleanUp: (id: string) => ['campaign-clean-up', id] as const,
   clipSubmissions: ['clip-submissions'] as const,
   doctor: ['doctor'] as const,
   users: ['users'] as const,
@@ -134,6 +135,15 @@ export const campaignDetailsQuery = queryOptions({
 });
 
 /** GET /api/campaign-details/:id */
+/** What cleaning a campaign up would touch (ADR 0019): counts for the confirm dialogs. */
+export function campaignCleanUpQuery(id: string) {
+  return queryOptions({
+    queryKey: qk.campaignCleanUp(id),
+    queryFn: ({ signal }) => api.campaignCleanUp({ signal, params: { id } }),
+    staleTime: 0,
+  });
+}
+
 export function campaignDetailQuery(id: string) {
   return queryOptions({
     queryKey: qk.campaignDetail(id),

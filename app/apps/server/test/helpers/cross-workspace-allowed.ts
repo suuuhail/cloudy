@@ -65,6 +65,27 @@ export const CROSS_WORKSPACE_ALLOWED: readonly AllowedCrossWorkspaceUse[] = [
     why: 'remindSessionsEnding() (ADR 0013 §7) runs from the submit job for every workspace. It reads only the workspace and id of sessions about to end; each reminder is then written in a transaction that names that workspace in every statement. The sealed session itself is not read.',
   },
   {
+    file: 'media/retention.ts',
+    reason: 'media retention: finds the files marked to be freed in every workspace',
+    tables: ['asset'],
+    statements: 1,
+    why: 'freeRequestedFiles() (ADR 0019 §2) runs from the cron publisher, which serves every workspace. It reads only the workspace and id of files that a campaign clean-up marked; each file is then checked and freed per workspace by the media service, which names that workspace in every statement (test/integration/campaign-clean-up.test.ts).',
+  },
+  {
+    file: 'media/retention.ts',
+    reason: 'media retention: lists the workspaces and how many days each keeps files',
+    tables: ['workspace'],
+    statements: 1,
+    why: 'workspacesKeepingDays() (ADR 0019 §3): the daily file sweep serves every workspace. It reads only workspace ids and their media_keep_days; everything after it runs per workspace and names that workspace in every statement (test/integration/retention.test.ts).',
+  },
+  {
+    file: 'maintenance/daily.ts',
+    reason: 'housekeeping: lists every workspace to thin out its old post records',
+    tables: ['workspace'],
+    statements: 1,
+    why: 'runMaintenance() (ADR 0019 §4): the daily housekeeping serves every workspace. It reads only the workspace ids; pruneOldRecords() then names one workspace in every statement (test/integration/retention.test.ts).',
+  },
+  {
     file: 'campaign-stock.ts',
     reason: 'next-batch reminder: finds the active campaigns with saved details in every workspace',
     tables: ['campaign'],

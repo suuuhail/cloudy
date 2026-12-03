@@ -18,6 +18,11 @@
  * next-batch reminders (campaign-stock.ts, ADR 0012). That only reads pieces and deliveries; the
  * engine projects the reminders into notifications in the same run.
  *
+ * After the engine's minute, still inside the lock, a run frees the files a campaign clean-up
+ * marked, and once a day does the file retention and the old-records housekeeping
+ * (maintenance/daily.ts, ADR 0019 §5). That never moves a delivery, and a failure there never
+ * stops publishing.
+ *
  * Nothing here decides what is published or when: that is the engine (docs/spec/engine.md). A
  * run that is killed at any point is the "kill -9" case the engine is built and tested for: the
  * next run's startup sweep puts the dead run's jobs back, and an attempt whose outcome is
@@ -36,6 +41,7 @@ import { createDatabases, setDatabases, withNamedLock, type Databases } from '..
 import { assertMigrationsCurrent, PendingMigrationsError } from '../db/migrate';
 import { createEngine, type EngineRunSummary } from '../engine/index';
 import { createLogger, setLogger, type Logger } from '../log';
+import { runMaintenance } from '../maintenance/daily';
 import { createMediaService, type MediaService } from '../media/index';
 import { PUBLISHER_HEARTBEAT, writeHeartbeat } from '../runtime/heartbeat';
 import { setVault, Vault } from '../vault/index';
@@ -100,6 +106,11 @@ export async function runPublisher(deps: PublisherDeps, opts: PublisherRunOption
         // A SIGTERM or a lost lock interrupts the conversion (it is put back in the queue); the
         // ordinary end of a run lets it finish.
         await media.stopWorkers({ finishRunning: !signal.aborted });
+      }
+      if (!signal.aborted) {
+        await runMaintenance({ db: dbs.worker, media, log: log.child({ component: 'maintenance' }) }).catch((err: unknown) =>
+          log.warn({ err }, 'maintenance failed; publishing goes on'),
+        );
       }
       return summary;
     } finally {

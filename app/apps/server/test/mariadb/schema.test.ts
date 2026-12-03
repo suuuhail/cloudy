@@ -18,9 +18,9 @@ async function rows(conn: Connection, sql: string, params: unknown[] = []): Prom
 }
 
 const EXPECTED_TABLES = [
-  'account', 'api_key', 'asset', 'attempt', 'campaign', 'channel', 'credential', 'delivery', 'delivery_state_change',
-  'engine_job', 'engine_timer', 'engine_wake', 'event', 'install_owner', 'invite', 'member', 'notification', 'oauth_state', 'outbox_cursor', 'part',
-  'part_asset', 'password_reset_link', 'piece', 'piece_asset', 'piece_client_ref', 'platform_app', 'queue_job', 'rate_bucket', 'rate_usage', 'rendition', 'schema_migrations', 'session', 'user',
+  'account', 'api_key', 'asset', 'attempt', 'campaign', 'channel', 'clip_submission', 'credential', 'delivery', 'delivery_state_change',
+  'engine_job', 'engine_timer', 'engine_wake', 'event', 'install_owner', 'invite', 'maintenance_run', 'marketplace_session', 'member', 'notification', 'oauth_state', 'outbox_cursor', 'part',
+  'part_asset', 'password_reset_link', 'piece', 'piece_asset', 'piece_client_ref', 'platform_app', 'queue_job', 'rate_bucket', 'rate_usage', 'rendition', 'schema_migrations', 'session', 'take_back', 'user',
   'user_status', 'variant', 'verification', 'workspace',
 ];
 

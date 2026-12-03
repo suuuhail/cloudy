@@ -1,12 +1,12 @@
 # Campaigns
 
-*Status: v1, 2026-11-12; campaign details added 2026-11-25 (proposed with ADR 0012); rule 8 rewritten 2026-11-26 (proposed with ADR 0013, which replaces ADR 0010). Owner: founder. Written from first principles for Cloudy; it contains nothing from any other scheduler.*
+*Status: v1, 2026-11-12; campaign details added 2026-11-25 (proposed with ADR 0012); rule 8 rewritten 2026-11-26 (proposed with ADR 0013, which replaces ADR 0010); rules 9 and 10 added 2026-12-03 (proposed with ADR 0019). Owner: founder. Written from first principles for Cloudy; it contains nothing from any other scheduler.*
 
 ## Purpose
 
 A **campaign** is a name the owner puts on a post, so that reports and tools (including the owner's own AI) can tell which campaign a video or Short belonged to.
 
-**A campaign never affects publishing.** It is not sent to any platform. Choosing, changing or clearing it never changes what is published, when, or the state of a delivery.
+**A campaign never affects publishing.** It is not sent to any platform. Choosing, changing or clearing it never changes what is published, when, or the state of a delivery. The two clean-up buttons of rules 9 and 10 are the person's own actions (Cancel, and removing files), applied to the posts that carry the label; the label itself still changes nothing, and the engine never reads it.
 
 ## Rules
 
@@ -20,6 +20,8 @@ A **campaign** is a name the owner puts on a post, so that reports and tools (in
 6. **The campaign can be set at any time**, including after the post is published, because it is only a label.
 7. A workspace may hold up to 200 campaigns in the selector.
 8. **A campaign may be submitted to Content Rewards.** Its details hold the campaign link (`details.submitUrl`, ADR 0012); with **Submit automatically** on (`campaign.auto_submit_from`), Cloudy submits its live posts there itself ([clip-submissions.md](clip-submissions.md), ADR 0013). This never changes what is published, when, or a delivery's state, and the engine never reads it.
+9. **Cancel all not yet posted** (ADR 0019 §1, a button on the campaign's page in the Campaigns section). It presses the person's own **Cancel** once for every post of the campaign that is not finished (every state but published, failed, missed and cancelled), drafts included, each in a transaction of its own through the same function as a post's Cancel button: a YouTube post YouTube already holds is taken back first (ADR 0014), a post that is publishing stops after its current part, and a post the engine is working on or that has a live part is not cancelled and is listed back with its reason. Published posts stay published. Removed campaigns count too.
+10. **Remove this campaign's files** (ADR 0019 §2, on the Media page with the campaign chosen in its filter). Rule 9 first, then every file of the campaign's posts is freed (ADR 0018) as soon as all its posts are finished: at once, or by the publisher's next runs for a post still being taken back or stopped. A file that a post of another campaign, or of none, still waits on is left alone.
 
 ## Engine guarantees it must not touch
 
@@ -42,6 +44,9 @@ A **campaign** is a name the owner puts on a post, so that reports and tools (in
 | `POST /api/campaigns` | `{ name }` | 201 `{ campaign }`; 409 `campaign_exists` if the name is already in the list |
 | `DELETE /api/campaigns/:id` | | 204; removes it from the selector (rule 4) |
 | `PUT /api/pieces/:id/campaign` | `{ campaignId \| null }` | `{ campaign }`; label only, allowed in every delivery state |
+| `GET /api/campaigns/:id/clean-up` | | `{ campaign: { id, name, removed }, posts: { waiting, scheduled, drafts, live }, files: { count, bytes, shared } }` (rules 9, 10); session only |
+| `POST /api/campaigns/:id/cancel-posts` | | `{ cancelled, takingBack, stopping, refused: [{ deliveryId, title, reason }] }` (rule 9); session only |
+| `POST /api/campaigns/:id/remove-files` | | the same plus `{ freed, freedBytes, waiting, shared }` (rule 10); session only |
 | `POST /api/pieces`, `PATCH /api/pieces/:id` | optional `campaignId` | as before, plus the campaign |
 
 Errors: 404 for an unknown piece or campaign; 422 `campaign_not_found` or `campaign_removed` when a post asks for a campaign that cannot be chosen.

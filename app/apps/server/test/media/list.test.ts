@@ -144,7 +144,7 @@ beforeAll(async () => {
 describe('GET /api/media', () => {
   it('lists nothing for a new workspace', async () => {
     const body = await list();
-    expect(body).toEqual({ items: [], total: { count: 0, bytes: 0 }, more: false, storage: { usedBytes: 0, limitMb: null } });
+    expect(body).toEqual({ items: [], total: { count: 0, bytes: 0 }, more: false, storage: { usedBytes: 0, limitMb: null }, campaigns: [], retention: { keepDays: 30 } });
   });
 
   it('lists every upload newest first, with its fixed copies, size facts and the storage meter', async () => {
@@ -171,6 +171,9 @@ describe('GET /api/media', () => {
       copiesBytes: 4_000_000,
       posts: 0,
       use: 'unused',
+      freedAt: null,
+      freeRequested: false,
+      campaignIds: [],
       contentUrl: `/api/media/${video}/content`,
       createdAt: new Date(base + 2 * 60_000).toISOString(),
     });
@@ -225,7 +228,7 @@ describe('GET /api/media', () => {
     expect(byId(body, cancelledPart).posts).toBe(0); // reached through a part only
 
     // The delete route agrees with every label.
-    const expected = { in_use: 'asset_in_use', kept: 'asset_in_history' } as const;
+    const expected = { in_use: 'asset_in_use', kept: 'asset_in_history', freed: 'asset_in_history' } as const;
     for (const item of body.items) {
       const res = await del(item.id);
       if (item.use === 'unused') {

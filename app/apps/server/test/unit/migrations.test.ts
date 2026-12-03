@@ -8,7 +8,7 @@ const code = (statement: string): string => statement.replace(/^\s*--.*$/gm, '')
 describe('migration files (src/db/migrations-mariadb)', () => {
   it('are the MariaDB schema: uniquely numbered, in order, with a checksum', () => {
     const files = listMigrationFiles();
-    expect(files.map((f) => f.file)).toEqual(['0001_auth.sql', '0002_core.sql', '0003_engine_and_connect.sql', '0004_job_queue.sql', '0005_claim_index_and_post_ids.sql', '0006_invited_users.sql', '0008_api_keys.sql', '0009_campaign_details.sql', '0010_api_key_campaigns_scope.sql', '0011_clip_submissions.sql', '0012_take_back.sql', '0013_facebook_submissions.sql']);
+    expect(files.map((f) => f.file)).toEqual(['0001_auth.sql', '0002_core.sql', '0003_engine_and_connect.sql', '0004_job_queue.sql', '0005_claim_index_and_post_ids.sql', '0006_invited_users.sql', '0008_api_keys.sql', '0009_campaign_details.sql', '0010_api_key_campaigns_scope.sql', '0011_clip_submissions.sql', '0012_take_back.sql', '0013_facebook_submissions.sql', '0014_free_files_and_retention.sql']);
     const versions = files.map((f) => Number(f.version));
     expect([...versions].sort((a, b) => a - b)).toEqual(versions);
     expect(new Set(versions).size).toBe(versions.length);
@@ -47,8 +47,10 @@ describe('migration files (src/db/migrations-mariadb)', () => {
     // 2 campaign columns, and the key scope check dropped and made again), then the 5 of 0012
     // (taking back a post the platform holds, ADR 0014: the take_back table, and the timer kind and
     // job queue checks each dropped and made again), then the 2 of 0013 (Facebook submissions,
-    // ADR 0017: the platform check dropped and made again).
-    expect(total).toBe(82);
+    // ADR 0017: the platform check dropped and made again), then the 10 of 0014 (freed files and
+    // retention, ADR 0018 and 0019: two asset columns, live_sha256 with its unique key, a lookup
+    // index and the old key dropped, an index, the workspace's days and their check, maintenance_run).
+    expect(total).toBe(92);
   });
 
   it('never use what MariaDB does not have, and never empty a table', () => {

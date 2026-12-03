@@ -146,7 +146,7 @@
   
   For a commit that falls due inside the current minute, it **sleeps until `due_at`** and then commits, so posts go out within seconds of their time, not "at the next cron".
 - **media-lane** handles the long work: YouTube resumable uploads (prepared about 30 min ahead), Instagram video containers, and media probing. It holds its own lock and stops cleanly at 25 minutes, before Hostinger's 30-minute kill. The upload session URL is already saved in `prepared_ref`, so the next run resumes the upload instead of restarting it.
-- **daily** runs the database dump and media backup, media retention (purge files 30 days after their last delivery), the proactive token-refresh sweep and log rotation.
+- **daily** runs the database dump and media backup, media retention (free a file's bytes the user's chosen days, 30 unless changed, after the last of its posts finished, keeping the posts' records; delete unused uploads after the same days; ADR 0018, 0019), the 30-day housekeeping of post records (attempts, all but the last state change, read events and their notifications, expired links; ADR 0019 §4), the proactive token-refresh sweep and log rotation. Retention and housekeeping run once a day from the publisher's cron, after its minute.
 - **Cron commands** stay under 255 characters by calling a tiny wrapper script kept in the home directory, for example `~/cloudy/bin/tick.sh`. The wrapper runs `node --env-file=… dist/engine-tick.js`.
 - **Process budget:** web, two cron workers and the occasional daily job. That is about 40 threads of the 120-process allowance, leaving room for the other sites on the plan.
 

@@ -29,6 +29,7 @@ import { api, ApiError } from '../../lib/api';
 import { campaignDetailQuery, channelsQuery, qk } from '../../lib/queries';
 import { useTimeZone } from '../../lib/session';
 import { formatDateTime } from '../../lib/time';
+import { CancelAllPosts } from './CampaignCleanUp';
 import { GATE_TEXT, PART_TEXT, PLATFORM_TEXT } from './campaign-text';
 
 type RouteChoice = '' | 'cloudy' | 'manual';
@@ -389,6 +390,8 @@ export function CampaignDetailScreen({ id }: { id: string }) {
         </p>
         <ClipsLeftLine campaign={campaign} />
       </PageHeader>
+
+      <CancelAllPosts campaignId={campaign.id} name={campaign.name} />
 
       <Section id="market" icon={<Store size={16} strokeWidth={2} className="text-tone-violet" aria-hidden="true" />} title="Marketplace">
         <Field label="Marketplace" hint="Where clips are submitted for pay.">
