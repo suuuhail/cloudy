@@ -41,6 +41,7 @@ import { CONNECTOR_SETUP, nextMidnightInZone, startOfDayInZone } from '@cloudcli
 import { appCredentialAccess, channelRefFromRow, connectorRuntimeConfig, createCtx, createRefreshCtx } from '../../connectors/context';
 import { listConnectors } from '../../connectors/registry';
 import { ConnectorError, type AppCredentialAccess, type ConnectResult, type Connector, type CredentialSecret, type Ctx, type KnownPlace } from '../../connectors/sdk';
+import { noAnswerFromPlatform } from '../../connectors/http';
 import { retryOnDeadlock, toJson, withNamedLock, withWorkspaceOn, type Trx } from '../../db/index';
 import type { ChannelRow, JsonObject, RateBucketRow } from '../../db/types';
 import { emitEvent } from '../../events/index';
@@ -394,8 +395,9 @@ export interface FreshAccessToken {
  * Single-flight credential refresh (engine.md §11.4) from a request: the named lock of the
  * credential (vault/credentials.ts credentialLockPurpose, the one the engine takes), re-read,
  * refresh only when forced or about to expire, compare-and-set write. A definite refusal
- * (auth_revoked / permission_missing) marks the channel needs_reconnect; a transient failure
- * changes nothing but `last_refresh_error`.
+ * (auth_revoked / permission_missing) marks the channel needs_reconnect; a transient failure the
+ * platform answered changes nothing but `last_refresh_error`, and one it never answered (no
+ * connection, the proxy down) changes nothing at all (ADR 0020).
  *
  * The lock lives on a connection of its own and is kept alive while the platform answers. No
  * transaction is open during the platform call (the server closes a connection that is silent
@@ -456,10 +458,13 @@ export async function refreshChannelCredential(
         refreshed = await connector.refresh(rctx, { kind: cred.kind, secret: toCredentialSecret(cred.secret), expiresAt: cred.expiresAt, refreshAfter: cred.refreshAfter });
       } catch (err) {
         if (!(err instanceof ConnectorError)) throw err;
-        await retryOnDeadlock(db, async (trx) => {
-          await trx.updateTable('credential').set({ last_refresh_error: err.userMessage }).where('workspace_id', '=', workspaceId).where('id', '=', credentialId).execute();
-          if (err.kind === 'auth_revoked' || err.kind === 'permission_missing') await setHealth(trx, before ?? channel, 'needs_reconnect', err.userMessage);
-        });
+        const definite = err.kind === 'auth_revoked' || err.kind === 'permission_missing';
+        if (definite || !noAnswerFromPlatform(err)) {
+          await retryOnDeadlock(db, async (trx) => {
+            await trx.updateTable('credential').set({ last_refresh_error: err.userMessage }).where('workspace_id', '=', workspaceId).where('id', '=', credentialId).execute();
+            if (definite) await setHealth(trx, before ?? channel, 'needs_reconnect', err.userMessage);
+          });
+        }
         log.warn({ channel_id: channel.id, kind: err.kind }, 'credential refresh failed');
         return { ok: false, error: err };
       }

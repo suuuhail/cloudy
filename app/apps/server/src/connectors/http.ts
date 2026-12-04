@@ -108,6 +108,20 @@ export class HttpTransportError extends Error {
   }
 }
 
+/**
+ * True when no answer came back from the platform: the error is an HttpTransportError, or one is in
+ * its cause chain (connectors keep it as the cause of their 'transient' ConnectorError). That is no
+ * connection, DNS, the outbound proxy down or refusing, or a deadline with nothing back. Such a
+ * failure says nothing about the sign-in, only about the way there (ADR 0020).
+ */
+export function noAnswerFromPlatform(err: unknown): boolean {
+  let e: unknown = err;
+  for (let i = 0; i < 5 && e; i++, e = (e as { cause?: unknown }).cause) {
+    if (e instanceof HttpTransportError) return true;
+  }
+  return false;
+}
+
 export class OutboundAddressError extends HttpTransportError {
   constructor(host: string, address: string) {
     super(`refusing to connect to ${host}: it resolves to a non-public address (${address})`, { sent: 'no', phase: 'guard', code: 'EBLOCKED' });

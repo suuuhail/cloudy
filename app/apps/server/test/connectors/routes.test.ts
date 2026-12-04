@@ -15,7 +15,7 @@ import { toJson } from '../../src/db/index';
 import { readCredential, tokenSecretSchema } from '../../src/vault/credentials';
 import { useTestDatabase } from '../helpers/db';
 import { cookieFrom, createTestApp, createWorkspace, jsonInit, signUp, type TestApp } from '../helpers/fixtures';
-import { captureLogger, FakePlatform, formOf } from './fake-platform';
+import { captureLogger, FakePlatform, formOf, transportError } from './fake-platform';
 
 const tdb = useTestDatabase();
 
@@ -537,6 +537,36 @@ describe('YouTube OAuth connect', () => {
     const cred = await readCredential(owner, ta.deps.vault, workspaceId, existing.credential_id ?? '', tokenSecretSchema);
     expect(cred?.secret.refreshToken).toBe(YT_REFRESH);
     expect(cred?.version).toBe(2);
+  });
+
+  it('a refresh Google never answered changes nothing; once Google answers, Check now heals a needs_reconnect channel (ADR 0020)', async () => {
+    const owner = tdb().dbs.owner;
+    const ch = await owner.selectFrom('channel').selectAll().where('connector_id', '=', 'youtube').where('deleted_at', 'is', null).executeTakeFirstOrThrow();
+    const credentialId = ch.credential_id ?? '';
+    await owner.updateTable('credential').set({ last_refresh_error: null, expires_at: new Date(Date.now() - 60_000) }).where('id', '=', credentialId).execute();
+
+    // No answer at all (the connection is refused, like a proxy that is down): nothing is recorded.
+    fp.on('POST', '/token', () => {
+      throw transportError('ECONNREFUSED');
+    });
+    let res = await send('POST', `/api/channels/${ch.id}/refresh`);
+    expect(res.status).not.toBe(200);
+    expect(await owner.selectFrom('credential').select('last_refresh_error').where('id', '=', credentialId).executeTakeFirstOrThrow()).toEqual({ last_refresh_error: null });
+    expect(await owner.selectFrom('channel').select('health').where('id', '=', ch.id).executeTakeFirstOrThrow()).toEqual({ health: ch.health });
+
+    // A channel left needs_reconnect by an outage (as on 2026-12-04): once Google answers again,
+    // Check now refreshes the token and the channel is healthy, with no new sign-in.
+    await owner.updateTable('channel').set({ health: 'needs_reconnect', health_reason: 'Could not reach Google (EPROXY_UNREACHABLE); retrying.' }).where('id', '=', ch.id).execute();
+    fp.on('POST', '/token', (call) => {
+      const form = formOf(call);
+      if (form.get('grant_type') !== 'refresh_token' || form.get('refresh_token') !== YT_REFRESH) return { status: 400, json: { error: 'invalid_grant' } };
+      return { json: { access_token: 'ya29.route-test-refreshed-token', expires_in: 3599, token_type: 'Bearer' } };
+    });
+    res = await send('POST', `/api/channels/${ch.id}/check`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ probe: { health: 'healthy' }, channel: { id: ch.id, health: 'healthy' } });
+    const events = await owner.selectFrom('event').select(['type']).where('subject_id', '=', ch.id).orderBy('seq').execute();
+    expect(events.map((e) => e.type).at(-1)).toBe('channel.recovered');
   });
 
   it('without the app credential the start route sends the owner back with a clear error', async () => {
