@@ -23,5 +23,6 @@ One file per decision: dated, in plain language, written or reviewed by the owne
 | [0017](0017-facebook-content-rewards-submissions.md) | Facebook posts are submitted to Content Rewards too, when the campaign sets Facebook to "Cloudy posts it" (replaces 0015 §7, changes 0013 §2) | Proposed |
 | [0018](0018-free-files-of-finished-posts.md) | Free the files of finished posts: remove a video's bytes once every post that had it is finished, keeping the posts' records, by hand or automatically after the days kept | Proposed |
 | [0019](0019-campaign-clean-up-and-retention.md) | Clean a campaign up (cancel all its posts not yet posted; remove its files, scheduled ones included), choose how many days files stay (default 30), and thin out post records 30 days after a post finished (changes 0018 §5) | Proposed |
+| [0020](0020-network-outage-never-disconnects.md) | A network outage (proxy down, no connection) never makes a channel need reconnecting: only refreshes the platform answered count; the channel shows degraded and heals itself (changes engine.md §11.3, §11.4) | Proposed |
 
 CloudClipp's records 0002 (Postgres only) and 0003 (first-run scope) are not copied: 0002 is replaced here by 0003, and the first-run scope is described in `docs/spec/first-run.md`.

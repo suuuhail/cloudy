@@ -231,13 +231,18 @@ Each connector declares exactly one strategy in its manifest. Reconcile starts a
 - The composer's quota forecast reads the same buckets plus scheduled deliveries.
 
 ### 11.3 Pausing
-- When a channel's credential is revoked or can't be refreshed, its health becomes `needs_reconnect`. When their time comes, its deliveries move to `paused` instead of `publishing`.
+- When a channel's credential is revoked or the platform refuses to refresh it, its health becomes `needs_reconnect`. When their time comes, its deliveries move to `paused` instead of `publishing`. A refresh the platform never answered does not do this (§11.4).
 - After a reconnect, paused deliveries still within lateness go back to `ready` (or to `scheduled` if prepared refs expired). The rest become `missed` (or `partially_published`), and one digest alert is sent.
 
 ### 11.4 Credential refresh
 - Refresh is **single-flight per credential**: take an advisory lock, re-read the credential's version, and refresh only if it is still the version that needed refreshing (compare-and-set).
 - A rotated refresh token is saved **before** the new access token is used.
-- A proactive refresh job runs well inside each platform's token lifetime (from the manifest's token policy). One transient refresh failure never disconnects a channel. Only a definite `invalid_grant`-style answer, or repeated failures past the token's expiry, does.
+- A proactive refresh job runs well inside each platform's token lifetime (from the manifest's token policy). One transient refresh failure never disconnects a channel. Only a definite `invalid_grant`-style answer, or repeated failures past the token's expiry **that the platform answered**, does.
+- **A refresh the platform never answered never disconnects a channel** (ADR 0020). "Never answered" means no response came back at all: no connection, DNS, the outbound proxy down or refusing, a deadline with nothing back. Such a failure says nothing about the sign-in, and reconnecting could not help, since the sign-in needs the same network.
+  - It is not counted toward "repeated failures", and the refresh is tried again after the usual retry delay.
+  - Once the access token has run out, the channel's health becomes `degraded` with the reason (for example "Could not reach Google (EPROXY_UNREACHABLE); retrying."), and `channel.unhealthy` is emitted once.
+  - The next refresh that works makes the channel `healthy` again and emits `channel.recovered`. No reconnect is needed.
+  - Deliveries are not paused for `degraded`. Their own calls fail as transient and follow the usual retries, blocks and lateness.
 
 ## 12. Parts, threads and verification
 

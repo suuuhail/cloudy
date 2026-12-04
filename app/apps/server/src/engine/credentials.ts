@@ -9,7 +9,9 @@
  * therefore committed before the new access token is used, and before the next refresher can read
  * the credential.
  * A definite refusal (auth_revoked / permission_missing, e.g. `invalid_grant`) marks the channel
- * `needs_reconnect`; one transient failure never does.
+ * `needs_reconnect`; one transient failure never does. A refresh the platform never answered (no
+ * connection, the proxy down) never does either: past expiry it marks the channel `degraded`, and
+ * the next refresh that works makes it healthy again (ADR 0020).
  */
 import type { Kysely } from 'kysely';
 import { isConnectionLost } from '../db/errors';
@@ -17,7 +19,7 @@ import { withNamedLock, type DB, type Trx } from '../db/index';
 import type { ChannelRow } from '../db/types';
 import { connectorRuntimeConfig, appCredentialAccess, channelRefFromRow, createRefreshCtx } from '../connectors/context';
 import { ConnectorError, type Connector, type CredentialData, type CredentialSecret } from '../connectors/sdk';
-import { HttpTransportError } from '../connectors/http';
+import { HttpTransportError, noAnswerFromPlatform } from '../connectors/http';
 import { emitEvent } from '../events/index';
 import { cleanReason } from '../log';
 import { credentialLockPurpose, readCredential, replaceCredentialSecret, tokenSecretSchema, type OpenedCredential, type TokenSecret } from '../vault/credentials';
@@ -64,6 +66,31 @@ export async function markNeedsReconnect(core: EngineCore, trx: EQueryable, chan
       subjectId: channel.id,
       workspaceId: channel.workspace_id,
       payload: { channelId: channel.id, health: 'needs_reconnect', reason, at: core.now().toISOString() },
+    });
+  }
+}
+
+/**
+ * Marks a healthy (or expiring) channel `degraded` (once) and emits channel.unhealthy: the platform
+ * has not answered a refresh and the access token has run out (ADR 0020). A channel already in a
+ * worse or other state is left as it is. saveRefreshed makes it healthy again.
+ */
+async function markDegraded(core: EngineCore, trx: EQueryable, channel: Pick<ChannelRow, 'id' | 'workspace_id'>, rawReason: string): Promise<void> {
+  const reason = cleanReason(rawReason);
+  const res = await trx
+    .updateTable('channel')
+    .set({ health: 'degraded', health_reason: reason })
+    .where('id', '=', channel.id)
+    .where('workspace_id', '=', channel.workspace_id)
+    .where('health', 'in', ['healthy', 'expiring'])
+    .executeTakeFirst();
+  if (Number(res.numUpdatedRows) === 1) {
+    await emitEvent(trx as unknown as Trx, {
+      type: 'channel.unhealthy',
+      subjectKind: 'channel',
+      subjectId: channel.id,
+      workspaceId: channel.workspace_id,
+      payload: { channelId: channel.id, health: 'degraded', reason, at: core.now().toISOString() },
     });
   }
 }
@@ -140,7 +167,7 @@ async function refreshUnderLock(core: EngineCore, channel: ChannelRow, connector
       err instanceof ConnectorError
         ? err
         : err instanceof HttpTransportError
-          ? new ConnectorError('transient', 'Could not reach the platform to refresh the token.')
+          ? new ConnectorError('transient', 'Could not reach the platform to refresh the token.', { cause: err })
           : new ConnectorError('transient', 'Token refresh failed.');
     await engineTx(core.db, (trx) => recordRefreshFailure(core, trx, channel, cred, error));
     log.warn({ kind: error.kind }, 'credential refresh failed');
@@ -197,10 +224,27 @@ async function saveRefreshed(
   return { ok: true, token: { accessToken: fresh.secret.accessToken, version: cred.version + 1, expiresAt: fresh.expiresAt } };
 }
 
-/** Records a failed refresh: the error, the next try, and `needs_reconnect` when the failure is definite. */
+/**
+ * Records a failed refresh: the next try, and what it means for the channel (engine.md §11.4).
+ * - A definite refusal marks the channel `needs_reconnect`.
+ * - Another failure the platform answered is remembered in `last_refresh_error`; a second one past
+ *   the token's expiry marks the channel `needs_reconnect`.
+ * - A failure the platform never answered (ADR 0020) is not remembered and never marks
+ *   `needs_reconnect`; past expiry it marks the channel `degraded` with the reason.
+ */
 async function recordRefreshFailure(core: EngineCore, trx: ETrx, channel: ChannelRow, cred: OpenedCredential<TokenSecret>, error: ConnectorError): Promise<void> {
   const message = error.userMessage.slice(0, 500);
   const pastExpiry = cred.expiresAt !== null && cred.expiresAt.getTime() <= core.now().getTime();
+  if (!definite(error.kind) && noAnswerFromPlatform(error)) {
+    await trx
+      .updateTable('credential')
+      .set({ refresh_after: addSeconds(core.now(), core.opts.refreshRetrySeconds) })
+      .where('id', '=', cred.id)
+      .where('workspace_id', '=', channel.workspace_id)
+      .execute();
+    if (pastExpiry) await markDegraded(core, trx, channel, error.userMessage);
+    return;
+  }
   const previous = await trx.selectFrom('credential').select('last_refresh_error').where('id', '=', cred.id).where('workspace_id', '=', channel.workspace_id).executeTakeFirst();
   const failedBefore = previous?.last_refresh_error != null;
   await trx
