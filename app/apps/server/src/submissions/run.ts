@@ -456,16 +456,33 @@ async function tryOne(deps: SubmitterDeps, opts: SubmitterOptions, page: Page, w
   return ended({ state: 'sent', nextTryAt: new Date(now().getTime() + 60_000), message: `Submitted${said ? ` (the site said: "${said}")` : ''}; waiting for it to show on the Submissions page.` });
 }
 
-/** Saves what the page shows, for the Submissions page. Null when it cannot. */
+/** How often a screenshot Chrome could not capture yet is taken again, and the wait before each. */
+const SHOT_RETRIES = 2;
+const SHOT_RETRY_WAIT_MS = 500;
+
+/**
+ * Saves what the page shows, for the Submissions page. Null when it cannot.
+ *
+ * Just after a page failed to load, Chrome may not have drawn its error page yet and answers
+ * "Unable to capture screenshot" at once (seen in the broke-off test, about 1 run in 4). That one is
+ * taken again after a short wait; anything else (a timeout, a closed page) is not.
+ */
 async function screenshot(page: Page, dataDir: string, id: string): Promise<string | null> {
   const name = `${id}.png`;
+  const path = join(dataDir, 'submissions', name);
   try {
-    const dir = join(dataDir, 'submissions');
-    mkdirSync(dir, { recursive: true });
-    await page.screenshot({ path: join(dir, name), timeout: 15_000 });
-    return name;
+    mkdirSync(join(dataDir, 'submissions'), { recursive: true });
   } catch {
     return null;
+  }
+  for (let i = 0; ; i++) {
+    try {
+      await page.screenshot({ path, timeout: 15_000 });
+      return name;
+    } catch (err) {
+      if (i >= SHOT_RETRIES || page.isClosed() || !/Unable to capture screenshot/i.test(String(err))) return null;
+      await new Promise((resolve) => setTimeout(resolve, SHOT_RETRY_WAIT_MS));
+    }
   }
 }
 

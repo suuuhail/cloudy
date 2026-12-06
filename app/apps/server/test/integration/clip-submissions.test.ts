@@ -484,6 +484,52 @@ describe('posting comes first (ADR 0013 §6)', () => {
     }
   });
 
+  it('a post publishing that only waits for its recheck (its attempt unknown) does not hold Chrome back; another one publishing still does, and so does the resend (ADR 0021)', async () => {
+    const db = tdb().dbs.owner;
+    const w = tdb().dbs.worker;
+    const left: string[] = [];
+    const publishing: string[] = [];
+    try {
+      expect(await postingBusy(w)).toBeNull();
+      // The outage case: the publish request got no answer, the delivery stays publishing while the recheck runs.
+      const waits = await post(null, ig, { state: 'publishing', verified: false, link: null });
+      publishing.push(waits);
+      const t40 = new Date(Date.now() - 40 * MIN);
+      await db.insertInto('delivery_state_change').values({ workspace_id: ws, delivery_id: waits, from_state: 'ready', to_state: 'publishing', reason: 'Publishing.', actor: 'engine', at: t40 }).execute();
+      expect(await postingBusy(w)).toMatchObject({ what: 'publishing' });
+      const unknown = await attemptOn(waits, 'unknown', new Date(Date.now() - 39 * MIN));
+      expect(await postingBusy(w)).toBeNull();
+      // Its unknown attempt hides only its own delivery: another post publishing still holds Chrome back.
+      const other = await post(null, yt, { state: 'publishing', verified: false, link: null });
+      publishing.push(other);
+      expect(await postingBusy(w)).toMatchObject({ what: 'publishing' });
+      await stopPublishing([other]);
+      expect(await postingBusy(w)).toBeNull();
+      // The recheck finds nothing: the delivery is publishing again in earnest, and holds Chrome back from
+      // the end of the recheck, not from its move into publishing 40 minutes ago (the wait held nothing back).
+      const t5 = new Date(Date.now() - 5 * MIN);
+      await db.updateTable('attempt').set({ outcome: 'reconciled_absent', resolved_at: t5 }).where('id', '=', unknown).where('workspace_id', '=', ws).execute();
+      const busy = await postingBusy(w);
+      expect(busy?.what).toBe('publishing');
+      expect(Math.abs((busy?.since.getTime() ?? 0) - t5.getTime())).toBeLessThan(1000);
+      // Its resend is a request on its way.
+      const part = await db.selectFrom('part').select('id').where('workspace_id', '=', ws).where('delivery_id', '=', waits).executeTakeFirstOrThrow();
+      const resend = await db
+        .insertInto('attempt')
+        .values({ workspace_id: ws, part_id: part.id, attempt_no: 2, idem_key: `cc:${part.id}`, deadline_at: new Date(Date.now() + 30_000), dispatched_at: new Date(Date.now() - 2 * MIN) })
+        .returning('id')
+        .executeTakeFirstOrThrow();
+      left.push(resend.id);
+      expect(await postingBusy(w)).not.toBeNull();
+      await stopPublishing([waits]);
+      expect(await postingBusy(w)).toMatchObject({ what: 'sending' });
+    } finally {
+      for (const a of left) await settle(a);
+      if (publishing.length) await stopPublishing(publishing);
+    }
+    expect(await postingBusy(w)).toBeNull();
+  });
+
   it('says since when by the oldest thing holding Chrome back: a delivery by its move into publishing (not its last write), a request by when it left', async () => {
     const db = tdb().dbs.owner;
     const w = tdb().dbs.worker;
@@ -521,7 +567,7 @@ describe('posting comes first (ADR 0013 §6)', () => {
       expect(Math.abs((busy?.since.getTime() ?? 0) - t50.getTime())).toBeLessThan(1000);
     } finally {
       for (const a of left) await settle(a);
-      await stopPublishing(publishing);
+      if (publishing.length) await stopPublishing(publishing);
     }
     expect(await postingBusy(w)).toBeNull();
   });
