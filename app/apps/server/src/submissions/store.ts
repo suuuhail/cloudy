@@ -21,7 +21,7 @@ import { acrossWorkspaces, type Queryable, type Trx } from '../db/index';
 import { isDuplicateKey } from '../db/errors';
 import type { ClipSubmissionRow, DB } from '../db/types';
 import { emitEvent } from '../events/index';
-import { CLAIM_MS, MAX_ATTEMPTS, alertDue, canMove, cleanMessage, deadlineFor, submitTarget, type SubmitTarget } from './rules';
+import { CLAIM_MS, MAX_ATTEMPTS, SENT_CHECK_MS, alertDue, canMove, cleanMessage, deadlineFor, submitTarget, type SubmitTarget } from './rules';
 
 // ================================================================================================
 // across workspaces (the submit job)
@@ -38,16 +38,82 @@ export async function workspacesToTend(db: Kysely<DB>): Promise<string[]> {
   return [...new Set([...campaigns, ...open].map((r) => r.workspace_id))].sort();
 }
 
-/** True while any post is being published or uploaded in any workspace: Chrome waits (ADR 0013 §6). */
-export async function postingBusy(db: Kysely<DB>): Promise<boolean> {
-  const publishing = await acrossWorkspaces({ reason: 'submissions: is a post being published in any workspace, so Chrome waits', tables: ['delivery'] }, () =>
-    db.selectFrom('delivery').select('id').where('state', '=', 'publishing').limit(1).executeTakeFirst(),
+/** What holds Chrome back: a delivery `publishing`, or a request being sent. */
+export interface PostingBusy {
+  what: 'publishing' | 'sending';
+  /** When the oldest of them began: a delivery's last move into `publishing`, a request's departure. */
+  since: Date;
+}
+
+/**
+ * Whether any post is being published or sent in any workspace: Chrome then waits (ADR 0013 §6,
+ * spec "A run" step 3). That is a delivery in `publishing`, or an attempt in flight: outcome
+ * `dispatching`, a request on its way, a send or an upload at commit time (engine.md §9; the
+ * sweeper turns stale ones into `unknown`). Uploads while a delivery is `preparing` have no attempt
+ * and were never counted.
+ *
+ * An `unknown` attempt is not in flight. Its request is over and it waits for a check, or for a
+ * person, and a cancelled delivery keeps its `unknown` attempt for ever. Counting it (as
+ * `open_part_id` does) stopped every submission from 2026-12-04, when a post cancelled during
+ * the proxy outage kept one.
+ *
+ * Only the kind and the oldest time leave here, never which post or whose: this scans every workspace.
+ */
+export async function postingBusy(db: Kysely<DB>): Promise<PostingBusy | null> {
+  // A delivery's updated_at moves with every engine write, so its last move into `publishing` says since when.
+  const publishing = await acrossWorkspaces({ reason: 'submissions: is a post being published in any workspace, so Chrome waits', tables: ['delivery', 'delivery_state_change'] }, () =>
+    db
+      .selectFrom('delivery as d')
+      .leftJoin('delivery_state_change as sc', (j) => j.onRef('sc.workspace_id', '=', 'd.workspace_id').onRef('sc.delivery_id', '=', 'd.id').on('sc.to_state', '=', 'publishing'))
+      .select(['d.id', 'd.updated_at'])
+      .select((eb) => eb.fn.max('sc.at').as('entered_at'))
+      .where('d.state', '=', 'publishing')
+      .groupBy(['d.id', 'd.updated_at'])
+      .execute(),
   );
-  if (publishing) return true;
-  const open = await acrossWorkspaces({ reason: 'submissions: is an attempt open (a post being sent or uploaded) in any workspace, so Chrome waits', tables: ['attempt'] }, () =>
-    db.selectFrom('attempt').select('id').where('open_part_id', 'is not', null).limit(1).executeTakeFirst(),
+  const sending = await acrossWorkspaces({ reason: 'submissions: is a request being sent (an attempt dispatching) in any workspace, so Chrome waits', tables: ['attempt'] }, () =>
+    db.selectFrom('attempt').select('dispatched_at').where('outcome', '=', 'dispatching').orderBy('dispatched_at').limit(1).executeTakeFirst(),
   );
-  return open !== undefined;
+  const found: PostingBusy[] = [
+    ...publishing.map((r) => ({ what: 'publishing' as const, since: r.entered_at ? new Date(r.entered_at) : r.updated_at })),
+    ...(sending ? [{ what: 'sending' as const, since: sending.dispatched_at }] : []),
+  ];
+  if (found.length === 0) return null;
+  return found.reduce((oldest, b) => (b.since.getTime() < oldest.since.getTime() ? b : oldest));
+}
+
+/**
+ * The notes a run leaves on due `waiting` submissions it did not try this minute, so one whose
+ * window closes meanwhile says why (its message, its missed message, its missed alert). Each names
+ * no post: what holds Chrome back may be another workspace's. The waiting state already says it
+ * will be tried again, so the notes do not.
+ */
+export const HELD_BACK_MESSAGE = 'Held back: a post was being uploaded or published, and posting comes first.';
+/** Chrome could not start, or could not open a page for this workspace. Why stays in the submit job's log (it may name the server's folders). */
+export const CHROME_TROUBLE_MESSAGE = "Cloudy's Chrome could not start or open a page on the server (the submit job's log says why).";
+/** The run stopped (its 4 minutes ran out, or a check stopped it) before it got to this one. */
+export const NOT_REACHED_MESSAGE = "Not tried: Cloudy's Chrome stopped or ran out of time before it got to this one.";
+const RUN_NOTES = [HELD_BACK_MESSAGE, CHROME_TROUBLE_MESSAGE, NOT_REACHED_MESSAGE];
+
+/**
+ * Leaves a run's note on a workspace's due `waiting` submissions. A newer note replaces an older
+ * one; a message a try left is never replaced: that one says more.
+ */
+export async function noteWaiting(trx: Trx, workspaceId: string, note: string, now: Date): Promise<number> {
+  const res = await trx
+    .updateTable('clip_submission')
+    .set({ message: note })
+    .where('workspace_id', '=', workspaceId)
+    .where('state', '=', 'waiting')
+    .where('next_try_at', '<=', now)
+    .where((eb) => eb.or([eb('message', 'is', null), eb.and([eb('message', 'in', RUN_NOTES), eb('message', '<>', note)])]))
+    .executeTakeFirst();
+  return Number(res.numUpdatedRows);
+}
+
+/** A missed one's message: the window closed, and the last thing a try or a run said about it. */
+export function missedMessage(previous: string | null): string {
+  return cleanMessage(`The submission window closed before it could go in.${previous ? ` Last: ${previous}` : ''}`);
 }
 
 // ================================================================================================
@@ -103,6 +169,8 @@ async function livePostsWithoutSubmission(trx: Queryable, workspaceId: string, c
     .where((eb) => eb.or([eb('cs.workspace_id', '=', workspaceId), eb('cs.workspace_id', 'is', null)]))
     .where('cs.id', 'is', null)
     .where('pt.kind', '=', 'root')
+    // A root part replaced by a new one ("It's not there, publish now" on a natively scheduled post) links the old post.
+    .where('pt.state', '<>', 'replaced')
     .where('d.state', '=', 'published')
     .where('d.verification', '=', 'verified')
     .where('pt.permalink', 'is not', null)
@@ -238,7 +306,8 @@ export async function tend(trx: Trx, workspaceId: string, now: Date): Promise<{ 
     .forUpdate()
     .execute();
   for (const row of late) {
-    const message = 'The submission window closed before it could go in.';
+    // The last thing a try or the run said stays, so a missed one says why it did not go in.
+    const message = missedMessage(row.message);
     await trx.updateTable('clip_submission').set({ state: 'missed', message, finished_at: now }).where('workspace_id', '=', workspaceId).where('id', '=', row.id).execute();
     await alert(trx, { ...row, message }, 'submission.missed');
     missed++;
@@ -312,6 +381,17 @@ export async function claimNext(trx: Trx, workspaceId: string, now: Date): Promi
   const attempts = row.attempts + 1;
   await trx.updateTable('clip_submission').set({ state: 'working', attempts, claimed_until: claimedUntil }).where('workspace_id', '=', workspaceId).where('id', '=', row.id).execute();
   return { ...row, state: 'working', attempts, claimed_until: claimedUntil };
+}
+
+function clockUtc(d: Date): string {
+  return `${d.toISOString().slice(11, 16)} UTC`;
+}
+
+/** Why a pressed submission waits for a person: it never showed on the Submissions page in time. */
+export function sentNeverSeenMessage(sentAt: Date, lastError?: string): string {
+  return cleanMessage(
+    `Cloudy pressed Submit clip at ${clockUtc(sentAt)}, but the post never showed on Content Rewards' Submissions page. Check it there; Cloudy does not press again.${lastError ? ` Last: ${lastError}` : ''}`,
+  );
 }
 
 /** Recorded before the window's send button is pressed (the publisher's rule: write first, then send). */
@@ -472,7 +552,7 @@ export async function submitByHand(trx: Trx, workspaceId: string, deliveryId: st
     .selectFrom('delivery as d')
     .innerJoin('piece as p', (j) => j.onRef('p.workspace_id', '=', 'd.workspace_id').onRef('p.id', '=', 'd.piece_id'))
     .innerJoin('channel as ch', (j) => j.onRef('ch.workspace_id', '=', 'd.workspace_id').onRef('ch.id', '=', 'd.channel_id'))
-    .leftJoin('part as pt', (j) => j.onRef('pt.workspace_id', '=', 'd.workspace_id').onRef('pt.delivery_id', '=', 'd.id').on('pt.kind', '=', 'root'))
+    .leftJoin('part as pt', (j) => j.onRef('pt.workspace_id', '=', 'd.workspace_id').onRef('pt.delivery_id', '=', 'd.id').on('pt.kind', '=', 'root').on('pt.state', '<>', 'replaced'))
     .select(['d.state', 'd.verification', 'd.published_at', 'p.campaign_id', 'ch.connector_id', 'pt.permalink'])
     .where('d.workspace_id', '=', workspaceId)
     .where('p.workspace_id', '=', workspaceId)
@@ -530,7 +610,7 @@ export async function retrySubmission(trx: Trx, workspaceId: string, id: string,
   if (row.deadline_at <= now) return { ok: false, refusal: { code: 'deadline_passed', message: 'Its submission window has closed.' } };
   await trx
     .updateTable('clip_submission')
-    .set({ state: 'waiting', attempts: 0, next_try_at: now, finished_at: null, claimed_until: null })
+    .set({ state: 'waiting', attempts: 0, message: null, next_try_at: now, finished_at: null, claimed_until: null })
     .where('workspace_id', '=', workspaceId)
     .where('id', '=', id)
     .execute();
@@ -568,9 +648,17 @@ export async function withSubmissions<T extends { id: string }>(trx: Queryable, 
  * checked, never pressed again; any other waits for another try (and for a person after the
  * fourth).
  */
-export async function endAfterError(trx: Trx, workspaceId: string, id: string, message: string, now: Date, retryAfterMs: number): Promise<ClipSubmissionRow> {
-  const row = await trx.selectFrom('clip_submission').select('state').where('workspace_id', '=', workspaceId).where('id', '=', id).executeTakeFirst();
+export async function endAfterError(trx: Trx, workspaceId: string, id: string, message: string, now: Date, retryAfterMs: number, screenshot?: string | null): Promise<ClipSubmissionRow> {
+  const row = await trx.selectFrom('clip_submission').select(['state', 'sent_at']).where('workspace_id', '=', workspaceId).where('id', '=', id).executeTakeFirst();
   const next = new Date(now.getTime() + retryAfterMs);
-  if (row?.state === 'sent') return endTry(trx, workspaceId, id, { state: 'sent', message, nextTryAt: next }, now);
-  return endTry(trx, workspaceId, id, { state: 'waiting', message, nextTryAt: next }, now);
+  // The picture always belongs to the message: none taken clears the last try's.
+  const shot = screenshot !== undefined ? { screenshot } : {};
+  if (row?.state === 'sent') {
+    // Its check keeps breaking off: once the check time is up, a person is asked (it is never pressed again).
+    if (row.sent_at && now.getTime() - row.sent_at.getTime() >= SENT_CHECK_MS) {
+      return endTry(trx, workspaceId, id, { state: 'needs_you', message: sentNeverSeenMessage(row.sent_at, message), ...shot }, now);
+    }
+    return endTry(trx, workspaceId, id, { state: 'sent', message, nextTryAt: next, ...shot }, now);
+  }
+  return endTry(trx, workspaceId, id, { state: 'waiting', message, nextTryAt: next, ...shot }, now);
 }

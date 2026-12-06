@@ -207,6 +207,25 @@ export async function submitWindow(page: Page): Promise<{ scope: Locator; isDial
   return { scope: page.locator('body'), isDialog: false };
 }
 
+/**
+ * Why a click failed, in one line: Playwright's first line, and the last line of its call log that
+ * says what stood in the way ("element is not enabled", "... intercepts pointer events"). Only the
+ * call log is read: a crash adds Chrome's own output after "Browser logs:", which may name the
+ * server's folders.
+ */
+export function clickWhy(err: unknown): string {
+  const lines = (err instanceof Error ? err.message : String(err)).split(/\r?\n/);
+  const first = (lines[0] ?? '').trim() || 'the click failed';
+  const from = lines.findIndex((l) => /^\s*Call log:/i.test(l));
+  const until = lines.findIndex((l) => /^\s*Browser logs:/i.test(l));
+  const log = from < 0 ? [] : lines.slice(from + 1, until > from ? until : undefined);
+  const why = log
+    .map((l) => l.replace(/^\s*-\s*/, '').trim())
+    .reverse()
+    .find((l) => /not enabled|disabled|intercepts pointer events|not visible|not stable|detached/i.test(l));
+  return (why ? `${first} ${why}` : first).replace(/\s+/g, ' ').slice(0, 300);
+}
+
 /** The words of the topmost window, for a message. */
 async function openWindowWords(page: Page): Promise<string> {
   const top = (await visible(dialogs(page))).pop();
@@ -239,7 +258,15 @@ export async function openSubmitWindow(page: Page): Promise<StepResult> {
   if (await submitWindowOpen(page)) return { ok: false, reason: 'a submit window is already open, so its own "Submit clip" button could be the one pressed; not pressing anything' };
   const opener = await pageSubmitControl(page);
   if (!opener.ok) return opener;
-  await opener.control.click({ timeout: 10_000 });
+  // This button only opens the window, so a click that fails is a page Cloudy does not
+  // recognise (tried again, with a screenshot), never a try that broke off.
+  try {
+    await opener.control.click({ timeout: 10_000 });
+  } catch (err) {
+    // Chrome or the page died: a try that broke off, not a page Cloudy does not recognise.
+    if (page.isClosed()) throw err;
+    return { ok: false, reason: `the campaign page's "Submit clip" button could not be pressed (${clickWhy(err)})` };
+  }
   if (!(await waitForLinkField(page, 15_000))) {
     const said = await openWindowWords(page);
     return {
@@ -563,8 +590,9 @@ export async function siteSubmissionIdFor(page: Page, postId: string): Promise<s
   const card = link.locator('xpath=ancestor::*[.//button[normalize-space()="View details"]][1]');
   const details = card.getByRole('button', { name: WORDS.viewDetails }).first();
   if ((await details.count()) === 0) return null;
-  await details.click({ timeout: 10_000 });
   try {
+    // The id is a nice-to-have: a post on the Submissions page is in, whether or not its details open.
+    await details.click({ timeout: 10_000 });
     const sheet = page.getByRole('dialog', { name: WORDS.payoutDetails }).first();
     await sheet.waitFor({ state: 'visible', timeout: 10_000 });
     const outline = await sheet.ariaSnapshot({ timeout: 10_000 });

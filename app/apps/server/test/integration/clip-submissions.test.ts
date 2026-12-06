@@ -6,14 +6,15 @@
  * - which live posts become submissions, one per post ever, and the missed ones;
  * - the states: claims, the sent mark, the attempt limit, the 15-minute alert, Try again;
  * - the Content Rewards session: kept sealed, never answered back, removed;
- * - each delivery carries its submission, with Content Rewards' own id.
+ * - each delivery carries its submission, with Content Rewards' own id;
+ * - posting comes first: what holds Chrome back (never an unknown attempt), and a missed one says why.
  */
 import { randomUUID } from 'node:crypto';
 import { emptyCampaignDetails, type CampaignDetailResponse, type CampaignDetails, type CreateApiKeyResponse, type DeliveryState, type ListClipSubmissionsResponse, type ListDeliveriesResponse } from '@cloudclipp/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { withWorkspaceOn } from '../../src/db/index';
 import { openSession } from '../../src/submissions/session';
-import { claimNext, endTry, makeSubmissions, markSent, tend } from '../../src/submissions/store';
+import { CHROME_TROUBLE_MESSAGE, HELD_BACK_MESSAGE, claimNext, endAfterError, endTry, makeSubmissions, markSent, noteWaiting, postingBusy, tend } from '../../src/submissions/store';
 import { useTestDatabase } from '../helpers/db';
 import { createTestApp, jsonInit, signUp, type TestApp } from '../helpers/fixtures';
 import { makeInvite, meOf, problemCode } from '../helpers/users';
@@ -432,5 +433,208 @@ describe('deliveries carry their submission', () => {
     expect(piece.deliveries.find((x) => x.id === d)?.submission).toMatchObject({ state: 'done', siteSubmissionId: 'bd5d069d-538d-4fc8-836f-2f778153ee93' });
     const other = list.items.find((x) => x.id !== d && !x.submission);
     if (other) expect(other.submission ?? null).toBeNull();
+  });
+});
+
+describe('posting comes first (ADR 0013 §6)', () => {
+  /** An attempt on a delivery's root part: on its way (dispatching), or sent with no answer (unknown). */
+  async function attemptOn(deliveryId: string, outcome: 'dispatching' | 'unknown', dispatchedAt?: Date): Promise<string> {
+    const db = tdb().dbs.owner;
+    const part = await db.selectFrom('part').select('id').where('workspace_id', '=', ws).where('delivery_id', '=', deliveryId).executeTakeFirstOrThrow();
+    const a = await db
+      .insertInto('attempt')
+      .values({ workspace_id: ws, part_id: part.id, attempt_no: 1, idem_key: `cc:${part.id}`, deadline_at: new Date(Date.now() + 30_000), ...(dispatchedAt ? { dispatched_at: dispatchedAt } : {}) })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    if (outcome === 'unknown') await settle(a.id);
+    return a.id;
+  }
+  /** Attempts are never deleted: a dispatching one is moved on, so later tests see nothing on its way. */
+  const settle = (attemptId: string) => tdb().dbs.owner.updateTable('attempt').set({ outcome: 'unknown', error_kind: 'outcome_unknown' }).where('id', '=', attemptId).where('outcome', '=', 'dispatching').execute();
+  const stopPublishing = (deliveryIds: string[]) => tdb().dbs.owner.updateTable('delivery').set({ state: 'cancelled' }).where('id', 'in', deliveryIds).where('state', '=', 'publishing').execute();
+
+  it('an unknown attempt never holds Chrome back, not even on a cancelled post (2026-12-04); a request on its way and a delivery publishing do', async () => {
+    const w = tdb().dbs.worker;
+    const left: string[] = [];
+    const publishing: string[] = [];
+    try {
+      expect(await postingBusy(w)).toBeNull();
+      // The post of 2026-12-04: its publish request got no answer during the proxy outage, it went to
+      // needs_review, and the user cancelled it. Its attempt stays unknown for ever.
+      const cancelled = await post(null, ig, { state: 'cancelled', verified: false, link: null });
+      await attemptOn(cancelled, 'unknown');
+      expect(await postingBusy(w)).toBeNull();
+      // A request on its way (a send, or an upload at commit time).
+      const sending = await post(null, ig, { state: 'ready', verified: false, link: null });
+      const a = await attemptOn(sending, 'dispatching');
+      left.push(a);
+      expect(await postingBusy(w)).toMatchObject({ what: 'sending' });
+      await settle(a);
+      await tdb().dbs.owner.updateTable('delivery').set({ state: 'needs_review' }).where('id', '=', sending).execute();
+      expect(await postingBusy(w)).toBeNull();
+      // A delivery publishing.
+      const p = await post(null, ig, { state: 'publishing', verified: false, link: null });
+      publishing.push(p);
+      expect(await postingBusy(w)).toMatchObject({ what: 'publishing' });
+      await stopPublishing([p]);
+      expect(await postingBusy(w)).toBeNull();
+    } finally {
+      for (const a of left) await settle(a);
+      if (publishing.length) await stopPublishing(publishing);
+    }
+  });
+
+  it('says since when by the oldest thing holding Chrome back: a delivery by its move into publishing (not its last write), a request by when it left', async () => {
+    const db = tdb().dbs.owner;
+    const w = tdb().dbs.worker;
+    const publishing: string[] = [];
+    const left: string[] = [];
+    try {
+      const recent = await post(null, ig, { state: 'publishing', verified: false, link: null });
+      const older = await post(null, ig, { state: 'publishing', verified: false, link: null });
+      publishing.push(recent, older);
+      const t40 = new Date(Date.now() - 40 * MIN);
+      const t20 = new Date(Date.now() - 20 * MIN);
+      await db.insertInto('delivery_state_change').values({ workspace_id: ws, delivery_id: older, from_state: 'ready', to_state: 'publishing', reason: 'Publishing.', actor: 'engine', at: t40 }).execute();
+      await db.insertInto('delivery_state_change').values({ workspace_id: ws, delivery_id: recent, from_state: 'ready', to_state: 'publishing', reason: 'Publishing.', actor: 'engine', at: t20 }).execute();
+      // Engine writes while publishing move updated_at, not the time it went publishing.
+      await db.updateTable('delivery').set({ state_reason: 'Checking whether it went through.' }).where('id', 'in', publishing).execute();
+      let busy = await postingBusy(w);
+      expect(busy?.what).toBe('publishing');
+      expect(Math.abs((busy?.since.getTime() ?? 0) - t40.getTime())).toBeLessThan(1000);
+      // A request that left earlier still is the oldest.
+      const sending = await post(null, ig, { state: 'ready', verified: false, link: null });
+      const t60 = new Date(Date.now() - 60 * MIN);
+      left.push(await attemptOn(sending, 'dispatching', t60));
+      busy = await postingBusy(w);
+      expect(busy?.what).toBe('sending');
+      expect(Math.abs((busy?.since.getTime() ?? 0) - t60.getTime())).toBeLessThan(1000);
+      for (const a of left) await settle(a);
+      // A delivery with no history of its move falls back to its own last write.
+      await stopPublishing(publishing);
+      const bare = await post(null, ig, { state: 'publishing', verified: false, link: null });
+      publishing.push(bare);
+      const t50 = new Date(Date.now() - 50 * MIN);
+      await db.updateTable('delivery').set({ updated_at: t50 }).where('id', '=', bare).execute();
+      busy = await postingBusy(w);
+      expect(busy?.what).toBe('publishing');
+      expect(Math.abs((busy?.since.getTime() ?? 0) - t50.getTime())).toBeLessThan(1000);
+    } finally {
+      for (const a of left) await settle(a);
+      await stopPublishing(publishing);
+    }
+    expect(await postingBusy(w)).toBeNull();
+  });
+
+  it('notes go on due waiting submissions only; a newer note replaces an older one, never a message a try left; a missed one keeps the last', async () => {
+    const id = await campaign('Held Back Campaign');
+    await switchOn(id);
+    await tdb().dbs.owner.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 60 * MIN) }).where('id', '=', id).execute();
+    const held = await post(id, ig, { liveAt: new Date(Date.now() - 5 * MIN) });
+    const tried = await post(id, ig, { liveAt: new Date(Date.now() - 5 * MIN) });
+    const later = await post(id, ig, { liveAt: new Date(Date.now() - 5 * MIN) });
+    const pressed = await post(id, ig, { liveAt: new Date(Date.now() - 5 * MIN) });
+    await make();
+    const db = tdb().dbs.owner;
+    const siteSaid = 'The campaign page did not look as expected: no window.';
+    await db.updateTable('clip_submission').set({ message: siteSaid }).where('delivery_id', '=', tried).execute();
+    await db.updateTable('clip_submission').set({ next_try_at: new Date(Date.now() + 2 * MIN) }).where('delivery_id', '=', later).execute();
+    await db.updateTable('clip_submission').set({ state: 'sent', sent_at: new Date(), message: null }).where('delivery_id', '=', pressed).execute();
+    const w = tdb().dbs.worker;
+    await withWorkspaceOn(w, ws, (trx) => noteWaiting(trx, ws, HELD_BACK_MESSAGE, new Date()));
+    expect((await submissionOf(held))?.message).toBe(HELD_BACK_MESSAGE);
+    expect((await submissionOf(tried))?.message).toBe(siteSaid);
+    expect((await submissionOf(later))?.message).toBeNull();
+    expect((await submissionOf(pressed))?.message).toBeNull();
+    // Then Chrome would not start: the newer note replaces the older one.
+    await withWorkspaceOn(w, ws, (trx) => noteWaiting(trx, ws, CHROME_TROUBLE_MESSAGE, new Date()));
+    expect((await submissionOf(held))?.message).toBe(CHROME_TROUBLE_MESSAGE);
+    expect((await submissionOf(tried))?.message).toBe(siteSaid);
+    await withWorkspaceOn(w, ws, (trx) => tend(trx, ws, new Date(Date.now() + 30 * MIN)));
+    expect(await submissionOf(held)).toMatchObject({ state: 'missed', attempts: 0, message: `The submission window closed before it could go in. Last: ${CHROME_TROUBLE_MESSAGE}` });
+    expect((await submissionOf(tried))?.message).toBe(`The submission window closed before it could go in. Last: ${siteSaid}`);
+    expect((await submissionOf(pressed))?.state).toBe('sent');
+    const alerts = await eventsOf('submission.missed', held);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.payload).toMatchObject({ reason: expect.stringContaining("Cloudy's Chrome could not start") });
+    // A sent one is checked until a person is asked; it never goes missed.
+    await db.updateTable('clip_submission').set({ state: 'done' }).where('delivery_id', '=', pressed).execute();
+  });
+
+  it('a missed one keeps a long last message within the column, cut with an ellipsis', async () => {
+    const id = await campaign('Long Message Campaign');
+    await switchOn(id);
+    await tdb().dbs.owner.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 60 * MIN) }).where('id', '=', id).execute();
+    const d = await post(id, ig, { liveAt: new Date(Date.now() - 5 * MIN) });
+    await make();
+    await tdb().dbs.owner.updateTable('clip_submission').set({ message: 'x'.repeat(1000) }).where('delivery_id', '=', d).execute();
+    await withWorkspaceOn(tdb().dbs.worker, ws, (trx) => tend(trx, ws, new Date(Date.now() + 30 * MIN)));
+    const row = await submissionOf(d);
+    expect(row?.state).toBe('missed');
+    expect(row?.message).toHaveLength(1000);
+    expect(row?.message?.startsWith('The submission window closed before it could go in. Last: xxx')).toBe(true);
+    expect(row?.message?.endsWith('…')).toBe(true);
+    expect((await eventsOf('submission.missed', d))[0]?.payload).toMatchObject({ reason: row?.message });
+  });
+
+  it('a pressed one whose check keeps breaking off is never pressed again: past its check time a person is asked', async () => {
+    const id = await campaign('Sent Breaks Campaign');
+    await switchOn(id);
+    await tdb().dbs.owner.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 60 * MIN) }).where('id', '=', id).execute();
+    const d = await post(id, ig, { liveAt: new Date(Date.now() - 2 * MIN) });
+    await make();
+    const sentAt = new Date();
+    await tdb().dbs.owner.updateTable('clip_submission').set({ state: 'sent', sent_at: sentAt }).where('delivery_id', '=', d).execute();
+    const sid = (await submissionOf(d))?.id ?? '';
+    const w = tdb().dbs.worker;
+    await withWorkspaceOn(w, ws, (trx) => endAfterError(trx, ws, sid, 'This try broke off: net::ERR_FAILED', new Date(sentAt.getTime() + 3 * MIN), 2 * MIN, 'shot-1.png'));
+    expect(await submissionOf(d)).toMatchObject({ state: 'sent', screenshot: 'shot-1.png' });
+    await withWorkspaceOn(w, ws, (trx) => endAfterError(trx, ws, sid, 'This try broke off: net::ERR_FAILED', new Date(sentAt.getTime() + 11 * MIN), 2 * MIN, null));
+    const row = await submissionOf(d);
+    expect(row).toMatchObject({ state: 'needs_you', screenshot: null });
+    expect(row?.message).toMatch(/does not press again\. Last: This try broke off: net::ERR_FAILED$/);
+    expect(await eventsOf('submission.needs_you', d)).toHaveLength(1);
+  });
+
+  it('Try again starts with no old message, so a note can say why it waits', async () => {
+    const id = await campaign('Retry Note Campaign');
+    const d = await post(id, ig);
+    const made = await send(owner, 'POST', '/api/clip-submissions', { deliveryId: d });
+    const sid = ((await made.json()) as { submission: { id: string } }).submission.id;
+    await tdb().dbs.owner.updateTable('clip_submission').set({ state: 'needs_you', attempts: 4, message: 'Tried 4 times without success. Last: no window.' }).where('id', '=', sid).execute();
+    expect((await send(owner, 'POST', `/api/clip-submissions/${sid}/retry`)).status).toBe(200);
+    expect(await submissionOf(d)).toMatchObject({ state: 'waiting', attempts: 0, message: null });
+  });
+});
+
+describe('which link is submitted', () => {
+  it("a root part replaced by a new post is history: its link is never submitted (\"It's not there, publish now\")", async () => {
+    const id = await campaign('Replaced Part Campaign', details({ platforms: { instagram: 'manual', youtube: 'cloudy' }, channelIds: [yt] }));
+    await switchOn(id);
+    await tdb().dbs.owner.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 60 * MIN) }).where('id', '=', id).execute();
+    const db = tdb().dbs.owner;
+    const d = await post(id, yt, { link: 'https://youtu.be/OldPrivate1' });
+    await db.updateTable('part').set({ state: 'replaced' }).where('workspace_id', '=', ws).where('delivery_id', '=', d).execute();
+    // The new post has no link yet: nothing is submitted (the replaced part's link is never taken instead).
+    await db.insertInto('part').values({ workspace_id: ws, delivery_id: d, seq: 2, kind: 'root', state: 'live', permalink: null }).execute();
+    expect(await make()).toBe(0);
+    expect(await submissionOf(d)).toBeUndefined();
+    const refused = await send(owner, 'POST', '/api/clip-submissions', { deliveryId: d });
+    expect(refused.status).toBe(422);
+    expect(((await refused.json()) as { detail?: string }).detail).toBe('This post has no link yet.');
+    await db.updateTable('part').set({ permalink: 'https://youtu.be/NewPublic01' }).where('workspace_id', '=', ws).where('delivery_id', '=', d).where('seq', '=', 2).execute();
+    await make();
+    expect(await submissionOf(d)).toMatchObject({ post_url: 'https://youtu.be/NewPublic01', state: 'waiting' });
+  });
+
+  it('Submit now takes the new post\'s link too, never the replaced one', async () => {
+    const id = await campaign('Replaced By Hand Campaign', details({ platforms: { instagram: 'manual', youtube: 'cloudy' }, channelIds: [yt] }));
+    const db = tdb().dbs.owner;
+    const d = await post(id, yt, { link: 'https://youtu.be/OldPrivate2' });
+    await db.updateTable('part').set({ state: 'replaced' }).where('workspace_id', '=', ws).where('delivery_id', '=', d).execute();
+    await db.insertInto('part').values({ workspace_id: ws, delivery_id: d, seq: 2, kind: 'root', state: 'live', permalink: 'https://youtu.be/NewPublic02' }).execute();
+    const made = await send(owner, 'POST', '/api/clip-submissions', { deliveryId: d });
+    expect(made.status, await made.clone().text()).toBe(201);
+    expect(await submissionOf(d)).toMatchObject({ post_url: 'https://youtu.be/NewPublic02' });
   });
 });
