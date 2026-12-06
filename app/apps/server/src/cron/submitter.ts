@@ -93,7 +93,7 @@ async function main(): Promise<void> {
       { signal: stop.signal },
     );
     if (!result.ran) log.info('an earlier run is still working; nothing to do');
-    else if (result.summary.chrome || result.summary.made > 0 || result.summary.missed > 0 || result.summary.alerted > 0) log.info({ ...result.summary, lockLost: result.lockLost }, 'submit run finished');
+    else if (result.lockLost || result.summary.chrome || result.summary.waited || result.summary.made > 0 || result.summary.missed > 0 || result.summary.alerted > 0) log.info({ ...result.summary, lockLost: result.lockLost }, 'submit run finished');
   } catch (err) {
     exitCode = 1;
     if (err instanceof PendingMigrationsError) log.fatal(err.message);

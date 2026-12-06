@@ -6,7 +6,8 @@
  * 2. Bookkeeping, without Chrome: makes the submissions of newly live posts, marks the missed ones,
  *    writes the 15-minute alerts and the "sign-in ends soon" reminders.
  * 3. Stops there when nothing is due, or while any post is being published or uploaded (posting
- *    comes first; the next minute tries again).
+ *    comes first; the next minute tries again). The due submissions then carry a note that says so,
+ *    which a missed one keeps; so do they when Chrome cannot start or open a page.
  * 4. Starts one Chrome, and per workspace opens its saved session and tries its due submissions,
  *    earliest deadline first, one at a time, for at most 4 minutes in all. Saves the session the
  *    site renewed. Closes Chrome, and stops it by force if it hangs.
@@ -28,6 +29,7 @@ import type { Vault } from '../vault/index';
 import { pressSend } from './content-rewards/send';
 import { reasonKind, siteCampaignNameFromTitle, soundsLikeRefusal } from './content-rewards/site';
 import {
+  clickWhy,
   closeBrowser,
   closeSubmitWindow,
   findPostOnSubmissions,
@@ -47,7 +49,26 @@ import {
 } from './content-rewards/steps';
 import { RETRY_AFTER_MS, RUN_BUDGET_MS, SCREENSHOT_KEEP_MS, SEND_WAIT_MS, SENT_CHECK_MS, postIdOf } from './rules';
 import { markSignedOut, openSession, remindSessionsEnding, storeRenewedSession, type OpenedSession } from './session';
-import { claimNext, endAfterError, endTry, hasDue, holdAllForPerson, makeSubmissions, markSent, postingBusy, tend, workspacesToTend, type TryEnd } from './store';
+import {
+  CHROME_TROUBLE_MESSAGE,
+  HELD_BACK_MESSAGE,
+  NOT_REACHED_MESSAGE,
+  claimNext,
+  endAfterError,
+  endTry,
+  hasDue,
+  holdAllForPerson,
+  makeSubmissions,
+  markSent,
+  missedMessage,
+  noteWaiting,
+  postingBusy,
+  sentNeverSeenMessage,
+  tend,
+  workspacesToTend,
+  type PostingBusy,
+  type TryEnd,
+} from './store';
 
 export interface SubmitterDeps {
   dbs: Databases;
@@ -89,6 +110,9 @@ export interface SubmitterSummary {
   failed: number;
   /** A post was being published: Chrome was not started. */
   waited: boolean;
+  /** What Chrome waited for, and since when (ISO time), when it waited. */
+  waitedFor: PostingBusy['what'] | null;
+  waitedSince: string | null;
   /** Chrome was started. */
   chrome: boolean;
   /** Why the run stopped early (a bot check), if it did. */
@@ -111,6 +135,9 @@ export async function runSubmitter(deps: SubmitterDeps, opts: SubmitterOptions =
   return { ran: true, lockLost: held.lost, summary: held.value };
 }
 
+/** Posting that looks busy for longer than this is said in the cron log. */
+const BUSY_WARN_MS = 30 * 60_000;
+
 function message(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).split('\n')[0] ?? '';
 }
@@ -120,7 +147,7 @@ async function runLocked(deps: SubmitterDeps, opts: SubmitterOptions, signal: Ab
   const db = deps.dbs.worker;
   const started = Date.now();
   const budget = opts.budgetMs ?? RUN_BUDGET_MS;
-  const sum: SubmitterSummary = { made: 0, missed: 0, alerted: 0, reminded: 0, tried: 0, done: 0, sent: 0, rehearsed: 0, needsYou: 0, failed: 0, waited: false, chrome: false, stopped: null };
+  const sum: SubmitterSummary = { made: 0, missed: 0, alerted: 0, reminded: 0, tried: 0, done: 0, sent: 0, rehearsed: 0, needsYou: 0, failed: 0, waited: false, waitedFor: null, waitedSince: null, chrome: false, stopped: null };
   removeOldScreenshots(deps.dataDir, now());
 
   const due: string[] = [];
@@ -135,22 +162,45 @@ async function runLocked(deps: SubmitterDeps, opts: SubmitterOptions, signal: Ab
   }
   sum.reminded = await remindSessionsEnding(db, now());
   if (due.length === 0 || signal.aborted) return sum;
-  if (await postingBusy(db)) {
+  const busy = await postingBusy(db);
+  if (busy) {
     sum.waited = true;
+    sum.waitedFor = busy.what;
+    sum.waitedSince = busy.since.toISOString();
+    for (const ws of due) await withWorkspaceOn(db, ws, (trx) => noteWaiting(trx, ws, HELD_BACK_MESSAGE, now()));
+    // Posting is never this slow: a delivery or a request stuck this long is the engine's to sort
+    // out, and it holds every submission back meanwhile. Said in the cron log, once an hour.
+    const over = now().getTime() - busy.since.getTime() - BUSY_WARN_MS;
+    if (over > 0 && over % (60 * 60_000) < 60_000) {
+      deps.log.warn({ waited_for: busy.what, since: sum.waitedSince }, 'posting has held Chrome back for over 30 minutes; submissions wait meanwhile');
+    }
     return sum;
   }
 
   sum.chrome = true;
-  const browser = await deps.launch();
+  let browser: Browser;
+  try {
+    browser = await deps.launch();
+  } catch (err) {
+    // Said on the due submissions too, so they do not go missed without a word; the reason (which may
+    // name the server's folders) stays in the log. The run still fails, as before.
+    for (const ws of due) await withWorkspaceOn(db, ws, (trx) => noteWaiting(trx, ws, CHROME_TROUBLE_MESSAGE, now())).catch(() => undefined);
+    deps.afterClose?.();
+    throw err;
+  }
+  const reached = new Set<string>();
   try {
     for (const ws of due) {
       if (signal.aborted || Date.now() - started > budget) break;
+      reached.add(ws);
       const stop = await runWorkspace(deps, opts, browser, ws, sum, () => signal.aborted || Date.now() - started > budget, now);
       if (stop) {
         sum.stopped = stop;
         break;
       }
     }
+    // The workspaces this run never got to say so (the others' are noted where their tries stopped).
+    for (const ws of due) if (!reached.has(ws)) await withWorkspaceOn(db, ws, (trx) => noteWaiting(trx, ws, NOT_REACHED_MESSAGE, now()));
   } finally {
     await closeBrowser(browser, 5_000);
     deps.afterClose?.();
@@ -199,14 +249,37 @@ async function runWorkspace(
     return null;
   }
 
-  const context = await browser.newContext({ storageState: session.state, viewport: { width: 1440, height: 900 } });
-  let signedOut = false;
+  // A page Chrome cannot open stops this workspace for this minute, not the others.
+  const trouble = async (err: unknown): Promise<null> => {
+    deps.log.error({ err: message(err), workspace_id: ws }, "Chrome could not open a page for this workspace's submissions");
+    await withWorkspaceOn(db, ws, (trx) => noteWaiting(trx, ws, CHROME_TROUBLE_MESSAGE, now())).catch(() => undefined);
+    return null;
+  };
+  const notReached = () => withWorkspaceOn(db, ws, (trx) => noteWaiting(trx, ws, NOT_REACHED_MESSAGE, now())).catch(() => undefined);
+  let context: BrowserContext;
   try {
-    await deps.prepareContext?.(context);
-    await skipHeavyContent(context);
-    const page = await context.newPage();
+    context = await browser.newContext({ storageState: session.state, viewport: { width: 1440, height: 900 } });
+  } catch (err) {
+    return trouble(err);
+  }
+  let signedOut = false;
+  // The session is saved back only once a page opened: a context that never reached the site renewed nothing.
+  let reached = false;
+  try {
+    let page: Page;
+    try {
+      await deps.prepareContext?.(context);
+      await skipHeavyContent(context);
+      page = await context.newPage();
+    } catch (err) {
+      return await trouble(err);
+    }
+    reached = true;
     for (;;) {
-      if (outOfTime()) break;
+      if (outOfTime()) {
+        await notReached();
+        break;
+      }
       const sub = await withWorkspaceOn(db, ws, (trx) => claimNext(trx, ws, now()));
       if (!sub) break;
       sum.tried++;
@@ -214,8 +287,11 @@ async function runWorkspace(
       try {
         outcome = await tryOne(deps, opts, page, ws, sub, now);
       } catch (err) {
-        deps.log.warn({ err: message(err), submission_id: sub.id }, 'a submission try broke off');
-        const row = await withWorkspaceOn(db, ws, (trx) => endAfterError(trx, ws, sub.id, `This try broke off: ${message(err)}`, now(), RETRY_AFTER_MS));
+        // The log gets Playwright's first line and what stood in the way (not its whole call log, which
+        // repeats the user's links and page); the submission keeps the first line and what the page showed.
+        deps.log.warn({ err: clickWhy(err), submission_id: sub.id }, 'a submission try broke off');
+        const shot = await screenshot(page, deps.dataDir, sub.id);
+        const row = await withWorkspaceOn(db, ws, (trx) => endAfterError(trx, ws, sub.id, `This try broke off: ${message(err)}`, now(), RETRY_AFTER_MS, shot));
         count(sum, row);
         continue;
       }
@@ -237,6 +313,7 @@ async function runWorkspace(
             : endTry(trx, ws, sub.id, { state: 'needs_you', message: outcome.message, screenshot: shot }, now()),
         );
         sum.needsYou++;
+        await notReached();
         return outcome.message;
       }
       const end = outcome.end;
@@ -245,7 +322,7 @@ async function runWorkspace(
       count(sum, row);
     }
   } finally {
-    if (!signedOut) {
+    if (!signedOut && reached) {
       try {
         const state = sessionStateSchema.parse(await context.storageState());
         await withWorkspaceOn(db, ws, (trx) => storeRenewedSession(trx, deps.vault, ws, state, now()));
@@ -264,10 +341,6 @@ const BOT_CHECK = 'Content Rewards showed a check that you are human. Cloudy nev
 
 function ended(end: TryEnd, shot = false): TryOutcome {
   return { kind: 'end', end, shot };
-}
-
-function clock(d: Date): string {
-  return `${d.toISOString().slice(11, 16)} UTC`;
 }
 
 /**
@@ -307,13 +380,10 @@ async function tryOne(deps: SubmitterDeps, opts: SubmitterOptions, page: Page, w
   if (sub.state === 'sent') {
     const sentAt = sub.sent_at ?? now();
     if (now().getTime() - sentAt.getTime() < SENT_CHECK_MS) return ended({ state: 'sent', nextTryAt: new Date(now().getTime() + 60_000) });
-    return ended(
-      { state: 'needs_you', message: `Cloudy pressed Submit clip at ${clock(sentAt)}, but the post never showed on Content Rewards' Submissions page. Check it there; Cloudy does not press again.` },
-      true,
-    );
+    return ended({ state: 'needs_you', message: sentNeverSeenMessage(sentAt) }, true);
   }
 
-  if (now() >= sub.deadline_at) return ended({ state: 'missed', message: 'The submission window closed before it could go in.' });
+  if (now() >= sub.deadline_at) return ended({ state: 'missed', message: missedMessage(sub.message) });
 
   // 2. The campaign page.
   const look = await openPage(page, sub.campaign_url);

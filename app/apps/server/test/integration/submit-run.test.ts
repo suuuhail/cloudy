@@ -6,7 +6,8 @@
  * - a fresh post is sent exactly once, seen on Submissions, and keeps the site's submission id;
  * - a post already on Submissions is done without sending; the site's reasons fail or miss;
  * - a dry run never sends; a sent post that never shows is checked, never pressed again;
- * - a signed-out session stops the workspace and says so; Chrome waits while a post is publishing.
+ * - a signed-out session stops the workspace and says so; Chrome waits while a post is publishing
+ *   or a request is on its way, never for an unknown attempt (the cancelled post of 2026-12-04).
  *
  * Skipped where no Chrome is installed (set BROWSER_EXECUTABLE_PATH to use another browser).
  */
@@ -18,10 +19,11 @@ import { emptyCampaignDetails, type CampaignDetails } from '@cloudclipp/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { launchInstalledChrome, type BrowserContext } from '../../src/submissions/content-rewards/steps';
 import { runSubmitter, type SubmitterResult } from '../../src/submissions/run';
+import { CHROME_TROUBLE_MESSAGE, HELD_BACK_MESSAGE, NOT_REACHED_MESSAGE } from '../../src/submissions/store';
 import { STANDIN_CAMPAIGN_ID, STANDIN_CHROME_PATHS, StandinSite } from '../helpers/content-rewards-standin';
 import { useTestDatabase } from '../helpers/db';
 import { createTestApp, jsonInit, signUp, silentLogger, type TestApp } from '../helpers/fixtures';
-import { meOf } from '../helpers/users';
+import { makeInvite, meOf } from '../helpers/users';
 
 const CHROME = process.env.BROWSER_EXECUTABLE_PATH ?? STANDIN_CHROME_PATHS.find((p) => existsSync(p));
 const CR = `https://contentrewards.com/c/campaigns/${STANDIN_CAMPAIGN_ID}`;
@@ -210,10 +212,53 @@ describe.skipIf(!CHROME)('the submit job on a local stand-in of Content Rewards'
     const id = await campaign('Busy Campaign');
     await post(id, 'https://www.instagram.com/reel/FRESH00004/');
     const busy = await post(id, 'https://www.instagram.com/reel/FRESH00005/', { state: 'publishing' });
+    try {
+      const site = new StandinSite();
+      expect(await run(site)).toMatchObject({ ran: true, summary: { waited: true, waitedFor: 'publishing', chrome: false } });
+      expect(site.sends).toEqual([]);
+    } finally {
+      // Left publishing, it would hold Chrome back in every later test.
+      await tdb().dbs.owner.updateTable('delivery').set({ state: 'cancelled' }).where('id', '=', busy).execute();
+    }
+  });
+
+  it('an unknown attempt never holds Chrome back, not even on a post cancelled after it (2026-12-04); a request on its way does, and says so', { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    const db = tdb().dbs.owner;
+    const id = await campaign('Outage Campaign');
+    const attemptOn = async (deliveryId: string): Promise<string> => {
+      const part = await db.selectFrom('part').select('id').where('workspace_id', '=', ws).where('delivery_id', '=', deliveryId).executeTakeFirstOrThrow();
+      const a = await db.insertInto('attempt').values({ workspace_id: ws, part_id: part.id, attempt_no: 1, idem_key: `cc:${part.id}`, deadline_at: new Date(Date.now() + 30_000) }).returning('id').executeTakeFirstOrThrow();
+      return a.id;
+    };
+    // The post of 2026-12-04: its publish request got no answer during the proxy outage (unknown),
+    // it went to needs_review, and the user cancelled it. Its attempt stays unknown for ever.
+    const outage = await post(id, 'https://www.instagram.com/reel/OUTAGE0001/', { state: 'publishing' });
+    const lost = await attemptOn(outage);
+    await db.updateTable('attempt').set({ outcome: 'unknown', error_kind: 'outcome_unknown' }).where('id', '=', lost).execute();
+    await db.updateTable('delivery').set({ state: 'cancelled' }).where('id', '=', outage).execute();
+    // Another post's request on its way (an upload or a send) does hold Chrome back.
+    const other = await post(id, 'https://www.instagram.com/reel/OUTAGE0002/', { state: 'publishing' });
+    await db.updateTable('delivery').set({ state: 'ready' }).where('id', '=', other).execute();
+    const onItsWay = await attemptOn(other);
+    // Its request comes back without an answer: unknown, so nothing is on its way any more. Attempts
+    // are never deleted, so this also runs if an assertion fails (else every later test would wait).
+    const settle = async () => {
+      await db.updateTable('attempt').set({ outcome: 'unknown', error_kind: 'outcome_unknown' }).where('id', '=', onItsWay).where('outcome', '=', 'dispatching').execute();
+      await db.updateTable('delivery').set({ state: 'cancelled' }).where('id', '=', other).execute();
+    };
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00010/');
     const site = new StandinSite();
-    expect(await run(site)).toMatchObject({ ran: true, summary: { waited: true, chrome: false } });
-    expect(site.sends).toEqual([]);
-    await tdb().dbs.owner.updateTable('delivery').set({ state: 'cancelled' }).where('id', '=', busy).execute();
+    try {
+      expect(await run(site)).toMatchObject({ ran: true, summary: { waited: true, waitedFor: 'sending', chrome: false } });
+      expect(site.sends).toEqual([]);
+      expect(await submissionOf(d)).toMatchObject({ state: 'waiting', attempts: 0, message: HELD_BACK_MESSAGE });
+    } finally {
+      await settle();
+    }
+    expect(await run(site)).toMatchObject({ ran: true, summary: { waited: false, chrome: true, done: 1 } });
+    expect(site.sends).toHaveLength(1);
+    expect(await submissionOf(d)).toMatchObject({ state: 'done', message: null });
   });
 
   it('a signed-out session stops the workspace, says so once, and holds its submissions for a person', { timeout: 300_000 }, async () => {
@@ -301,5 +346,150 @@ describe.skipIf(!CHROME)('the submit job on a local stand-in of Content Rewards'
     await run(site);
     expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH00014/']);
     expect(await submissionOf(d)).toMatchObject({ state: 'done' });
+  });
+
+  it("a campaign page whose Submit clip is greyed out is a page Cloudy does not recognise: tried again later, with its reason and a screenshot, never pressed (2026-12-02/03)", { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    const id = await campaign('Greyed Campaign');
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00011/');
+    const site = new StandinSite();
+    site.windows = ['greyed'];
+    await run(site);
+    expect(site.sends).toEqual([]);
+    const row = await submissionOf(d);
+    expect(row).toMatchObject({ state: 'waiting', attempts: 1 });
+    expect(row.message).toMatch(/Submit clip" button could not be pressed/);
+    expect(row.message).toMatch(/not enabled|disabled/);
+    expect(row.screenshot).toMatch(/\.png$/);
+  });
+
+  it("Chrome that cannot start leaves a note on the due submissions, naming no folder of the server; the run still fails", { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    const id = await campaign('No Chrome Campaign');
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00012/');
+    let cleaned = 0;
+    const failing = runSubmitter({
+      dbs: tdb().dbs,
+      vault: ta.deps.vault,
+      log: silentLogger(),
+      authSecret: 'test-secret-for-the-submit-lock',
+      dataDir,
+      launch: () => Promise.reject(new Error('/home/u000/cloudy-data/browser/chromium: error while loading shared libraries: libnss3.so')),
+      afterClose: () => void cleaned++,
+    });
+    await expect(failing).rejects.toThrow(/libnss3/);
+    expect(cleaned).toBe(1);
+    const row = await submissionOf(d);
+    expect(row).toMatchObject({ state: 'waiting', attempts: 0, message: CHROME_TROUBLE_MESSAGE });
+    expect(row.message).not.toMatch(/home|libnss3/);
+  });
+
+  it('a run that stops before it gets to a submission says so on it, and a missed one keeps it', { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    const id = await campaign('Not Reached Campaign');
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00013/');
+    const site = new StandinSite();
+    const result = await runSubmitter(
+      { dbs: tdb().dbs, vault: ta.deps.vault, log: silentLogger(), authSecret: 'test-secret-for-the-submit-lock', dataDir, launch: () => launchInstalledChrome(CHROME as string, { headless: true }) },
+      { budgetMs: 0 },
+    );
+    expect(result).toMatchObject({ ran: true, summary: { chrome: true, tried: 0 } });
+    expect(site.sends).toEqual([]);
+    expect(await submissionOf(d)).toMatchObject({ state: 'waiting', attempts: 0, message: NOT_REACHED_MESSAGE });
+  });
+
+  it('a try that breaks off keeps a screenshot and the first line of the error; it is tried again', { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    const id = await campaign('Broke Off Campaign');
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00014/');
+    const site = new StandinSite();
+    const result = await runSubmitter(
+      {
+        dbs: tdb().dbs,
+        vault: ta.deps.vault,
+        log: silentLogger(),
+        authSecret: 'test-secret-for-the-submit-lock',
+        dataDir,
+        launch: () => launchInstalledChrome(CHROME as string, { headless: true }),
+        // The Submissions page cannot be loaded at all: the check first breaks off.
+        prepareContext: async (context: BrowserContext) => {
+          await context.route('**/*', (route) => {
+            const url = new URL(route.request().url());
+            if (url.hostname !== 'contentrewards.com' || url.pathname.startsWith('/c/submissions')) return route.abort();
+            return site.handle(route);
+          });
+        },
+      },
+      { confirmTries: 1, confirmWaitMs: 100 },
+    );
+    // Said first, so a failure shows which part went wrong: the run held the lock, started Chrome and tried it once.
+    expect(result).toMatchObject({ ran: true, summary: { chrome: true, tried: 1 } });
+    expect(site.sends).toEqual([]);
+    const row = await submissionOf(d);
+    expect(row).toMatchObject({ state: 'waiting', attempts: 1 });
+    expect(row.message).toMatch(/^This try broke off: /);
+    expect(row.screenshot).toMatch(/\.png$/);
+  });
+
+  it("one user's workspace whose page Chrome cannot open says so, and the other users' submissions still go in", { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    // A second user, with their own channel, campaign, session and a due post.
+    const inv = await makeInvite(ta, owner, 'second-run');
+    const other = await signUp(ta, { email: 'second-run@example.com', name: 'Second', invite: inv.code });
+    const otherMe = await meOf(ta, other);
+    const ws2 = otherMe.workspace.id;
+    const db = tdb().dbs.owner;
+    expect((await send('PUT', `/api/users/${otherMe.user.id}/campaign-tools`, { on: true })).status).toBe(204);
+    const ig2 = randomUUID();
+    await db.insertInto('channel').values({ id: ig2, workspace_id: ws2, connector_id: 'instagram', external_id: `ext-${ig2}`, display_name: 'Second IG', handle: 'secondig' }).execute();
+    const as2 = (method: string, path: string, body?: unknown): Promise<Response> => Promise.resolve(ta.app.request(path, jsonInit(ta.deps, method, body, other)));
+    const session2 = {
+      site: 'contentrewards.com',
+      state: { cookies: [{ name: '__Host-cr-session', value: 'stand-in-second', domain: 'contentrewards.com', path: '/', expires: Date.UTC(2027, 0, 1) / 1000, httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [] },
+    };
+    expect((await as2('PUT', '/api/marketplace-session', session2)).status).toBe(200);
+    const made = await as2('POST', '/api/campaigns', { name: 'Second Campaign' });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const c2 = ((await made.json()) as { campaign: { id: string } }).campaign.id;
+    const d2: CampaignDetails = { ...emptyCampaignDetails(), marketplace: 'Content Rewards', submitUrl: CR, gate: 'submit-after-post', submitWithinMinutes: 30, platforms: { instagram: 'cloudy' }, channelIds: [ig2] };
+    expect((await as2('PUT', `/api/campaign-details/${c2}`, { details: d2 })).status).toBe(200);
+    expect((await as2('PUT', `/api/campaign-details/${c2}/auto-submit`, { on: true, dryRun: false })).status).toBe(200);
+    await db.updateTable('campaign').set({ auto_submit_from: new Date(Date.now() - 10 * MIN) }).where('id', '=', c2).execute();
+    const live = new Date(Date.now() - 3 * MIN);
+    const piece2 = await db.insertInto('piece').values({ workspace_id: ws2, base_text: 'clip', campaign_id: c2 }).returning('id').executeTakeFirstOrThrow();
+    const del2 = await db
+      .insertInto('delivery')
+      .values({ workspace_id: ws2, piece_id: piece2.id, channel_id: ig2, occurrence_at: live, prepare_at: live, due_at: live, state: 'published', verification: 'verified', published_at: live })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    await db.insertInto('part').values({ workspace_id: ws2, delivery_id: del2.id, seq: 1, kind: 'root', permalink: 'https://www.instagram.com/reel/FRESH00016/' }).execute();
+    // And the owner's own due post.
+    const id = await campaign('Owner Next To Second Campaign');
+    const mine = await post(id, 'https://www.instagram.com/reel/FRESH00015/');
+
+    const site = new StandinSite();
+    const result = await runSubmitter({
+      dbs: tdb().dbs,
+      vault: ta.deps.vault,
+      log: silentLogger(),
+      authSecret: 'test-secret-for-the-submit-lock',
+      dataDir,
+      launch: () => launchInstalledChrome(CHROME as string, { headless: true }),
+      // Chrome cannot open a page for the second user's session only.
+      prepareContext: async (context: BrowserContext) => {
+        if ((await context.storageState()).cookies.some((c) => c.value === 'stand-in-second')) throw new Error('/home/u000/cloudy-data/browser: Target page, context or browser has been closed');
+        await context.route('**/*', (route) => (new URL(route.request().url()).hostname === 'contentrewards.com' ? site.handle(route) : route.abort()));
+      },
+    }, { confirmTries: 2, confirmWaitMs: 300 });
+    expect(result).toMatchObject({ ran: true, summary: { chrome: true } });
+    expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH00015/']);
+    expect(await submissionOf(mine)).toMatchObject({ state: 'done' });
+    const theirs = await submissionOf(del2.id);
+    expect(theirs).toMatchObject({ state: 'waiting', attempts: 0, message: CHROME_TROUBLE_MESSAGE });
+    expect(theirs.message).not.toMatch(/home/);
+    // Its session was not touched: no page ever opened for it.
+    const s2 = await db.selectFrom('marketplace_session').select('last_used_at').where('workspace_id', '=', ws2).executeTakeFirstOrThrow();
+    expect(s2.last_used_at).toBeNull();
+    await db.updateTable('clip_submission').set({ state: 'done' }).where('workspace_id', '=', ws2).execute();
   });
 });

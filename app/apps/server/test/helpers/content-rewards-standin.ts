@@ -24,7 +24,9 @@
  *   "Video URL", and the send button says "Submit";
  * - `plain`: a made-up later window: a field with no name and no hint, and a send button that says
  *   "Send it in" (a submit-type button);
- * - `broken`: a window with no field at all ("Something went wrong").
+ * - `broken`: a window with no field at all ("Something went wrong");
+ * - `greyed`: the campaign page's own "Submit clip" button is greyed out, so it cannot be pressed
+ *   (a campaign paused or full; the gta-bendadonnn tries of 2026-12-02/03 timed out on such a click).
  */
 
 export const STANDIN_CAMPAIGN_ID = '40046522-56d9-45ad-9198-faea8eca90c6';
@@ -104,7 +106,7 @@ export const STANDIN_CAMPAIGN_PAGE = `<!doctype html>
 </body></html>`;
 
 /** The kinds of submit window the stand-in can show (see the top of this file). */
-export type StandinWindow = 'paste-a-link' | 'clip-link' | 'slow' | 'bare' | 'plain' | 'broken';
+export type StandinWindow = 'paste-a-link' | 'clip-link' | 'slow' | 'bare' | 'plain' | 'broken' | 'greyed';
 
 const CHECK_ITEMS_ANY = `<li>Posted from one of your <a href="#linked">linked accounts</a> <span id="c1"></span></li>
       <li><b>Not already</b> submitted to any campaign <span id="c2"></span></li>
@@ -114,7 +116,7 @@ const CHECK_ITEMS_A = `<li>Posted from one of your linked accounts <span id="c1"
       <li>Posted within the last 30 minutes <span id="c3"></span></li>`;
 const AGREEMENT = `<label><input id="agree" type="checkbox"> I've read the requirements and accept that non-compliant clips may be auto-rejected.</label>`;
 
-function windowParts(kind: Exclude<StandinWindow, 'paste-a-link'>): { opener: string; form: string } {
+function windowParts(kind: Exclude<StandinWindow, 'paste-a-link'>): { opener: string; form: string; openerDisabled?: boolean } {
   switch (kind) {
     case 'clip-link':
     case 'slow':
@@ -165,18 +167,20 @@ function windowParts(kind: Exclude<StandinWindow, 'paste-a-link'>): { opener: st
       };
     case 'broken':
       return { opener: 'Submit clip', form: `<h2>Something went wrong</h2>\n    <p>Please try again later.</p>\n    <button id="cancel" type="button">Close</button>` };
+    case 'greyed':
+      return { opener: 'Submit clip', openerDisabled: true, form: `<h2>Submit clip</h2>\n    <button id="cancel" type="button">Close</button>` };
   }
 }
 
 /** The campaign page with another kind of submit window than the one of 2026-11-26 (ADR 0016). */
 export function standinCampaignPageWith(kind: Exclude<StandinWindow, 'paste-a-link'>): string {
-  const { opener, form } = windowParts(kind);
+  const { opener, form, openerDisabled } = windowParts(kind);
   return `<!doctype html>
 <html><head><title>${STANDIN_CAMPAIGN_NAME} | Content Rewards</title></head>
 <body>
 <main>
   <h1>${STANDIN_CAMPAIGN_NAME}</h1>
-  <button id="open" type="button">${opener}</button>
+  <button id="open" type="button"${openerDisabled ? ' disabled' : ''}>${opener}</button>
 </main>
 <div id="dlg" role="dialog" aria-modal="true" hidden>
   <form id="form" onsubmit="return false">

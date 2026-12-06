@@ -31,6 +31,7 @@ import {
   type Page,
   findPostOnSubmissions,
   siteSubmissionIdFor,
+  clickWhy,
 } from '../../src/submissions/content-rewards/steps';
 import { pressSend } from '../../src/submissions/content-rewards/send';
 import { soundsLikeRefusal } from '../../src/submissions/content-rewards/site';
@@ -160,6 +161,13 @@ describe.skipIf(!CHROME)('Content Rewards steps on a local stand-in', () => {
     expect(await siteSubmissionIdFor(page, 'DRabc123')).toBe('bd5d069d-538d-4fc8-836f-2f778153ee93');
     expect(await findPostOnSubmissions(page, 'NOTTHERE12')).toMatchObject({ found: false });
     expect(await siteSubmissionIdFor(page, 'NOTTHERE12')).toBeNull();
+  });
+
+  it("a post on Submissions whose details cannot be opened is still found; its site id is then unknown, never an error", { timeout: 30_000 }, async () => {
+    await fresh('/c/submissions');
+    expect(await findPostOnSubmissions(page, 'DRabc123')).toMatchObject({ found: true });
+    await page.evaluate("document.querySelectorAll('button.details').forEach((b) => b.setAttribute('disabled', ''))");
+    expect(await siteSubmissionIdFor(page, 'DRabc123')).toBeNull();
   });
 
   it('finds a Facebook reel on Submissions by its video id, and no other reel (ADR 0017)', async () => {
@@ -300,5 +308,25 @@ describe.skipIf(!CHROME)('Content Rewards steps on a local stand-in', () => {
     expect((await readSubmitWindow(page, { before: pasted.before })).sendEnabled).toBe(false);
     expect((await waitForSendEnabled(page, { before: pasted.before, limitMs: 10_000 })).sendEnabled).toBe(true);
     expect(site.sends).toEqual([]);
+  });
+});
+
+describe('why a click failed (clickWhy)', () => {
+  it("keeps Playwright's first line and the call-log line that says what was in the way, on one line", () => {
+    const err = new Error(
+      'locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for getByRole(\'button\', { name: \'Submit clip\' })\n  - locator resolved to <button id="open" disabled>Submit clip</button>\n  - attempting click action\n    - waiting for element to be visible, enabled and stable\n    - element is not enabled\n  - retrying click action',
+    );
+    expect(clickWhy(err)).toBe('locator.click: Timeout 10000ms exceeded. element is not enabled');
+    expect(clickWhy(new Error('locator.click: Timeout 10000ms exceeded.\nCall log:\n  - <div class="notice">Before you submit</div> intercepts pointer events'))).toBe(
+      'locator.click: Timeout 10000ms exceeded. <div class="notice">Before you submit</div> intercepts pointer events',
+    );
+    expect(clickWhy(new Error('Target page, context or browser has been closed'))).toBe('Target page, context or browser has been closed');
+    expect(clickWhy('x'.repeat(500))).toHaveLength(300);
+  });
+
+  it('reads only the call log: a first line that matches is not repeated, and Chrome output after "Browser logs:" never shows', () => {
+    expect(clickWhy(new Error('element is not enabled'))).toBe('element is not enabled');
+    expect(clickWhy('locator.click: Target crashed\r\nCall log:\r\n  - attempting click action\r\nBrowser logs:\r\n/home/u000/cloudy-data/browser/chromium: element detached')).toBe('locator.click: Target crashed');
+    expect(clickWhy('locator.click: Timeout 10000ms exceeded.\nCall log:\n  - element is not stable\nBrowser logs:\n[pid=1] disabled GPU in /home/u000')).toBe('locator.click: Timeout 10000ms exceeded. element is not stable');
   });
 });

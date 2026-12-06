@@ -46,16 +46,16 @@ export const CROSS_WORKSPACE_ALLOWED: readonly AllowedCrossWorkspaceUse[] = [
   {
     file: 'submissions/store.ts',
     reason: 'submissions: is a post being published in any workspace, so Chrome waits',
-    tables: ['delivery'],
+    tables: ['delivery', 'delivery_state_change'],
     statements: 1,
-    why: 'postingBusy() (ADR 0013 §6): Chrome shares the plan with the publisher, so it never starts while any post is being published, in any workspace. It reads one id, whether one exists; nothing is changed.',
+    why: 'postingBusy() (ADR 0013 §6): Chrome shares the plan with the publisher, so it never starts while any post is being published, in any workspace. It reads the ids of the publishing deliveries and when each last went publishing (each state change joined to its own delivery: the composite foreign key delivery_state_change (workspace_id, delivery_id) makes a match across workspaces impossible), whether any exists; nothing is changed, and only the earliest time leaves the job, never a post or a workspace',
   },
   {
     file: 'submissions/store.ts',
-    reason: 'submissions: is an attempt open (a post being sent or uploaded) in any workspace, so Chrome waits',
+    reason: 'submissions: is a request being sent (an attempt dispatching) in any workspace, so Chrome waits',
     tables: ['attempt'],
     statements: 1,
-    why: 'postingBusy() (ADR 0013 §6): as above, for an attempt that is still open (an upload or a send under way). It reads one id, whether one exists; nothing is changed.',
+    why: 'postingBusy() (ADR 0013 §6): as above, for an attempt whose request is on its way (outcome dispatching: a send or an upload at commit time; an unknown attempt, whose request is over, is not counted). It reads one time, whether one exists; nothing is changed.',
   },
   {
     file: 'submissions/session.ts',
