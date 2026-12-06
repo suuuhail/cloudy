@@ -38,44 +38,85 @@ export async function workspacesToTend(db: Kysely<DB>): Promise<string[]> {
   return [...new Set([...campaigns, ...open].map((r) => r.workspace_id))].sort();
 }
 
-/** What holds Chrome back: a delivery `publishing`, or a request being sent. */
+/** What holds Chrome back: a delivery `publishing` (not only waiting for its recheck), or a request being sent. */
 export interface PostingBusy {
   what: 'publishing' | 'sending';
-  /** When the oldest of them began: a delivery's last move into `publishing`, a request's departure. */
+  /**
+   * When the oldest of them began: for a delivery, its last move into `publishing` or the end of
+   * its last recheck, whichever is later (the wait for a recheck held nothing back, ADR 0021); for a
+   * request, its departure.
+   */
   since: Date;
 }
 
 /**
- * Whether any post is being published or sent in any workspace: Chrome then waits (ADR 0013 §6,
- * spec "A run" step 3). That is a delivery in `publishing`, or an attempt in flight: outcome
- * `dispatching`, a request on its way, a send or an upload at commit time (engine.md §9; the
- * sweeper turns stale ones into `unknown`). Uploads while a delivery is `preparing` have no attempt
- * and were never counted.
+ * Whether any post is being published or sent in any workspace: Chrome then waits (ADR 0013 §6 as
+ * changed by ADR 0021, spec "A run" step 3). That is a delivery in `publishing` that is not only
+ * waiting for its recheck, or an attempt in flight: outcome `dispatching`, a request on its way, a
+ * send or an upload at commit time (engine.md §9; the sweeper turns stale ones into `unknown`).
+ * Uploads while a delivery is `preparing` have no attempt and were never counted.
  *
  * An `unknown` attempt is not in flight. Its request is over and it waits for a check, or for a
  * person, and a cancelled delivery keeps its `unknown` attempt for ever. Counting it (as
  * `open_part_id` does) stopped every submission from 2026-12-04, when a post cancelled during
- * the proxy outage kept one.
+ * the proxy outage kept one. A `publishing` delivery with one sends nothing until the recheck
+ * decides (I5; the recheck only reads), so it does not count either (ADR 0021): during an outage
+ * that wait lasted about 38 minutes, longer than a submission's 30-minute window.
  *
  * Only the kind and the oldest time leave here, never which post or whose: this scans every workspace.
  */
 export async function postingBusy(db: Kysely<DB>): Promise<PostingBusy | null> {
   // A delivery's updated_at moves with every engine write, so its last move into `publishing` says since when.
-  const publishing = await acrossWorkspaces({ reason: 'submissions: is a post being published in any workspace, so Chrome waits', tables: ['delivery', 'delivery_state_change'] }, () =>
-    db
-      .selectFrom('delivery as d')
-      .leftJoin('delivery_state_change as sc', (j) => j.onRef('sc.workspace_id', '=', 'd.workspace_id').onRef('sc.delivery_id', '=', 'd.id').on('sc.to_state', '=', 'publishing'))
-      .select(['d.id', 'd.updated_at'])
-      .select((eb) => eb.fn.max('sc.at').as('entered_at'))
-      .where('d.state', '=', 'publishing')
-      .groupBy(['d.id', 'd.updated_at'])
-      .execute(),
+  // A publishing delivery with an `unknown` attempt only waits for its recheck: the engine sends
+  // nothing for it until the reconcile decides (engine.md §10, I5), and the recheck only reads.
+  // It does not hold Chrome back (ADR 0021); a resend after the recheck is a new attempt, counted below.
+  // The attempts and parts below are matched on the delivery's own workspace_id, so they need no
+  // exemption: the workspace-filter check still reads them.
+  const publishing = await acrossWorkspaces(
+    { reason: 'submissions: is a post being published in any workspace, so Chrome waits', tables: ['delivery', 'delivery_state_change'] },
+    () =>
+      db
+        .selectFrom('delivery as d')
+        .leftJoin('delivery_state_change as sc', (j) => j.onRef('sc.workspace_id', '=', 'd.workspace_id').onRef('sc.delivery_id', '=', 'd.id').on('sc.to_state', '=', 'publishing'))
+        .select(['d.id', 'd.updated_at'])
+        .select((eb) => eb.fn.max('sc.at').as('entered_at'))
+        // When its last recheck ended (found or not found): it held nothing back until then.
+        .select((eb) =>
+          eb
+            .selectFrom('attempt as ra')
+            .innerJoin('part as rp', (j) => j.onRef('rp.workspace_id', '=', 'ra.workspace_id').onRef('rp.id', '=', 'ra.part_id'))
+            .select((sub) => sub.fn.max('ra.resolved_at').as('t'))
+            .whereRef('rp.workspace_id', '=', 'd.workspace_id')
+            .whereRef('rp.delivery_id', '=', 'd.id')
+            .where('ra.outcome', 'in', ['reconciled_found', 'reconciled_absent'])
+            .as('rechecked_at'),
+        )
+        .where('d.state', '=', 'publishing')
+        .where((eb) =>
+          eb.not(
+            eb.exists(
+              eb
+                .selectFrom('attempt as a')
+                .innerJoin('part as p', (j) => j.onRef('p.workspace_id', '=', 'a.workspace_id').onRef('p.id', '=', 'a.part_id'))
+                .select('a.id')
+                .whereRef('p.workspace_id', '=', 'd.workspace_id')
+                .whereRef('p.delivery_id', '=', 'd.id')
+                .where('a.outcome', '=', 'unknown'),
+            ),
+          ),
+        )
+        .groupBy(['d.workspace_id', 'd.id', 'd.updated_at'])
+        .execute(),
   );
   const sending = await acrossWorkspaces({ reason: 'submissions: is a request being sent (an attempt dispatching) in any workspace, so Chrome waits', tables: ['attempt'] }, () =>
     db.selectFrom('attempt').select('dispatched_at').where('outcome', '=', 'dispatching').orderBy('dispatched_at').limit(1).executeTakeFirst(),
   );
   const found: PostingBusy[] = [
-    ...publishing.map((r) => ({ what: 'publishing' as const, since: r.entered_at ? new Date(r.entered_at) : r.updated_at })),
+    ...publishing.map((r) => {
+      const entered = r.entered_at ? new Date(r.entered_at) : r.updated_at;
+      const rechecked = r.rechecked_at ? new Date(r.rechecked_at) : null;
+      return { what: 'publishing' as const, since: rechecked && rechecked.getTime() > entered.getTime() ? rechecked : entered };
+    }),
     ...(sending ? [{ what: 'sending' as const, since: sending.dispatched_at }] : []),
   ];
   if (found.length === 0) return null;

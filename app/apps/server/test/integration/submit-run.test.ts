@@ -7,7 +7,8 @@
  * - a post already on Submissions is done without sending; the site's reasons fail or miss;
  * - a dry run never sends; a sent post that never shows is checked, never pressed again;
  * - a signed-out session stops the workspace and says so; Chrome waits while a post is publishing
- *   or a request is on its way, never for an unknown attempt (the cancelled post of 2026-12-04).
+ *   or a request is on its way, never for an unknown attempt (the cancelled post of 2026-12-04),
+ *   nor for a post only waiting for its recheck (ADR 0021).
  *
  * Skipped where no Chrome is installed (set BROWSER_EXECUTABLE_PATH to use another browser).
  */
@@ -259,6 +260,29 @@ describe.skipIf(!CHROME)('the submit job on a local stand-in of Content Rewards'
     expect(await run(site)).toMatchObject({ ran: true, summary: { waited: false, chrome: true, done: 1 } });
     expect(site.sends).toHaveLength(1);
     expect(await submissionOf(d)).toMatchObject({ state: 'done', message: null });
+  });
+
+  it('a post still publishing that only waits for its recheck (its attempt unknown) does not hold Chrome back: the submission goes in (ADR 0021)', { timeout: 300_000 }, async () => {
+    await clearSubmissions();
+    const db = tdb().dbs.owner;
+    const id = await campaign('Recheck Campaign');
+    // A publish request with no answer during an outage: the delivery stays publishing while the engine rechecks.
+    const waits = await post(id, 'https://www.instagram.com/reel/RECHECK001/', { state: 'publishing' });
+    const part = await db.selectFrom('part').select('id').where('workspace_id', '=', ws).where('delivery_id', '=', waits).executeTakeFirstOrThrow();
+    const d = await post(id, 'https://www.instagram.com/reel/FRESH00011/');
+    const site = new StandinSite();
+    try {
+      // An attempt starts dispatching (I1); its request then comes back without an answer.
+      const a = await db.insertInto('attempt').values({ workspace_id: ws, part_id: part.id, attempt_no: 1, idem_key: `cc:${part.id}`, deadline_at: new Date(Date.now() + 30_000) }).returning('id').executeTakeFirstOrThrow();
+      await db.updateTable('attempt').set({ outcome: 'unknown', error_kind: 'outcome_unknown' }).where('id', '=', a.id).where('workspace_id', '=', ws).execute();
+      expect(await run(site)).toMatchObject({ ran: true, summary: { waited: false, chrome: true, done: 1 } });
+      expect(site.sends).toEqual(['https://www.instagram.com/reel/FRESH00011/']);
+      expect(await submissionOf(d)).toMatchObject({ state: 'done', message: null });
+    } finally {
+      // Nothing left on its way or publishing: either would hold Chrome back in every later test.
+      await db.updateTable('attempt').set({ outcome: 'unknown', error_kind: 'outcome_unknown' }).where('part_id', '=', part.id).where('workspace_id', '=', ws).where('outcome', '=', 'dispatching').execute();
+      await db.updateTable('delivery').set({ state: 'cancelled' }).where('id', '=', waits).execute();
+    }
   });
 
   it('a signed-out session stops the workspace, says so once, and holds its submissions for a person', { timeout: 300_000 }, async () => {
