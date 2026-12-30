@@ -3,7 +3,7 @@
 - **Date:** 2026-11-26
 - **Status:** Proposed. Drafted by an AI session from the owner's requests, recording and answers of 2026-11-26; awaiting the owner's review.
 - **Replaces:** [ADR 0010](0010-clip-submissions-helper.md) (a helper on the owner's PC; never built or deployed).
-- **Changed by:** [ADR 0016](0016-content-rewards-window-fallbacks.md) (§3, a page Cloudy does not recognise, and the consequence about site changes), [ADR 0017](0017-facebook-content-rewards-submissions.md) (§2 rule 2 and §5, Facebook posts), [ADR 0021](0021-chrome-runs-while-a-post-waits-for-its-recheck.md) (2026-12-06: §6, a post that only waits for its recheck does not hold Chrome back).
+- **Changed by:** [ADR 0016](0016-content-rewards-window-fallbacks.md) (§3, a page Cloudy does not recognise, and the consequence about site changes), [ADR 0017](0017-facebook-content-rewards-submissions.md) (§2 rule 2 and §5, Facebook posts), [ADR 0021](0021-chrome-runs-while-a-post-waits-for-its-recheck.md) (2026-12-06: §6, a post that only waits for its recheck does not hold Chrome back), [ADR 0023](0023-temporary-guests.md) §8 (2026-12-30: §6, a post to a pretend Sandbox channel does not hold Chrome back).
 - **Changes:** `CLAUDE.md` (the clip-submissions rule), `docs/PLAN.md` §3.8 and §8, `docs/spec/campaigns.md` rules 4 and 8, `docs/spec/clip-submissions.md` (v2), [ADR 0011](0011-api-keys.md) (a new `submissions` scope). Plan of action: [content-rewards-plan.md](../content-rewards-plan.md). Site map: [content-rewards-site.md](../spec/content-rewards-site.md).
 
 ## Context
@@ -61,7 +61,7 @@ The steps are the owner's recording, found by the words on the page (`app/apps/s
 
 Chrome shares the plan's memory, CPU and 120 processes and threads with the publisher and the owner's other websites. So:
 
-- Chrome never starts while any post is being uploaded or published (an attempt in flight, or a delivery in `publishing`). The run waits for the next minute. (Since [ADR 0021](0021-chrome-runs-while-a-post-waits-for-its-recheck.md): a delivery in `publishing` that only waits for its recheck, with an `unknown` attempt, does not count.)
+- Chrome never starts while any post is being uploaded or published (an attempt in flight, or a delivery in `publishing`). The run waits for the next minute. (Since [ADR 0021](0021-chrome-runs-while-a-post-waits-for-its-recheck.md): a delivery in `publishing` that only waits for its recheck, with an `unknown` attempt, does not count. Since [ADR 0023](0023-temporary-guests.md): a post on a Sandbox channel does not count.)
 - One run submits every post due at that moment, one after the other, at a person's pace, and stops after 4 minutes.
 - Runs never overlap: each holds a database lock, and keeps its connection busy (MariaDB drops idle connections after 20 s).
 - Pictures and video are never loaded. Chrome is stopped by force 5 seconds after it is asked to close.

@@ -64,7 +64,7 @@
 - **Campaign labels** on every post, readable by your AI.
 - A **custom Cloudy look**, not a re-skinned CloudClipp.
 
-**Non-goals:** open sign-up, teams and clients (people you invite are in scope, each in their own workspace: ADR 0009), billing, approvals, analytics, AI captions, posting adapters, and platforms other than YouTube, Instagram, LinkedIn, Facebook Pages and Sandbox for now (§8). CloudClipp's business plan (`../docs/PLAN.md`) does **not** apply to Cloudy. Only the engine spec and the code carry over.
+**Non-goals:** open sign-up (a temporary guest demo is not a sign-up and is in scope: ADR 0023), teams and clients (people you invite are in scope, each in their own workspace: ADR 0009), billing, approvals, analytics, AI captions, posting adapters, and platforms other than YouTube, Instagram, LinkedIn, Facebook Pages and Sandbox for now (§8). CloudClipp's business plan (`../docs/PLAN.md`) does **not** apply to Cloudy. Only the engine spec and the code carry over.
 
 ---
 
@@ -200,6 +200,7 @@ Changed on 2026-11-15 by [ADR 0009](adr/0009-invited-users.md) (proposed), which
 - **The owner.** The first account created becomes the owner.
 - **Claiming a public install.** On the open internet, "first to sign up owns it" is a race. The hosted app therefore asks for a one-time **setup key** (an hPanel environment variable) on the sign-up screen. Without it, nobody can create the owner.
 - **Invited users.** After that, an account can only be created with an **invite link** the owner makes on the Users page. Each link works once, for 7 days, and can be revoked. A database rule refuses any other new user. Each person gets their own workspace, and nobody sees anyone else's posts, channels or media.
+- **Temporary guests** ([ADR 0023](adr/0023-temporary-guests.md), proposed; off by default). A visitor can try Cloudy without an account for 24 hours, in a private workspace with three pretend channels. A guest reaches no real platform, may use only a fixed list of endpoints, and is deleted when the time is up. The same database rule accepts a guest only once an owner exists and only with a demo that has not ended.
 - **The Users page** (owner only) lists users and open invites. It can disable, enable or delete a user, set a user's storage cap (5 GB unless changed), and make a one-time password reset link while Cloudy sends no email.
 - **Many channels per platform.** A channel is one connected account. The database allows any number per platform, one row per external account:
   - **YouTube:** press Connect once per channel and pick the Google account or brand channel each time. All channels share your one Google OAuth client, and its daily upload allowance.
@@ -417,7 +418,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 
 ## 8. Do not build (for now)
 
-- Open sign-up, teams or shared workspaces, roles beyond owner and user (Campaign tools is a switch for one section, not a role: ADR 0012), the owner viewing other users' posts, and per-user YouTube upload shares. Invited users, the Users page and storage caps **are** in scope (ADR 0009).
+- Open sign-up, teams or shared workspaces, roles beyond owner and user (Campaign tools is a switch for one section, not a role: ADR 0012), the owner viewing other users' posts, and per-user YouTube upload shares. Invited users, the Users page and storage caps **are** in scope (ADR 0009). So is one kind of visitor without an account: a **temporary guest** (ADR 0023), who lasts 24 hours, posts only to the Sandbox and is then deleted. Nothing else may let a stranger in.
 - Billing, plans or payments.
 - Agency features: clients, approvals, reports.
 - Analytics or AI features inside Cloudy. Your own AI and programs work with Cloudy from outside, through API keys ([ADR 0011](adr/0011-api-keys.md)). Runs started from the Campaigns page (ADR 0012 §4, later) keep to this: Cloudy only stores the request and shows the result; the AI and the video work run on the user's PC. Content Rewards submissions ([ADR 0013](adr/0013-content-rewards-submissions-in-cloudy.md)) run inside Cloudy, from their own cron job with a Chrome of their own, in fixed steps and **without AI**; Cloudy never holds the user's Content Rewards password.
@@ -438,6 +439,7 @@ Built 2026-11-12. The rules, taken from LinkedIn's own documentation, are in [sp
 | The MariaDB port introduces a concurrency bug | Medium / high | Generated-column unique indexes enforce the ledger in the database; the chaos suite and ledger race test gate the merge; a human reviews engine changes line by line |
 | Someone else claims the public install before you sign up | Low / high | One-time setup key from hPanel; after the owner exists, only an invite opens sign-up |
 | One user reaches another user's posts, channels or tokens (ADR 0009) | Low / high | Every statement names its workspace, checked under the whole test suite; isolation tests per route; owner-only routes answer "not found" to everyone else |
+| Strangers misuse the guest demo (ADR 0023) | Medium / medium | Off by default; a fixed list of allowed endpoints; 50 demos at once, 10 new ones a minute, 20 text posts each; the Sandbox only; deleted after 24 hours; one setting switches it off |
 | Invited users use up the shared YouTube allowance or the database cap | Medium / medium | Invite only people you know; storage cap per user; the Users page shows each user's storage; per-user upload shares stay out of scope |
 | The public sign-in page is attacked | Medium / medium | Rate limits, two-factor sign-in, a strong password, no other accounts to target |
 | Shared plan resources (other sites, 120 processes, 3 GB) | Medium / medium | One media job at a time; no FFmpeg by default; heap caps; process count shown on the dashboard |

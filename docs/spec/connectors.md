@@ -94,6 +94,7 @@ The table yields `{ kind, userMessage, retryable }`. Lint rule (or test): no `.i
 - **Never follows a redirect.** The response is returned as it is. Following one would let a platform answer steer a request, and its Authorization header, to another host.
 - **Response bodies are capped at 8 MB.** A bigger one fails the call as "maybe sent" (the platform answered, so it may have acted), which the engine reconciles like any other unknown outcome.
 - **An address taken from a platform answer is checked before it is used.** If a connector sends bytes or a token to a URL it read from a response (an upload address), that URL must be https on the platform's own domain. Anything else is refused before a byte leaves.
+- **One address is answered inside the program** (added 2026-12-30, [ADR 0023](../adr/0023-temporary-guests.md)): the Sandbox's own. Such a request never uses the network or the outbound proxy. It is a fixed address that cannot exist on the internet (`sandbox.invalid`), so a program without the Sandbox fails the request as "not sent". A URL that comes from a user is never answered this way.
 - **Upload helpers:** streaming PUT/POST with Content-Range, for resumable uploads.
 - **Logging:** structured, with method, host, path (query string removed), status and duration. Secrets are never logged; the redaction list is in first-run.md §12.
 
@@ -108,9 +109,10 @@ The table yields `{ kind, userMessage, retryable }`. Lint rule (or test): no `.i
 
 ## 7. Sandbox connector
 
-An in-process fake platform (a Hono app mounted at `/sandbox-platform/*` when `ENABLE_SANDBOX=true`, and also usable as a library in tests). Its purpose is demos without real accounts, and engine testing.
+An in-process fake platform (a Hono app the connector calls inside the same program when `ENABLE_SANDBOX=true`, and also usable as a library in tests). Its purpose is demos without real accounts, and engine testing.
 
-- **Stores posts in memory**, persisted to `DATA_DIR/sandbox.json` in dev, so the UI can show a fake feed at `/sandbox` with a "Sandbox feed" page in the web app.
+- **Stores posts in MariaDB** (`sandbox_post`, `sandbox_part`; [ADR 0023](../adr/0023-temporary-guests.md)), so the website and the cron publisher, which are separate programs, see the same platform. The web app shows them at `/sandbox`. Tests may use a copy that keeps them in memory. Both follow the same rules, and one test file runs against both. One difference is on purpose: while a `slow` answer is pending, the copy in memory saves a second request for the same part as a second post, so the chaos suite would catch an engine that sends one part twice at a time. The stored one has a unique key and never does.
+- **Scripted channels** (`settings.scripted`, ADR 0023): the profile's fault hits the first publish request of every post and nothing else, instead of by chance: `flaky` saves the post and loses the reply, `rate_limited` answers 429 with a 30-second wait. Used for the guest demo.
 - **Supports every idempotency strategy** (chosen per channel): `native_key` (honours an idempotency header), `record_key` (client-chosen rkey), `container` (create, then publish once), `lookup` (list recent posts), `none`.
 - **Fault injection per behaviour profile, or per test:**
   - reject with a given kind;
