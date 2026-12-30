@@ -52,18 +52,37 @@ export async function installOwnerId(db: Queryable): Promise<string | null> {
   return row?.user_id ?? null;
 }
 
-export interface UserAccess {
-  isOwner: boolean;
-  disabled: boolean;
+/** A guest of the demo (ADR 0023), and whether their time is up. */
+export interface GuestState {
+  /** When the demo ends or ended; null without a `guest` row, which counts as ended. */
+  endsAt: Date | null;
+  running: boolean;
 }
 
-/** Is this user the owner, and has the owner disabled them? */
+export interface UserAccess {
+  /** False: no such user, or one whose sign-up has not been committed yet. */
+  exists: boolean;
+  isOwner: boolean;
+  disabled: boolean;
+  /** Null for everyone but a guest. */
+  guest: GuestState | null;
+}
+
+/** Is this user the owner, has the owner disabled them, and are they a guest whose demo still runs? */
 export async function userAccess(db: Queryable, userId: string): Promise<UserAccess> {
-  const [owner, status] = await Promise.all([
+  const [owner, row] = await Promise.all([
     installOwnerId(db),
-    db.selectFrom('user_status').select('disabled_at').where('user_id', '=', userId).executeTakeFirst(),
+    db
+      .selectFrom('user')
+      .leftJoin('user_status', 'user_status.user_id', 'user.id')
+      .leftJoin('guest', 'guest.email', 'user.email')
+      .select(['user.isAnonymous as anonymous', 'user_status.disabled_at as disabled_at', 'guest.expires_at as ends_at', sql<number | null>`guest.expires_at > now(3)`.as('running')])
+      .where('user.id', '=', userId)
+      .executeTakeFirst(),
   ]);
-  return { isOwner: owner !== null && owner === userId, disabled: Boolean(status?.disabled_at) };
+  const guest = row?.anonymous ? { endsAt: row.ends_at, running: Number(row.running) === 1 } : null;
+  // The trigger never makes a guest the owner; if a row ever said so, they still would not be.
+  return { exists: row !== undefined, isOwner: owner !== null && owner === userId && guest === null, disabled: Boolean(row?.disabled_at), guest };
 }
 
 /** Disables or enables a user. Disabling does not end their sessions: the caller does (it needs the sign-in library). */
@@ -241,7 +260,8 @@ export interface UserListEntry {
 const toNumber = (v: unknown): number => (v === null || v === undefined ? 0 : Number(v));
 
 /**
- * Every user of the install, with what the Users page shows. The sign-in tables and user_status
+ * Every user of the install, with what the Users page shows. Guests of the demo are left out (ADR
+ * 0023): they come and go by themselves. The sign-in tables and user_status
  * hold no workspace; the one read across workspaces is each user's membership, by their user ids.
  * Everything after that names the workspaces it found.
  */
@@ -259,6 +279,7 @@ export async function listUsers(db: Queryable): Promise<UserListEntry[]> {
       'user_status.campaign_tools_at as campaign_tools_at',
       eb.selectFrom('session').select((s) => s.fn.max('session.createdAt').as('m')).whereRef('session.userId', '=', 'user.id').as('last_signed_in'),
     ])
+    .where('user.isAnonymous', '=', false)
     .orderBy('user.createdAt')
     .orderBy('user.id')
     .execute();

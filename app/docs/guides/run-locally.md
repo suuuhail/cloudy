@@ -102,6 +102,8 @@ This serves the app and API together on port 8787. Set `APP_URL=http://localhost
 
 Connect a **Sandbox** channel (**Channels → Connect a channel → Sandbox**). It's a fake platform built into CloudClipp. Pick a behaviour (reliable, flaky, slow, rate limited, chaos) and watch posts land under **Sandbox feed**. Turn it off with `ENABLE_SANDBOX=false` in `.env`.
 
+To see what a visitor sees with the guest demo ([ADR 0023](../../../docs/adr/0023-temporary-guests.md)), set `ENABLE_GUEST_LOGIN=true` in `.env`, restart, sign out and press **Try it as a guest**. The button shows only once the owner's account exists.
+
 To connect real accounts, follow [connect-instagram.md](connect-instagram.md) and [connect-youtube.md](connect-youtube.md).
 
 ## 4. Where your data lives
@@ -115,7 +117,7 @@ Everything stays in the project folder unless you change `DATA_DIR` in `.env`.
 | Database log | `.data\pg.log` |
 | Uploaded media | `.data\media\<first 2 characters of the hash>\<sha256>` |
 | Fixed copies (renditions) | `.data\media\renditions\<asset id>\` |
-| Sandbox platform's posts | `.data\sandbox.json` |
+| Sandbox platform's posts | in the database (tables `sandbox_post` and `sandbox_part`) |
 | Server log | the terminal running `npm run dev` (JSON lines; secrets are redacted) |
 
 ## 5. Stop the database

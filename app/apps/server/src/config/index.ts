@@ -14,6 +14,11 @@ export { REPO_ROOT, WEB_DIST_DIR, MIGRATIONS_DIR, resolveFromRoot } from './path
 export interface Config extends Omit<EnvConfig, 'ENABLE_SANDBOX'> {
   /** ENABLE_SANDBOX, with its default filled in: on locally, off on Hostinger. */
   readonly ENABLE_SANDBOX: boolean;
+  /**
+   * Guest login is on (ADR 0023 §2): ENABLE_GUEST_LOGIN and ENABLE_SANDBOX both are. Ask this, never
+   * ENABLE_GUEST_LOGIN alone: guests have nothing to post to without the Sandbox.
+   */
+  readonly guestLogin: boolean;
   /** True on Hostinger: the website answers requests only; publishing runs from cron (ADR 0002). */
   readonly hosted: boolean;
   /**
@@ -81,9 +86,11 @@ export function parseConfig(raw: Record<string, string | undefined>): Config {
   const dataDir = resolveFromRoot(c.DATA_DIR);
   const appOrigin = new URL(c.APP_URL).origin;
   const mediaOnMainAddress = c.MEDIA_PUBLIC_URL === undefined && appOrigin.startsWith('https://');
+  const sandbox = c.ENABLE_SANDBOX ?? c.HOSTING === 'local';
   return Object.freeze({
     ...c,
-    ENABLE_SANDBOX: c.ENABLE_SANDBOX ?? c.HOSTING === 'local',
+    ENABLE_SANDBOX: sandbox,
+    guestLogin: c.ENABLE_GUEST_LOGIN && sandbox,
     MEDIA_PUBLIC_URL: mediaOnMainAddress ? (c.MEDIA_RELAY_URL ?? appOrigin) : c.MEDIA_PUBLIC_URL,
     hosted: c.HOSTING === 'hostinger',
     mediaOnMainAddress,

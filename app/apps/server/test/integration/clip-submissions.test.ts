@@ -40,7 +40,7 @@ const program = (key: string, method: string, path: string, body?: unknown): Pro
     }),
   );
 
-async function addChannel(workspaceId: string, connectorId: 'instagram' | 'youtube' | 'facebook', displayName: string): Promise<string> {
+async function addChannel(workspaceId: string, connectorId: 'instagram' | 'youtube' | 'facebook' | 'sandbox', displayName: string): Promise<string> {
   const id = randomUUID();
   await tdb().dbs.owner.insertInto('channel').values({ id, workspace_id: workspaceId, connector_id: connectorId, external_id: `ext-${id}`, display_name: displayName, handle: displayName.toLowerCase().replace(/\s+/g, '') }).execute();
   return id;
@@ -482,6 +482,41 @@ describe('posting comes first (ADR 0013 §6)', () => {
       for (const a of left) await settle(a);
       if (publishing.length) await stopPublishing(publishing);
     }
+  });
+
+  it('posts to the pretend platform never hold Chrome back, a real one next to them does (ADR 0023)', async () => {
+    const w = tdb().dbs.worker;
+    const demo = await addChannel(ws, 'sandbox', 'Demo');
+    const left: string[] = [];
+    const publishing: string[] = [];
+    try {
+      expect(await postingBusy(w)).toBeNull();
+      // A guest's post in the publisher's hands, and its request on its way, for longer than any other.
+      const pretend = await post(null, demo, { state: 'publishing', verified: false, link: null });
+      publishing.push(pretend);
+      expect(await postingBusy(w)).toBeNull();
+      left.push(await attemptOn(pretend, 'dispatching', new Date(Date.now() - 20 * MIN)));
+      expect(await postingBusy(w)).toBeNull();
+      // A real request on its way still counts, since its own time.
+      const real = await post(null, ig, { state: 'ready', verified: false, link: null });
+      const sentAt = new Date(Date.now() - 2 * MIN);
+      const request = await attemptOn(real, 'dispatching', sentAt);
+      left.push(request);
+      const sending = await postingBusy(w);
+      expect(sending?.what).toBe('sending');
+      expect(Math.abs((sending?.since.getTime() ?? 0) - sentAt.getTime())).toBeLessThan(1000);
+      await settle(request);
+      await tdb().dbs.owner.updateTable('delivery').set({ state: 'needs_review' }).where('id', '=', real).execute();
+      expect(await postingBusy(w)).toBeNull();
+      // So does a real post publishing.
+      const other = await post(null, yt, { state: 'publishing', verified: false, link: null });
+      publishing.push(other);
+      expect(await postingBusy(w)).toMatchObject({ what: 'publishing' });
+    } finally {
+      for (const a of left) await settle(a);
+      if (publishing.length) await stopPublishing(publishing);
+    }
+    expect(await postingBusy(w)).toBeNull();
   });
 
   it('a post publishing that only waits for its recheck (its attempt unknown) does not hold Chrome back; another one publishing still does, and so does the resend (ADR 0021)', async () => {

@@ -12,7 +12,9 @@
  * 3. then claims nothing new and waits for what is still running (an upload, a video
  *    conversion), at most 20 minutes, well inside Hostinger's 30-minute limit for a cron job. The
  *    runs that cron starts meanwhile end at step 1;
- * 4. fetches the dead-man address, if one is set.
+ * 4. lets go of the lock and deletes a few guests whose demo has ended (auth/guest-cleanup.ts, ADR
+ *    0023 §6). After the lock, so that the next run, a few seconds later, never waits for it;
+ * 5. fetches the dead-man address, if one is set.
  *
  * Before the engine starts, a run also looks at each campaign's clips left to post and writes the
  * next-batch reminders (campaign-stock.ts, ADR 0012). That only reads pieces and deliveries; the
@@ -32,14 +34,17 @@
  * account on the database server, and a guessable name would let a stranger hold it.
  */
 import { createHash } from 'node:crypto';
+import { cleanUpGuests } from '../auth/guest-cleanup';
 import { remindNextBatch } from '../campaign-stock';
 import { isMainModule } from '../cli/is-main';
 import { loadConfigOrExit, type Config } from '../config/index';
-import { HttpClient } from '../connectors/http';
+import type { HttpClient } from '../connectors/http';
+import { createOutbound } from '../connectors/outbound';
 import { CONNECTORS } from '../connectors/registry';
 import { createDatabases, setDatabases, withNamedLock, type Databases } from '../db/index';
 import { assertMigrationsCurrent, PendingMigrationsError } from '../db/migrate';
 import { createEngine, type EngineRunSummary } from '../engine/index';
+import { serviceCore } from '../engine/service';
 import { createLogger, setLogger, type Logger } from '../log';
 import { runMaintenance } from '../maintenance/daily';
 import { createMediaService, type MediaService } from '../media/index';
@@ -84,9 +89,10 @@ export async function runPublisher(deps: PublisherDeps, opts: PublisherRunOption
 
   const held = await withNamedLock(dbs.worker, publisherLockPurpose(config.AUTH_SECRET), async (lock) => {
     // The heartbeat also says whether this run sends through the outbound proxy, which is what the
-    // website's doctor compares with its own setting (docs/adr/0008-outbound-proxy.md).
+    // website's doctor compares with its own setting (docs/adr/0008-outbound-proxy.md), and whether
+    // it has the Sandbox on: a guest demo needs that here too (ADR 0023 §7).
     const egress = config.OUTBOUND_PROXY_URL === undefined ? 'direct' : 'proxy';
-    const beat = () => void writeHeartbeat(config.dataDir, PUBLISHER_HEARTBEAT, new Date(), { egress }).catch((err: unknown) => log.warn({ err }, 'could not write the publisher heartbeat'));
+    const beat = () => void writeHeartbeat(config.dataDir, PUBLISHER_HEARTBEAT, new Date(), { egress, sandbox: config.ENABLE_SANDBOX }).catch((err: unknown) => log.warn({ err }, 'could not write the publisher heartbeat'));
     beat();
     const beating = setInterval(beat, HEARTBEAT_EVERY_MS);
     try {
@@ -120,6 +126,10 @@ export async function runPublisher(deps: PublisherDeps, opts: PublisherRunOption
 
   if (!held.acquired) return { ran: false, reason: 'another_run_is_working' };
   if (held.lost) log.warn('the publisher lock was lost during the run (database connection); the run was ended early');
+  else if (!opts.signal?.aborted) {
+    const core = serviceCore({ ...deps, connectors: CONNECTORS, now: () => new Date() });
+    await cleanUpGuests({ db: dbs.worker, core, media, log }).catch((err: unknown) => log.warn({ err }, 'deleting ended guest demos failed; publishing goes on'));
+  }
   return { ran: true, lockLost: held.lost, summary: held.value };
 }
 
@@ -143,8 +153,8 @@ async function main(): Promise<void> {
 
   const dbs = createDatabases(config.runtimeDatabaseUrl, { onError: (err) => log.warn({ err }, 'idle database connection error') });
   setDatabases(dbs);
-  const http = new HttpClient({ log: log.child({ component: 'http' }), ...(config.OUTBOUND_PROXY_URL ? { proxyUrl: config.OUTBOUND_PROXY_URL } : {}) });
-  log.info({ outboundProxy: http.proxyLabel !== null }, 'publisher started');
+  const { http, sandbox } = createOutbound({ config, db: dbs.worker, log });
+  log.info({ outboundProxy: http.proxyLabel !== null, sandbox: sandbox !== undefined }, 'publisher started');
   // The last line of defence against a run that hangs: cron must be able to start a new one.
   const force = setTimeout(() => process.exit(1), PUBLISHER_RUN_MS + PUBLISHER_GRACE_MS + 120_000);
   force.unref();

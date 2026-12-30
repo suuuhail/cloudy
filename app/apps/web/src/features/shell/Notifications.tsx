@@ -5,6 +5,7 @@ import { AlertTriangle, Bell, BellOff, CheckCircle2, Info, XCircle } from 'lucid
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { notificationsQuery, qk } from '../../lib/queries';
+import { useGuest } from '../../lib/session';
 import { relative } from '../../lib/time';
 import { EmptyState, IconButton, Popover, Skeleton, useToast } from '../../components/ui';
 import { ProblemPanel } from '../../components/RouteStates';
@@ -22,6 +23,7 @@ export function NotificationsBell() {
   const qc = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
+  const guest = useGuest();
   const unread = q.data?.unreadCount ?? 0;
 
   const markRead = useMutation({
@@ -35,7 +37,7 @@ export function NotificationsBell() {
     close();
     const s = n.subject;
     if (s?.kind === 'delivery') void navigate({ to: '/deliveries/$id', params: { id: s.id } });
-    else if (s?.kind === 'channel') void navigate({ to: '/channels' });
+    else if (s?.kind === 'channel' && !guest) void navigate({ to: '/channels' });
     else if (s?.kind === 'piece') void navigate({ to: '/compose', search: { pieceId: s.id } });
     else if (s?.kind === 'campaign') void navigate({ to: '/campaigns/$id', params: { id: s.id } });
   };

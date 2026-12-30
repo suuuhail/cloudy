@@ -1,4 +1,4 @@
-import type { DeliverySummary } from '@cloudclipp/shared';
+import { GUEST_MESSAGES, type DeliverySummary } from '@cloudclipp/shared';
 import { DndContext, PointerSensor, TouchSensor, useDraggable, useDroppable, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core';
 import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
@@ -11,7 +11,7 @@ import { cn } from '../../lib/cn';
 import { useDeliveryAction } from '../../lib/delivery-actions';
 import { channelsQuery, deliveriesQuery } from '../../lib/queries';
 import type { CalendarSearch } from '../../lib/search';
-import { useTimeZone } from '../../lib/session';
+import { useGuest, useTimeZone } from '../../lib/session';
 import { STATE_LOOK, toneColor } from '../../lib/states';
 import { atDayMinutes, dayKey, formatTime, fromZoneInputs, minutesOfDay, moveToDayKeepingTime, zoneAbbrev } from '../../lib/time';
 import { useNow } from '../../lib/use-now';
@@ -194,6 +194,7 @@ function MonthCell({ day, anchor, items, tz, todayKey, onMore }: { day: string; 
 /** Calendar (ui.md §3.4): week (15-minute snap) and month views, drag to reschedule, now line, filters. */
 export function CalendarScreen({ search }: { search: CalendarSearch }) {
   const tz = useTimeZone();
+  const guest = useGuest();
   const navigate = useNavigate();
   const toast = useToast();
   const now = useNow(30_000);
@@ -240,6 +241,10 @@ export function CalendarScreen({ search }: { search: CalendarSearch }) {
     if (!at || Math.abs(at.getTime() - new Date(d.dueAt).getTime()) < 60_000) return;
     if (at.getTime() < Date.now()) {
       toast.error('That time has passed', 'Drop it on a future time, or open the post and choose Publish now.');
+      return;
+    }
+    if (guest && at.getTime() >= guest.endsAt) {
+      toast.error(GUEST_MESSAGES.timeLimit);
       return;
     }
     reschedule.mutate({ id: d.id, body: { action: 'reschedule', at: at.toISOString() } });

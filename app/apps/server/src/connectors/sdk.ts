@@ -158,7 +158,7 @@ export interface ConnectorRuntimeConfig {
   instagramGraphVersion: string;
   /** `Linkedin-Version` header value, YYYYMM (LINKEDIN_API_VERSION). */
   linkedinApiVersion: string;
-  /** Base URL of the in-process Sandbox platform (e.g. http://127.0.0.1:8787/sandbox-platform). */
+  /** Base URL of the Sandbox platform, which the HTTP client answers inside the program (sandbox/api.ts). */
   sandboxBaseUrl: string;
 }
 

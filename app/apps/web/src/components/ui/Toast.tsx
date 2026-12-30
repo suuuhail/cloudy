@@ -36,6 +36,8 @@ const ToastContext = createContext<ToastApi | null>(null);
 /** Problem title/detail of any error. */
 export function problemText(err: unknown, fallbackTitle = 'Something went wrong'): { title: string; detail?: string } {
   if (err instanceof ApiError) {
+    // The guest demo's answers are whole sentences for the visitor (ADR 0023): shown as they are.
+    if (err.code?.startsWith('guest_') && err.detail) return { title: err.detail };
     const fields = err.fieldErrors.map((e) => `${e.path}: ${e.message}`).join('; ');
     const detail = [err.detail, fields].filter(Boolean).join(' ');
     return detail ? { title: err.title, detail } : { title: err.title };

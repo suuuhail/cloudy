@@ -17,6 +17,7 @@ import {
   countText,
   IDEMPOTENCY_STRATEGIES,
   SANDBOX_PROFILES,
+  SANDBOX_PERMALINK,
   SANDBOX_TEXT_MAX,
   sandboxChannelSettingsSchema,
   type IdempotencyStrategy,
@@ -54,7 +55,7 @@ const connectOptionsSchema = z.object({
   idempotency: z.enum(IDEMPOTENCY_STRATEGIES).default('native_key'),
 });
 
-function channelSettings(channel: ChannelRef): { profile: string; idempotency: IdempotencyStrategy } {
+function channelSettings(channel: ChannelRef): { profile: string; idempotency: IdempotencyStrategy; scripted?: boolean | undefined } {
   const r = sandboxChannelSettingsSchema.safeParse(channel.settings);
   return r.success ? r.data : { profile: 'reliable', idempotency: 'native_key' };
 }
@@ -70,16 +71,24 @@ export function partKeyFor(partId: string): string {
 }
 
 async function headersFor(ctx: Ctx, part: Pick<PartInput, 'deliveryId'> | null, settings: SandboxSettings | null): Promise<Record<string, string>> {
-  const { profile } = channelSettings(ctx.channel);
-  const h: Record<string, string> = { 'x-sandbox-profile': profile };
-  const key = api.sandboxAccessKey();
-  if (key) h[api.SANDBOX_KEY_HEADER] = key;
+  const { profile, scripted } = channelSettings(ctx.channel);
+  const h: Record<string, string> = {
+    'x-sandbox-profile': profile,
+    [api.SANDBOX_WORKSPACE_HEADER]: ctx.channel.workspaceId,
+    [api.SANDBOX_CHANNEL_HEADER]: ctx.channel.id,
+  };
+  if (scripted) h['x-sandbox-scripted'] = '1';
   if (part) h['x-sandbox-post-key'] = part.deliveryId;
   if (settings?.faults?.length) h['x-sandbox-faults'] = settings.faults.join(',');
   // Channels without a credential have no token (the engine returns '').
   const token = await ctx.getAccessToken();
   if (token) h.authorization = `Bearer ${token}`;
   return h;
+}
+
+/** The headers of a request that asks what became of an earlier one: the platform counts these (the Sandbox feed shows them). */
+async function checkHeadersFor(ctx: Ctx, part: Pick<PartInput, 'id' | 'deliveryId'>): Promise<Record<string, string>> {
+  return { ...(await headersFor(ctx, part, null)), [api.SANDBOX_CHECK_HEADER]: partKeyFor(part.id) };
 }
 
 function call(ctx: Ctx, headers: Record<string, string>, deadlineMs = CALL_DEADLINE_MS): api.SandboxCall {
@@ -121,7 +130,7 @@ function commitOutcome(ctx: Ctx, res: HttpResponse): Outcome {
     // The post for this part already exists: the earlier request did go through.
     const d = errorDetail(res);
     const id = typeof d.id === 'string' ? d.id : typeof d.postId === 'string' ? d.postId : null;
-    if (id) return outcomes.accepted(id, typeof d.permalink === 'string' ? d.permalink : `https://sandbox.invalid/p/${id}`);
+    if (id) return outcomes.accepted(id, typeof d.permalink === 'string' ? d.permalink : `${SANDBOX_PERMALINK}${id}`);
     return outcomes.unknown('The Sandbox says the post exists but gave no id.', undefined, excerpt);
   }
   if (res.status >= 500) return outcomes.unknown(`The Sandbox answered ${res.status}; the post may have been created.`, undefined, excerpt);
@@ -276,7 +285,7 @@ export const sandboxConnector: Connector<SandboxSettings> = {
         // Resend with the same key: the platform replays the original result or creates it now.
         const keyAgeMs = ctx.now().getTime() - attempt.dispatchedAt.getTime();
         if (keyAgeMs > 23 * 3600_000) return { unknowable: true, evidence: { strategy: 'native_key', note: 'The idempotency key is past its retention window.' } };
-        const c = call(ctx, await headersFor(ctx, part, null));
+        const c = call(ctx, await checkHeadersFor(ctx, part));
         // A natively scheduled post (sent well before its due time) is resent with the same publish time.
         const native = part.dueAt.getTime() > attempt.dispatchedAt.getTime() + 60_000 && part.dueAt.getTime() > ctx.now().getTime() + 30_000;
         try {
@@ -297,7 +306,7 @@ export const sandboxConnector: Connector<SandboxSettings> = {
         }
       }
       case 'record_key': {
-        const c = call(ctx, await headersFor(ctx, null, null), READ_DEADLINE_MS);
+        const c = call(ctx, await checkHeadersFor(ctx, part), READ_DEADLINE_MS);
         const res = await api.getRecord(c, account, recordKeyFor(part.id)).catch((err: unknown) => {
           throw err instanceof HttpTransportError ? new ConnectorError('transient', 'Could not reach the Sandbox.') : err;
         });
@@ -311,7 +320,7 @@ export const sandboxConnector: Connector<SandboxSettings> = {
       case 'container': {
         const containerId = typeof preparedRef?.containerId === 'string' ? preparedRef.containerId : null;
         if (!containerId) return { absent: true, reprepare: true };
-        const c = call(ctx, await headersFor(ctx, null, null), READ_DEADLINE_MS);
+        const c = call(ctx, await checkHeadersFor(ctx, part), READ_DEADLINE_MS);
         const res = await api.getContainer(c, containerId).catch((err: unknown) => {
           throw err instanceof HttpTransportError ? new ConnectorError('transient', 'Could not reach the Sandbox.') : err;
         });
@@ -319,7 +328,8 @@ export const sandboxConnector: Connector<SandboxSettings> = {
         if (!res.ok) throw readFailure(res, 'Container read failed');
         const b = body(res);
         if (b.status === 'PUBLISHED' && typeof b.postId === 'string' && b.postId) {
-          const post = await api.getPost(c, b.postId).catch(() => null);
+          // Only for the link: the container already answered the question, so this is not another check.
+          const post = await api.getPost(call(ctx, await headersFor(ctx, null, null), READ_DEADLINE_MS), b.postId).catch(() => null);
           const pb = post?.ok ? body(post) : {};
           return { found: { platformId: platformId(b.postId), ...(typeof pb.permalink === 'string' ? { permalink: pb.permalink } : {}) } };
         }
@@ -329,7 +339,7 @@ export const sandboxConnector: Connector<SandboxSettings> = {
         return { unknowable: true, evidence: { strategy: 'container', status: typeof b.status === 'string' ? b.status : 'unknown' } };
       }
       case 'lookup': {
-        const c = call(ctx, await headersFor(ctx, null, null), READ_DEADLINE_MS);
+        const c = call(ctx, await checkHeadersFor(ctx, part), READ_DEADLINE_MS);
         const since = new Date(attempt.dispatchedAt.getTime() - 2 * 60_000);
         const res = await api.listRecent(c, account, since, 100).catch((err: unknown) => {
           throw err instanceof HttpTransportError ? new ConnectorError('transient', 'Could not reach the Sandbox.') : err;

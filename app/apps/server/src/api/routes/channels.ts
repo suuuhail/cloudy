@@ -2,7 +2,8 @@
  * Connectors and channels, first-run.md §8. Also exports the helpers the connect routes share
  * (channel DTO, saving a connected channel, the single-flight refresh, route contexts).
  *
- * GET    /api/connectors              -> listConnectorsResponseSchema (manifests via settingsJsonSchema(); setup status)
+ * GET    /api/connectors              -> listConnectorsResponseSchema (manifests via settingsJsonSchema(); setup status;
+ *                                       a guest of the demo sees only the Sandbox, ADR 0023)
  * GET    /api/channels                -> listChannelsResponseSchema (health, token expiry, quota)
  * DELETE /api/channels/:id            -> 204, soft delete; 409 while deliveries are active or in flight
  * POST   /api/channels/:id/refresh    -> channelResponseSchema (force a token refresh)
@@ -29,6 +30,7 @@ import {
   audioSearchResponseSchema,
   placeSearchQuerySchema,
   placeSearchResponseSchema,
+  sandboxPlatform,
   settingsJsonSchema,
   type Channel,
   type ChannelHealth,
@@ -571,7 +573,11 @@ async function connectorInfos(deps: AppDeps, isOwner: boolean): Promise<Connecto
 export function channelRoutes(deps: AppDeps): Hono<AppEnv> {
   const r = new Hono<AppEnv>();
 
-  r.get('/api/connectors', async (c) => respond(c, listConnectorsResponseSchema, { items: await connectorInfos(deps, c.var.isOwner) }));
+  r.get('/api/connectors', async (c) => {
+    const items = await connectorInfos(deps, c.var.isOwner);
+    // Which platforms this Cloudy is set up for is not a visitor's business.
+    return respond(c, listConnectorsResponseSchema, { items: c.var.guest ? items.filter((i) => i.id === sandboxPlatform.id) : items });
+  });
 
   r.get('/api/channels', async (c) => {
     // Channels of connectors that are not offered (the Sandbox when ENABLE_SANDBOX is off) are hidden.

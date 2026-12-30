@@ -30,6 +30,7 @@ import {
   type SignUpBody,
 } from '@cloudclipp/shared';
 import type { z } from 'zod';
+import { forgetGuestDemo, rememberGuestDemo } from './guest';
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -251,18 +252,27 @@ export const authApi = {
    * Creates an account and sends the browser time zone for the new workspace. The first account
    * (the owner) needs the setup key on a hosted install; every later one an invite code (ADR 0009).
    */
-  signUp(body: Omit<SignUpBody, 'timezone'>, keys: { setupKey?: string; invite?: string } = {}) {
+  async signUp(body: Omit<SignUpBody, 'timezone'>, keys: { setupKey?: string; invite?: string } = {}): Promise<void> {
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return authPost(
+    await authPost(
       'sign-up/email',
       { ...body, timezone },
       { [TIMEZONE_HEADER]: timezone, ...(keys.setupKey ? { [SETUP_KEY_HEADER]: keys.setupKey } : {}), ...(keys.invite ? { [INVITE_HEADER]: keys.invite } : {}) },
     );
+    forgetGuestDemo();
   },
-  signIn(body: SignInBody) {
-    return authPost('sign-in/email', body);
+  async signIn(body: SignInBody): Promise<void> {
+    await authPost('sign-in/email', body);
+    forgetGuestDemo();
   },
-  signOut() {
-    return authPost('sign-out', {});
+  /** "Try it as a guest" (ADR 0023): no account, a day long. Goes on with this browser's demo if it still runs. */
+  async startGuestDemo(): Promise<void> {
+    await authPost('sign-in/anonymous', {}, { [TIMEZONE_HEADER]: Intl.DateTimeFormat().resolvedOptions().timeZone });
+    rememberGuestDemo();
+  },
+  /** For a guest, this ends the demo for good. */
+  async signOut(): Promise<void> {
+    await authPost('sign-out', {});
+    forgetGuestDemo();
   },
 };

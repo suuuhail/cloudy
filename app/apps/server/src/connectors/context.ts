@@ -20,16 +20,16 @@ import type { Config } from '../config/index';
 import type { ChannelRow } from '../db/types';
 import type { Logger } from '../log';
 import type { HttpClient } from './http';
-import { sandboxBaseUrl } from './sandbox/api';
+import { SANDBOX_BASE_URL } from './sandbox/api';
 import type { AppCredentialAccess, ChannelRef, ConnectCtx, ConnectorRuntimeConfig, Ctx, MediaHelpers, PreparedRef, RefreshCtx } from './sdk';
 
-export function connectorRuntimeConfig(config: Pick<Config, 'APP_URL' | 'MEDIA_PUBLIC_URL' | 'INSTAGRAM_GRAPH_VERSION' | 'LINKEDIN_API_VERSION' | 'PORT'>): ConnectorRuntimeConfig {
+export function connectorRuntimeConfig(config: Pick<Config, 'APP_URL' | 'MEDIA_PUBLIC_URL' | 'INSTAGRAM_GRAPH_VERSION' | 'LINKEDIN_API_VERSION'>): ConnectorRuntimeConfig {
   return {
     appUrl: config.APP_URL,
     mediaPublicUrl: config.MEDIA_PUBLIC_URL,
     instagramGraphVersion: config.INSTAGRAM_GRAPH_VERSION,
     linkedinApiVersion: config.LINKEDIN_API_VERSION,
-    sandboxBaseUrl: sandboxBaseUrl(config.PORT),
+    sandboxBaseUrl: SANDBOX_BASE_URL,
   };
 }
 

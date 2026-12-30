@@ -13,7 +13,8 @@
  * An API key (ADR 0011) reads with `read`. With `schedule` it may publish now, reschedule,
  * unschedule and cancel. The other actions settle what the engine leaves to a person (a post
  * whose outcome is unclear, a missed one to resume, the rest of a thread to skip: engine.md I11),
- * so they need the signed-in user.
+ * so they need the signed-in user. A guest of the demo (ADR 0023) may publish now, reschedule (to a
+ * time before the demo ends) and cancel.
  */
 import { Hono } from 'hono';
 import {
@@ -31,6 +32,7 @@ import { serviceCore } from '../../engine/service';
 import { attemptDto, channelDto, deliverySummaries, deliverySummary, partDto, stateChangeDto, validationList } from '../../engine/views';
 import { deliveryHasFreedFile } from '../../media/index';
 import { withSubmissions } from '../../submissions/store';
+import { checkGuestAction } from '../guest-rules';
 import { problems } from '../problem';
 import type { AppDeps, AppEnv } from '../types';
 import { parseJson, parseQuery, respond, uuidParam } from '../validate';
@@ -101,6 +103,7 @@ export function deliveryRoutes(deps: AppDeps): Hono<AppEnv> {
     if (c.var.apiKey && !KEY_ACTIONS.has(body.action)) {
       throw problems.forbidden('An API key cannot take this action. It is a decision for you in the app.', { code: 'key_not_allowed' });
     }
+    if (c.var.guest) checkGuestAction(c.var.guest, body);
     const workspaceId = c.var.workspaceId;
     try {
       const delivery = await withWorkspaceOn(deps.dbs.app, workspaceId, async (trx) => {

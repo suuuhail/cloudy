@@ -1,11 +1,12 @@
 /**
- * Sandbox feed for the dev-only "Sandbox feed" page (ui.md §3.8). Mounted only when ENABLE_SANDBOX.
+ * Sandbox feed for the "Sandbox feed" page (ui.md §3.8). Mounted only when ENABLE_SANDBOX.
  *
  * GET /api/sandbox/feed?channelId  -> sandboxFeedResponseSchema
- *   Posts the in-process fake platform holds for this workspace's Sandbox channels, newest first,
- *   with per-part request counters (proof of no duplicates).
+ *   Posts the Sandbox holds for this workspace's Sandbox channels, newest first (at most 500), each
+ *   with what Cloudy asked the platform about it: the proof that nothing went out twice.
  *
- * The fake platform itself is mounted at /sandbox-platform/* (no session, no Origin check) by api/app.ts.
+ * The platform's posts are in the database (connectors/sandbox/db-store.ts), so this shows what the
+ * cron publisher sent as well.
  */
 import { Hono } from 'hono';
 import { sandboxFeedQuerySchema, sandboxFeedResponseSchema, sandboxPlatform, type SandboxPost } from '@cloudclipp/shared';
@@ -13,6 +14,8 @@ import { withWorkspaceOn } from '../../db/index';
 import { ProblemError } from '../problem';
 import type { AppDeps, AppEnv } from '../types';
 import { parseQuery, respond } from '../validate';
+
+const FEED_MAX = 500;
 
 export function sandboxRoutes(deps: AppDeps): Hono<AppEnv> {
   const r = new Hono<AppEnv>();
@@ -27,35 +30,16 @@ export function sandboxRoutes(deps: AppDeps): Hono<AppEnv> {
       if (q.channelId) query = query.where('id', '=', q.channelId);
       return query.execute();
     });
-    const byAccount = new Map(channels.map((ch) => [ch.external_id, ch.id]));
-    const counters = platform.counters();
-    const posts: SandboxPost[] = platform
-      .posts({ accounts: [...byAccount.keys()] })
-      .reverse()
-      .slice(0, 500)
-      .flatMap((p) => {
-        const channelId = byAccount.get(p.account);
-        if (!channelId) return [];
-        return [
-          {
-            id: p.id,
-            channelId,
-            partKey: p.partKey,
-            kind: p.kind,
-            parentId: p.parentId,
-            text: p.text,
-            mediaCount: p.mediaCount,
-            permalink: p.permalink,
-            createdAt: p.createdAt,
-            visibleAt: p.visibleAt,
-            requestCount: counters.requestsByPartKey[p.partKey] ?? 0,
-            postsForPartKey: counters.postsByPartKey[p.partKey] ?? 0,
-          },
-        ];
-      });
-    const keys = new Set(posts.map((p) => p.partKey));
-    const duplicatePartKeys = [...keys].filter((k) => (counters.postsByPartKey[k] ?? 0) > 1).length;
-    return respond(c, sandboxFeedResponseSchema, { posts, counters: { requestsByEndpoint: counters.requestsByEndpoint, duplicatePartKeys } });
+    const held = await platform.feed({ workspaceId, channels: channels.map((ch) => ({ id: ch.id, account: ch.external_id })), limit: FEED_MAX });
+    const posts: SandboxPost[] = held.map(({ requests, checks, waits, postsForPart, ...post }) => ({
+      ...post,
+      requestCount: requests,
+      checkCount: checks,
+      waitCount: waits,
+      postsForPartKey: postsForPart,
+    }));
+    const duplicatePartKeys = new Set(posts.filter((p) => p.postsForPartKey > 1).map((p) => p.partKey)).size;
+    return respond(c, sandboxFeedResponseSchema, { posts, counters: { duplicatePartKeys } });
   });
 
   return r;

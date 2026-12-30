@@ -7,8 +7,9 @@ import { ChannelAvatar, channelLabel } from '../../components/ChannelAvatar';
 import { CopyButton } from '../../components/CopyButton';
 import { ProblemPanel } from '../../components/RouteStates';
 import { buttonClass, Chip, EmptyState, GlassPanel, Select, StateChip, ToggleChip, Tooltip } from '../../components/ui';
+import { cn } from '../../lib/cn';
 import { channelsQuery, deliveriesQuery } from '../../lib/queries';
-import { useTimeZone } from '../../lib/session';
+import { useGuest, useTimeZone } from '../../lib/session';
 import { STATE_LOOK, VERIFICATION_LOOK } from '../../lib/states';
 import { formatDateTime, zoneAbbrev } from '../../lib/time';
 import type { DeliveriesSearch } from '../../lib/search';
@@ -33,6 +34,8 @@ export function parseStates(v: string | undefined): DeliveryState[] {
 /** Deliveries list (ui.md §3.5): filterable table with state, channel, due time, caption and verification. */
 export function DeliveriesScreen({ search }: { search: DeliveriesSearch }) {
   const tz = useTimeZone();
+  // Campaigns and their submissions are not part of the guest demo (ADR 0023).
+  const guest = useGuest() !== null;
   const navigate = useNavigate();
   const states = parseStates(search.state);
   const channels = useSuspenseQuery(channelsQuery).data.items;
@@ -106,7 +109,7 @@ export function DeliveriesScreen({ search }: { search: DeliveriesSearch }) {
           </EmptyState>
         ) : (
           <div className="cc-scroll overflow-x-auto">
-            <table className="w-full min-w-[62rem] text-left text-sm">
+            <table className={cn('w-full text-left text-sm', guest ? 'min-w-[44rem]' : 'min-w-[62rem]')}>
               <caption className="sr-only">Deliveries, newest due time first. Times in {tz}.</caption>
               <thead className="border-b border-hairline bg-white/50 text-[11px] font-bold tracking-wider text-muted-strong uppercase">
                 <tr>
@@ -122,12 +125,16 @@ export function DeliveriesScreen({ search }: { search: DeliveriesSearch }) {
                   <th scope="col" className="px-4 py-3">
                     Caption
                   </th>
-                  <th scope="col" className="px-4 py-3">
-                    Campaign
-                  </th>
-                  <th scope="col" className="px-4 py-3">
-                    Submission
-                  </th>
+                  {guest ? null : (
+                    <>
+                      <th scope="col" className="px-4 py-3">
+                        Campaign
+                      </th>
+                      <th scope="col" className="px-4 py-3">
+                        Submission
+                      </th>
+                    </>
+                  )}
                   <th scope="col" className="px-4 py-3 text-center">
                     <span className="sr-only">Verification</span>
                     <BadgeCheck size={14} aria-hidden="true" className="inline" />
@@ -154,20 +161,24 @@ export function DeliveriesScreen({ search }: { search: DeliveriesSearch }) {
                         {d.captionSnippet || '—'}
                       </Link>
                     </td>
-                    <td className="max-w-[12rem] px-4 py-2.5">
-                      {d.campaign ? (
-                        <Chip tone={d.campaign.removed ? 'slate' : 'violet'} className="max-w-full" title={d.campaign.removed ? `${d.campaign.name} (removed from your list)` : d.campaign.name}>
-                          <span className="truncate">{d.campaign.name}</span>
-                        </Chip>
-                      ) : (
-                        <span className="text-muted-strong" aria-label="No campaign">
-                          —
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <SubmissionCell submission={d.submission ?? null} />
-                    </td>
+                    {guest ? null : (
+                      <>
+                        <td className="max-w-[12rem] px-4 py-2.5">
+                          {d.campaign ? (
+                            <Chip tone={d.campaign.removed ? 'slate' : 'violet'} className="max-w-full" title={d.campaign.removed ? `${d.campaign.name} (removed from your list)` : d.campaign.name}>
+                              <span className="truncate">{d.campaign.name}</span>
+                            </Chip>
+                          ) : (
+                            <span className="text-muted-strong" aria-label="No campaign">
+                              —
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <SubmissionCell submission={d.submission ?? null} />
+                        </td>
+                      </>
+                    )}
                     <td className="px-4 py-2.5 text-center">
                       <Tooltip content={VERIFICATION_LOOK[d.verification].label}>
                         <span tabIndex={0} className="cc-focus inline-flex rounded-md p-0.5" aria-label={VERIFICATION_LOOK[d.verification].label}>

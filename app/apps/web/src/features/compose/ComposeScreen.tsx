@@ -1,7 +1,7 @@
 import { targetResultSchema, videoProbeSchema, type Channel, type CreatePieceResponse, type MediaAssetResponse, type PieceDetailResponse, type TargetResult } from '@cloudclipp/shared';
 import { useMutation, useQueries, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
-import { CalendarDays, CheckCircle2, Eye, HardDriveDownload, ListChecks, PenLine, Rocket, RotateCcw, SquarePen } from 'lucide-react';
+import { CalendarDays, CheckCircle2, Eye, FlaskConical, HardDriveDownload, ListChecks, PenLine, Rocket, RotateCcw, SquarePen } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import { CampaignField } from '../../components/CampaignField';
@@ -12,7 +12,7 @@ import { api, ApiError } from '../../lib/api';
 import { connectorUi } from '../../lib/connector-ui';
 import { EMPTY_DOC } from '../../lib/doc';
 import { channelsQuery, mediaQuery, pieceQuery, qk } from '../../lib/queries';
-import { useTimeZone } from '../../lib/session';
+import { useGuest, useTimeZone } from '../../lib/session';
 import { formatDateTime, formatTime, fromZoneInputs } from '../../lib/time';
 import { useNow } from '../../lib/use-now';
 import { ChannelPicker } from './ChannelPicker';
@@ -34,6 +34,7 @@ import {
   toPatchBody,
   type AssetBrief,
   type ComposeDraft,
+  type ScheduleMode,
   type TargetDraft,
 } from './draft';
 import { Editor, type EditorHandle } from './Editor';
@@ -52,9 +53,8 @@ const TABS_ID = 'compose-tabs';
 
 type Outcome = { kind: 'launch' | 'draft'; created?: CreatePieceResponse; edited?: PieceDetailResponse };
 
-function initialState(pieceId: string | undefined, piece: PieceDetailResponse | undefined, tz: string, channels: readonly Channel[]): { draft: ComposeDraft; base: ComposeDraft; restoredAt: number | null } {
-  const base = piece ? draftFromPiece(piece, tz) : emptyDraft(tz);
-  const stored = loadStoredDraft(draftStorageKey(pieceId));
+function initialState(base: ComposeDraft, storageKey: string, piece: PieceDetailResponse | undefined, channels: readonly Channel[]): { draft: ComposeDraft; base: ComposeDraft; restoredAt: number | null } {
+  const stored = loadStoredDraft(storageKey);
   const newer = stored && (!piece || stored.savedAt > Date.parse(piece.piece.updatedAt));
   if (stored && newer && isMeaningful(stored.draft)) {
     const ids = new Set(channels.map((c) => c.id));
@@ -64,9 +64,13 @@ function initialState(pieceId: string | undefined, piece: PieceDetailResponse | 
   return { base, draft: base, restoredAt: null };
 }
 
-/** Compose (ui.md §3.3): channel chips, shared editor, per-channel tabs, media, schedule, previews, issues. */
+/**
+ * Compose (ui.md §3.3): channel chips, shared editor, per-channel tabs, media, schedule, previews, issues.
+ * For a guest of the demo (ADR 0023): text only, so without media, campaign and platform settings.
+ */
 export function ComposeScreen({ pieceId }: { pieceId?: string }) {
   const tz = useTimeZone();
+  const guest = useGuest();
   const qc = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
@@ -74,9 +78,13 @@ export function ComposeScreen({ pieceId }: { pieceId?: string }) {
   const channels = useSuspenseQuery(channelsQuery).data.items;
   const pieceQ = useQuery({ ...pieceQuery(pieceId ?? '00000000-0000-4000-8000-000000000000'), enabled: Boolean(pieceId), refetchOnWindowFocus: false });
   const piece = pieceId ? pieceQ.data : undefined;
-  const storageKey = draftStorageKey(pieceId);
+  const storageKey = draftStorageKey(pieceId, guest !== null);
+  // A visitor wants to see a post go out, not to wait half an hour for it.
+  const startMode: ScheduleMode = guest ? 'now' : 'at';
+  const blankDraft = () => emptyDraft(tz, startMode);
+  const savedDraft = () => (piece ? draftFromPiece(piece, tz, Date.now(), startMode) : blankDraft());
 
-  const [init] = useState(() => initialState(pieceId, piece, tz, channels));
+  const [init] = useState(() => initialState(savedDraft(), storageKey, piece, channels));
   const [draft, setDraft] = useState<ComposeDraft>(init.draft);
   const [tab, setTab] = useState<string>('shared');
   const [savedAt, setSavedAt] = useState<number | null>(init.restoredAt);
@@ -176,9 +184,9 @@ export function ComposeScreen({ pieceId }: { pieceId?: string }) {
   const selected = draft.channelIds.map((id) => channels.find((c) => c.id === id)).filter((c): c is Channel => Boolean(c));
   const scheduledAt = draft.schedule.mode === 'at' ? fromZoneInputs(draft.schedule.date, draft.schedule.time, tz) : null;
   const issues = useMemo(
-    () => collectIssues({ draft, channels, media: mediaInfos, uploading: uploads.busy, scheduledAt, now, serverResults }),
+    () => collectIssues({ draft, channels, media: mediaInfos, uploading: uploads.busy, scheduledAt, now, serverResults, guest }),
     // mediaInfos is derived from the queries; its signature covers it
-    [draft, channels, mediaQs.map((q) => q.dataUpdatedAt).join(','), uploads.busy, scheduledAt?.getTime(), now, serverResults], // eslint-disable-line react-hooks/exhaustive-deps
+    [draft, channels, mediaQs.map((q) => q.dataUpdatedAt).join(','), uploads.busy, scheduledAt?.getTime(), now, serverResults, guest], // eslint-disable-line react-hooks/exhaustive-deps
   );
   const blocked = hasBlocking(issues);
   const scheduleNotes = selected.flatMap((ch) => {
@@ -302,7 +310,7 @@ export function ComposeScreen({ pieceId }: { pieceId?: string }) {
             {savedAt ? `Saved on this device · ${formatTime(savedAt, tz)}` : 'Autosaves on this device'}
           </p>
           {isMeaningful(draft) ? (
-            <button type="button" onClick={() => reset(pieceId && piece ? draftFromPiece(piece, tz) : emptyDraft(tz))} className="cc-focus inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-bold text-ink-2 hover:bg-white/70 hover:text-ink">
+            <button type="button" onClick={() => reset(savedDraft())} className="cc-focus inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-bold text-ink-2 hover:bg-white/70 hover:text-ink">
               <RotateCcw size={13} aria-hidden="true" /> {pieceId ? 'Revert changes' : 'Start over'}
             </button>
           ) : null}
@@ -349,26 +357,28 @@ export function ComposeScreen({ pieceId }: { pieceId?: string }) {
                   showError={(k) => showAllErrors || touched.has(`${activeChannel.id}:${k}`)}
                   assets={formAssets}
                   videos={mediaInfos.flatMap((m) => (m.video ? [m.video] : []))}
+                  textOnly={guest !== null}
                 />
               </TabPanel>
             ) : null}
           </GlassPanel>
 
-          <GlassPanel as="section" aria-labelledby="media-title">
-            <PanelTitle>
-              <span id="media-title">Media</span>
-            </PanelTitle>
-            <MediaTray
-              entries={entries}
-              uploads={uploads.items}
-              channels={selected}
-              onFiles={uploads.start}
-              onCancelUpload={uploads.cancel}
-              onReorder={(ids) => update((d) => ({ ...d, assetIds: ids }))}
-              onRemove={(id) => update((d) => ({ ...d, assetIds: d.assetIds.filter((x) => x !== id) }))}
-            />
-          </GlassPanel>
-
+          {guest ? null : (
+            <GlassPanel as="section" aria-labelledby="media-title">
+              <PanelTitle>
+                <span id="media-title">Media</span>
+              </PanelTitle>
+              <MediaTray
+                entries={entries}
+                uploads={uploads.items}
+                channels={selected}
+                onFiles={uploads.start}
+                onCancelUpload={uploads.cancel}
+                onReorder={(ids) => update((d) => ({ ...d, assetIds: ids }))}
+                onRemove={(id) => update((d) => ({ ...d, assetIds: d.assetIds.filter((x) => x !== id) }))}
+              />
+            </GlassPanel>
+          )}
         </div>
 
         <div className="min-w-0 space-y-5">
@@ -382,7 +392,7 @@ export function ComposeScreen({ pieceId }: { pieceId?: string }) {
               when={{ date: draft.schedule.date, time: draft.schedule.time }}
               onWhenChange={(v) => update((d) => ({ ...d, schedule: { ...d.schedule, ...v } }))}
               timeZone={tz}
-              whenError={issues.find((i) => i.id === 'when' || i.id === 'past')?.message ?? null}
+              whenError={issues.find((i) => i.id === 'when' || i.id === 'past' || i.id === 'guest-time')?.message ?? null}
               notes={scheduleNotes}
               canLaunch={!blocked}
               launching={submit.isPending && submit.variables === 'launch'}
@@ -392,7 +402,7 @@ export function ComposeScreen({ pieceId }: { pieceId?: string }) {
               burstKey={burst}
               editing={Boolean(pieceId)}
               lockedReasonId="compose-issues-title"
-              extra={<CampaignField value={draft.campaignId} onChange={(campaignId) => update((d) => ({ ...d, campaignId }))} existing={piece?.piece.campaign ?? null} />}
+              extra={guest ? null : <CampaignField value={draft.campaignId} onChange={(campaignId) => update((d) => ({ ...d, campaignId }))} existing={piece?.piece.campaign ?? null} />}
             />
           </GlassPanel>
           <GlassPanel as="section" aria-labelledby="compose-issues-title">
@@ -442,16 +452,22 @@ export function ComposeScreen({ pieceId }: { pieceId?: string }) {
         description={outcome?.kind === 'launch' && draft.schedule.mode === 'at' && scheduledAt ? `Goes out ${formatDateTime(scheduledAt, tz)} (${tz}).` : 'Each channel has its own delivery you can follow.'}
         footer={
           <>
-            <Link to="/calendar" className={buttonClass({ variant: 'ghost' })}>
-              <CalendarDays size={16} aria-hidden="true" /> Calendar
-            </Link>
+            {guest && draft.schedule.mode === 'now' ? (
+              <Link to="/sandbox" className={buttonClass({ variant: 'ghost' })}>
+                <FlaskConical size={16} aria-hidden="true" /> Sandbox feed
+              </Link>
+            ) : (
+              <Link to="/calendar" className={buttonClass({ variant: 'ghost' })}>
+                <CalendarDays size={16} aria-hidden="true" /> Calendar
+              </Link>
+            )}
             <button
               type="button"
               className={buttonClass({ variant: 'primary' })}
               onClick={() => {
                 setOutcome(null);
                 if (pieceId) void navigate({ to: '/compose' });
-                else reset(emptyDraft(tz));
+                else reset(blankDraft());
               }}
             >
               <SquarePen size={16} aria-hidden="true" /> Write another
@@ -494,6 +510,7 @@ function ChannelTab({
   showError,
   assets,
   videos,
+  textOnly,
 }: {
   channel: Channel;
   draft: ComposeDraft;
@@ -504,6 +521,8 @@ function ChannelTab({
   showError: (key: string) => boolean;
   assets: readonly { id: string; kind: 'image' | 'video'; name: string }[];
   videos: readonly NonNullable<MediaInfo['video']>[];
+  /** A guest of the demo has no platform settings (ADR 0023 §5). */
+  textOnly: boolean;
 }) {
   const ui = connectorUi(channel.connectorId);
   const settings = target?.settings ?? {};
@@ -522,7 +541,7 @@ function ChannelTab({
         ) : null}
       </div>
       <Counters id={`counters-${channel.id}`} channels={[channel]} textFor={() => effectiveText(draft, target)} settingsFor={() => settings} />
-      <SettingsForm connectorId={channel.connectorId} channelId={channel.id} settings={settings} onChange={onSetting} errors={errors} assets={assets} />
+      {textOnly ? null : <SettingsForm connectorId={channel.connectorId} channelId={channel.id} settings={settings} onChange={onSetting} errors={errors} assets={assets} />}
       {mode || notes.length ? (
         <div className="space-y-1.5 rounded-control bg-cyan-50/60 p-3 text-xs text-ink-2">
           {mode ? (

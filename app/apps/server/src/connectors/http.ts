@@ -19,6 +19,9 @@
  *   A failure while the tunnel is being built (the proxy is unreachable, refuses the login or the
  *   destination, or hangs up) is `sent: 'no'`: no byte of the request has left. Anything after
  *   that is classified as without a proxy. The proxy's login is never logged or put in an error.
+ * - **One address may be answered inside this program** (`local`, the Sandbox's: ADR 0023 §7): no
+ *   network, no proxy. Never for a URL that comes from a user. A name under `.invalid` that is not
+ *   answered here fails as `sent: 'no'` without a connection: such a name never exists.
  * - Logs method, host, path (query removed), status and duration. Never headers or bodies.
  * - `fetch` is injectable for tests.
  */
@@ -282,6 +285,12 @@ function isLoopbackHost(hostname: string): boolean {
   return false;
 }
 
+/** A name that can never exist (`.invalid`, RFC 6761): the Sandbox's address in a program that does not run it. */
+function isImpossibleHost(hostname: string): boolean {
+  const host = hostname.replace(/\.$/, '').toLowerCase();
+  return host === 'invalid' || host.endsWith('.invalid');
+}
+
 /** Socket codes of a proxy that cannot be reached: through a proxy this process never connects to the platform itself. */
 const PROXY_UNREACHABLE_CODES = new Set([
   'ECONNREFUSED',
@@ -374,9 +383,18 @@ export function responseExcerpt(res: Pick<HttpResponse, 'text'>, maxBytes = 2048
   return cut + '...';
 }
 
+/** An address this program answers itself, in place of a platform on the network. */
+export interface LocalAddress {
+  /** `http://host`, compared exactly. */
+  origin: string;
+  fetch: FetchLike;
+}
+
 export interface HttpClientOptions {
   /** Injected fetch (tests). Default: undici fetch. */
   fetch?: FetchLike;
+  /** The Sandbox's address and this program's copy of it (connectors/sandbox/platform.ts, `sandboxAddress`). */
+  local?: LocalAddress;
   log?: Logger;
   now?: () => Date;
   /** Override sleeping between GET retries (tests). */
@@ -398,8 +416,13 @@ export class HttpClient {
   readonly #guardedAgent: Agent | undefined;
   readonly #proxyAgent: ProxyAgent | undefined;
   readonly #proxyLabel: string | null;
+  readonly #local: LocalAddress | undefined;
+  /** This client opens connections (no `fetch` was injected). */
+  readonly #connects: boolean;
 
   constructor(opts: HttpClientOptions = {}) {
+    this.#local = opts.local;
+    this.#connects = opts.fetch === undefined;
     this.#log = opts.log;
     this.#now = opts.now ?? (() => new Date());
     this.#sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -437,6 +460,11 @@ export class HttpClient {
       if (isIP(host) && isBlockedAddress(host)) throw new OutboundAddressError(host, host);
       if (host === 'localhost' || host.endsWith('.localhost')) throw new OutboundAddressError(host, 'loopback');
     }
+    // The one address answered here. A URL that came from a user (guard) never is.
+    const local = this.#local !== undefined && req.guard === undefined && url.origin === this.#local.origin ? this.#local : undefined;
+    if (!local && this.#connects && isImpossibleHost(url.hostname)) {
+      throw new HttpTransportError(`${url.hostname} is not an address: nothing was sent`, { sent: 'no', phase: 'connect', code: 'ENOTFOUND' });
+    }
 
     const headers: Record<string, string> = { 'user-agent': 'CloudClipp/0.1', ...(req.headers ?? {}) };
     let body: HttpBody | undefined;
@@ -459,8 +487,8 @@ export class HttpClient {
     const started = Date.now();
     const deadlineAt = started + req.deadlineMs;
     // Through the proxy unless the destination is this machine. With a proxy set there is no other way out.
-    const viaProxy = this.#proxyAgent !== undefined && !isLoopbackHost(url.hostname);
-    const logBase = { op: req.op, method: req.method, host: url.host, path: loggablePath(url), ...(viaProxy ? { proxy: true } : {}) };
+    const viaProxy = !local && this.#proxyAgent !== undefined && !isLoopbackHost(url.hostname);
+    const logBase = { op: req.op, method: req.method, host: url.host, path: loggablePath(url), ...(viaProxy ? { proxy: true } : {}), ...(local ? { local: true } : {}) };
 
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -482,9 +510,9 @@ export class HttpClient {
         // makes impossible: the proxy resolves them, outside this machine's network. What stays is
         // the check above for literal private addresses and local names, which runs for every
         // request, and each connector's rule that a platform answer's address is the platform's own.
-        const agent = viaProxy ? this.#proxyAgent : req.guard === 'public' ? this.#guardedAgent : this.#platformAgent;
+        const agent = local ? undefined : viaProxy ? this.#proxyAgent : req.guard === 'public' ? this.#guardedAgent : this.#platformAgent;
         if (agent) init.dispatcher = agent;
-        const res = await this.#fetch(url.toString(), init);
+        const res = await (local?.fetch ?? this.#fetch)(url.toString(), init);
         let text: string | undefined;
         if (req.method === 'HEAD' || req.parse === 'none') {
           // Not wanted: drop it, so the connection is freed and nothing is buffered.

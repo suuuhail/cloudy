@@ -41,10 +41,18 @@ export const SANDBOX_FAULTS = [
 export type SandboxFault = (typeof SANDBOX_FAULTS)[number];
 
 export const SANDBOX_TEXT_MAX = 500;
+/** What the pretend platform's post addresses start with. They lead nowhere: its posts are in the Sandbox feed. */
+export const SANDBOX_PERMALINK = 'https://sandbox.invalid/p/';
 
 export const sandboxChannelSettingsSchema = z.object({
   profile: z.enum(SANDBOX_PROFILES).default('reliable'),
   idempotency: z.enum(IDEMPOTENCY_STRATEGIES).default('native_key'),
+  /**
+   * The profile shows what it is known for on the first request of every post, and only there, in
+   * place of the dice: a guest demo then always shows a lost reply (ADR 0023 §7). Set by Cloudy on
+   * a guest's channels; not offered when a channel is connected by hand.
+   */
+  scripted: z.boolean().optional(),
 });
 export type SandboxChannelSettings = z.output<typeof sandboxChannelSettingsSchema>;
 

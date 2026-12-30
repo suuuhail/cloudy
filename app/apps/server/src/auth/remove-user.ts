@@ -1,5 +1,6 @@
 /**
- * Deleting an invited user from the owner's Users page (ADR 0009 §3).
+ * Deleting an invited user from the owner's Users page (ADR 0009 §3), or a guest whose demo has
+ * ended (ADR 0023 §6, ./guest-cleanup.ts).
  *
  * Steps, in order. Each is safe to run again when a later one fails, so the owner can simply try
  * again:
@@ -13,7 +14,7 @@
  * 4. The rows of their workspace are deleted, children first. The ledger tables refuse deletes
  *    (attempt, delivery_state_change, event), so this runs on a connection of its own with the
  *    maintenance override switched on, in one transaction, and the connection is closed after.
- *    Every statement names the workspace.
+ *    Every statement names the workspace. The rate counters of its channels go with them.
  * 5. Their media goes through the media service, which removes a file from disk only when no
  *    other workspace holds the same file (identical uploads share one file).
  * 6. The workspace and the user row go. With the user go their sign-in rows, membership, status
@@ -62,6 +63,8 @@ export const WORKSPACE_DELETE_ORDER = [
   'notification',
   'event',
   'oauth_state',
+  'sandbox_post',
+  'sandbox_part',
   'channel',
   'credential',
   'campaign',
@@ -87,8 +90,14 @@ export interface RemoveUserDeps {
   endSessions(userId: string): Promise<void>;
 }
 
-/** Deletes an invited user and everything of theirs. The caller has checked that it is not the owner. */
-export async function removeUser(deps: RemoveUserDeps, userId: string): Promise<void> {
+/**
+ * Deletes an invited user and everything of theirs. The caller has checked that it is not the owner.
+ *
+ * `guest`: a guest of the demo. A post of theirs that waits for a person to say whether it went out
+ * (`needs_review`) does not hold the delete back: nobody ever will, and the platform was a pretend
+ * one. The publisher does not touch such a post.
+ */
+export async function removeUser(deps: RemoveUserDeps, userId: string, opts: { guest?: boolean } = {}): Promise<void> {
   const log = deps.log.child({ component: 'remove-user' });
 
   // 1. Nothing new from them.
@@ -97,10 +106,11 @@ export async function removeUser(deps: RemoveUserDeps, userId: string): Promise<
 
   const workspaceId = await workspaceOfUser(deps.db, userId);
   if (workspaceId) {
+    const cancellable = CANCELLABLE_STATES.filter((s) => !(opts.guest && s === 'needs_review'));
 
     // 2. Cancel what can be cancelled, one post at a time, through the transition guard.
     const open = await withWorkspaceOn(deps.db, workspaceId, (trx) =>
-      trx.selectFrom('delivery').select('id').where('workspace_id', '=', workspaceId).where('state', 'in', [...CANCELLABLE_STATES]).execute(),
+      trx.selectFrom('delivery').select('id').where('workspace_id', '=', workspaceId).where('state', 'in', cancellable).execute(),
     );
     for (const d of open) {
       try {
@@ -115,8 +125,17 @@ export async function removeUser(deps: RemoveUserDeps, userId: string): Promise<
     const busy = await withWorkspaceOn(deps.db, workspaceId, async (trx) => {
       const moving = await trx.selectFrom('delivery').select('id').where('workspace_id', '=', workspaceId).where('state', 'not in', [...STILL_STATES]).limit(1).execute();
       if (moving.length > 0) return true;
-      const attempts = await trx.selectFrom('attempt').select('id').where('workspace_id', '=', workspaceId).where('outcome', 'in', ['dispatching', 'unknown']).limit(1).execute();
-      return attempts.length > 0;
+      let open = trx
+        .selectFrom('attempt as a')
+        .innerJoin('part as p', (j) => j.onRef('p.id', '=', 'a.part_id').onRef('p.workspace_id', '=', 'a.workspace_id'))
+        .innerJoin('delivery as d', (j) => j.onRef('d.id', '=', 'p.delivery_id').onRef('d.workspace_id', '=', 'p.workspace_id'))
+        .select('a.id')
+        .where('a.workspace_id', '=', workspaceId)
+        .where('p.workspace_id', '=', workspaceId)
+        .where('d.workspace_id', '=', workspaceId)
+        .where('a.outcome', 'in', ['dispatching', 'unknown']);
+      if (opts.guest) open = open.where('d.state', '<>', 'needs_review');
+      return (await open.limit(1).execute()).length > 0;
     });
     if (busy) throw new UserDeleteBlockedError('posts_in_flight');
 
@@ -153,6 +172,11 @@ async function deleteWorkspaceRows(db: Kysely<DB>, workspaceId: string): Promise
     try {
       await conn.run("SET @cloudy_maintenance = 'on'");
       await conn.run('START TRANSACTION');
+      // The rate counters hold no workspace: their keys start with `chan:<channel id>:` (engine/rate.ts).
+      const channels = (await conn.run('SELECT id FROM channel WHERE workspace_id = ?', [workspaceId])).rows;
+      for (const ch of channels) {
+        for (const table of ['rate_bucket', 'rate_usage']) await conn.run(`DELETE FROM ${table} WHERE scope_key LIKE ?`, [`chan:${String(ch.id)}:%`]);
+      }
       for (const table of WORKSPACE_DELETE_ORDER) {
         await conn.run(`DELETE FROM \`${table}\` WHERE workspace_id = ?`, [workspaceId]);
       }
