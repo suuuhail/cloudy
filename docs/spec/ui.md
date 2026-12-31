@@ -54,12 +54,18 @@ The UI should feel like a modern game HUD in daylight: bright white surfaces, fr
 - **Keyboard shortcuts:** `n` new post, `g d` / `g c` / `g k` go to dashboard / calendar / channels, `?` shows the shortcut sheet.
 - **Toasts** (glass, bottom-right) for actions; errors show the problem-details `title` and `detail`.
 - **Responsive:** the rail becomes a bottom bar under 768 px, and the composer stacks vertically.
+- **For a guest** ([ADR 0023](../adr/0023-temporary-guests.md)):
+  - a banner above every screen: "Guest demo. Nothing here reaches a real platform." and the time left ("23 h left");
+  - the menu holds only Dashboard, Compose, Calendar, Deliveries, Sandbox feed and **End demo**;
+  - nothing a guest cannot use is shown: no Channels, Media, Campaigns, Submissions, Users or Settings, and no link to them;
+  - when the demo has ended, the sign-in page opens with "Your guest demo has ended and its posts were deleted. You can start a new one."
 
 ## 3. Screens
 
 ### 3.1 Sign up / sign in
 - A centred glass card over the aurora: logo wordmark "CloudClipp", email, password, primary button.
 - Signup appears only when the install has no owner; otherwise the screen shows sign-in.
+- **Guest login** (ADR 0023), only when it is on: under the sign-in form an "or" divider, the button **Try it as a guest**, and "No account needed. Posts go to pretend channels, and everything you make is deleted after 24 hours." While it is off, none of this is on the page.
 
 ### 3.2 Dashboard ("Mission control")
 - **HUD row of four stat tiles:**
@@ -91,6 +97,7 @@ The UI should feel like a modern game HUD in daylight: bright white surfaces, fr
 - **Previews:** simplified Instagram and YouTube cards (avatar, handle, media, caption with "…more" truncation at the platform's cutoff). Rendered from data as React elements, never injected HTML.
 - **Issues panel:** lists every problem across channels, and clicking one jumps to the field. "Launch" stays disabled while any blocking issue remains.
 - **Autosave:** drafts autosave to local storage every 2 s and are restored on reopen; a server draft is saved on "Save draft".
+- **For a guest** (ADR 0023): text only, so no media dropzone, campaign or platform settings. "Post now" is preselected, so a visitor sees a result within a minute, and the "Launched" dialog leads to the Sandbox feed. The text limit (2,000 characters) and a time after the demo ends show in the Issues panel before the server refuses them.
 
 ### 3.4 Calendar
 - **Views:** week (default; 24 h rows, 15-minute snap) and month (day cells with dots and a "+N").
@@ -109,6 +116,7 @@ The UI should feel like a modern game HUD in daylight: bright white surfaces, fr
   - **quest-log timeline:** state changes and attempts in order, each with time, actor, reason, outcome, platform code and a permalink when live, animated as entries appear (polling every 3 s while non-terminal);
   - **parts** with their permalinks, plus the verification status;
   - a "Platform scheduled" note for YouTube native scheduling.
+- **For a guest** (ADR 0023): no campaign or submission columns; only Publish now, Reschedule and Cancel; a published post links to the Sandbox feed (its own address does not exist); and **Delete post**, which nobody else has.
 
 ### 3.6 Channels
 - **Grid of channel cards:** avatar, name/handle, health ring and reason, token expiry countdown, quota left, plus Reconnect / Check now / Remove.
@@ -123,8 +131,8 @@ The UI should feel like a modern game HUD in daylight: bright white surfaces, fr
 - **Media publishing:** shows `MEDIA_PUBLIC_URL`, with a "Test public access" button and a link to the tunnel guide.
 - **System:** doctor results as a checklist (pass / warn / fail), and a reminder to back up the encryption key.
 
-### 3.8 Sandbox feed (dev only)
-A mock social feed of posts "published" to Sandbox channels, so the owner can watch posts land, with request counters per post (proof of no duplicates).
+### 3.8 Sandbox feed (when the Sandbox is on)
+A mock social feed of posts "published" to Sandbox channels, so the owner or a guest can watch posts land. Each post shows its channel, text and time, and three numbers (ADR 0023): **Posts sent** (how many the pretend platform holds), **Checks after a lost reply** and **Duplicates** (proof that there are none). "Told to wait" appears when the platform asked Cloudy to wait first.
 
 ## 4. Front-end engineering rules
 

@@ -95,7 +95,8 @@ scripts/                     dev-db.ts (embedded Postgres start/stop/status)
 | `DATA_DIR` | `./.data` | Media files (`media/`), renditions, Postgres data (`pg/`) |
 | `FFMPEG_PATH`, `FFPROBE_PATH` | found on PATH | Media tools |
 | `INSTAGRAM_GRAPH_VERSION` | `v25.0` | Pinned Instagram Graph API version |
-| `ENABLE_SANDBOX` | `true` | Show the Sandbox connector |
+| `ENABLE_SANDBOX` | `true` on your own machine, `false` on a public host | Show the Sandbox connector. Works on Hostinger since [ADR 0023](../adr/0023-temporary-guests.md); there, set it for the website **and** the publisher |
+| `ENABLE_GUEST_LOGIN` | `false` | Offer "Try it as a guest" on the sign-in page ([ADR 0023](../adr/0023-temporary-guests.md)). Needs `ENABLE_SANDBOX`; without it, guest login counts as off |
 | `LOG_LEVEL` | `info` | pino level |
 
 Config is validated at boot with zod. On failure, print every problem at once and exit with code 1.
@@ -135,6 +136,9 @@ Every tenant table has `workspace_id uuid not null`, RLS enabled, and a policy `
 | `part_asset` | `part_id`, `asset_id`, `rendition_id` (nullable), `position` |
 | `event` | `type`, `subject_kind`, `subject_id`, `payload` jsonb, `created_at` (outbox, append-only) |
 | `notification` | `event_id`, `user_id`, `title`, `body`, `level` (`info`/`warning`/`error`/`success`), `read_at` |
+| `guest` ([ADR 0023](../adr/0023-temporary-guests.md)) | `email` (the guest user's made-up address, primary key), `created_at`, `expires_at`. Not tenant-scoped. A guest user (`user.isAnonymous`) without an unexpired row here has no access, and the database refuses to create one |
+| `sandbox_post` (ADR 0023) | What the pretend platform holds: `channel_id`, `request_key` (the idempotency or record key; unique per channel), `part_key`, `post_key` (the delivery), `kind`, `parent_id`, `body`, `media_count`, `visible_at`, `published_at` (null: a prepared container), `removed_at` |
+| `sandbox_part` (ADR 0023) | One row per channel and `part_key`: how many publish requests, checks after a lost reply and "wait" answers there were |
 
 Deleting an asset is refused while any non-terminal delivery references it.
 
@@ -153,10 +157,14 @@ Errors use `application/problem+json`: `type`, `title`, `status`, `detail`, `err
 
 **API keys** ([ADR 0011](../adr/0011-api-keys.md)). A program may send `Authorization: Bearer <key>` instead of the session cookie, never both. It then acts as the key's user in their own workspace, never as the owner, and is exempt from the Origin rules (§11). Each endpoint in `packages/shared/src/api/endpoints.ts` names the scope a key needs (`keyScope`: `read`, `media`, `drafts` or `schedule`); an endpoint without one refuses keys (403 `key_not_allowed`). Keys are managed with `GET /api/api-keys`, `POST /api/api-keys` (the key is in the answer, once) and `DELETE /api/api-keys/:id`, from the signed-in browser only.
 
+**Guests** ([ADR 0023](../adr/0023-temporary-guests.md)). An endpoint a guest may use is marked `guest: true` in the same file; every other one refuses a guest (403 `guest_not_allowed`), including any added later. A guest whose demo has ended gets 401 `guest_demo_ended` everywhere. Limits answer 409 `guest_post_limit`, 422 `guest_text_limit`, `guest_text_invalid`, `guest_time_limit` or `guest_text_only`, and 429 `rate_limited` (60 changes a minute).
+
 | Method & path | Purpose |
 |---|---|
 | `POST /api/auth/*` | Better Auth (sign up, sign in, sign out, session) |
-| `GET /api/me` | User, workspace, timezone |
+| `POST /api/auth/sign-in/anonymous` | Start a guest demo (ADR 0023). 404 while guest login is off or there is no owner; 409 `already_signed_in`; 503 `guest_demo_full` or `guest_unavailable`; 429 `guest_demo_busy` |
+| `GET /api/install` | For the sign-in page: `hasOwner`, `sandboxEnabled`, `setupKeyRequired`, `guestLogin` |
+| `GET /api/me` | User, workspace, timezone, and for a guest `isGuest` and `guestEndsAt` |
 | `PATCH /api/workspace` | Update name, timezone, max lateness |
 | `GET /api/app-credentials` · `PUT /api/app-credentials/:platform` · `DELETE …` | Owner's own platform app (YouTube client id/secret). Never returns the secret, only `hasSecret` |
 | `GET /api/connectors` | Manifests (capabilities, limits, settings JSON Schemas, connect kind, setup status) |
@@ -172,6 +180,7 @@ Errors use `application/problem+json`: `type`, `title`, `status`, `detail`, `err
 | `GET /api/media/:id/content` | Authenticated media bytes for in-app previews (main port) |
 | `POST /api/pieces` | Create a piece plus variants plus deliveries: `{ doc?, text, assets[], targets:[{channelId, overrides, settings}], schedule: { mode: 'now'|'at'|'draft', at? }, campaignId?, clientRef? }`. Runs server-side validation per target; returns per-target results. Without `doc` the server builds it from `text`. A `clientRef` already used in the workspace gives back that post (200, `x-cloudy-replayed: true`), or 409 `client_ref_conflict` when the body differs (ADR 0011) |
 | `GET /api/pieces/:id` · `PATCH /api/pieces/:id` | Read/edit (enforces I7 and §13.1 of engine.md) |
+| `DELETE /api/pieces/:id` | **Guests only** (404 for everyone else): delete the post, its history and its copy in the Sandbox (204). 409 `publishing_in_progress` while it is being prepared, sent or checked; 429 `rate_limited` while two other deletes are running (ADR 0023) |
 | `GET /api/deliveries?from&to&state&channelId` | Calendar and list |
 | `GET /api/deliveries/:id` | Detail: parts, attempts (redacted), state changes, validation, verification |
 | `POST /api/deliveries/:id/actions` | `{ action: 'publish_now'|'reschedule'|'cancel'|'unschedule'|'resolve_live'|'resolve_not_posted'|'resume'|'skip_remaining', at?, permalink? }`; every action goes through the transition guard |
@@ -212,6 +221,7 @@ Errors use `application/problem+json`: `type`, `title`, `status`, `detail`, `err
   - sessions are server-side, httpOnly, SameSite=Lax;
   - signup is allowed only while the `user` table is empty, and that first user becomes owner of a new workspace;
   - later signups return 403 with "this install already has an owner".
+- **Temporary guests** ([ADR 0023](../adr/0023-temporary-guests.md)), off by default. A guest has no email or password. Their end time is Cloudy's own (`guest.expires_at`, on the database's clock) and is checked on every request, whatever the session says. A guest never becomes the owner, never gets an API key, and is deleted by the publisher after the end time.
 - **Request scoping:** every authenticated request resolves the owner's workspace, and route handlers run DB work through `withWorkspace`. Engine code runs on the worker role and always filters by ids it owns.
 - **Mutating routes** check `Origin` against `APP_URL`.
 - **No `/api` request may come from another website** (added 2026-11-12). A request a browser marks as `Sec-Fetch-Site: cross-site` or `same-site` is refused with 403, whatever its method. The exceptions are the platform's redirect back to `/api/connect/{id}/callback` and the two public health answers. A request without that header is judged by the Origin rule and the session alone.
@@ -235,6 +245,7 @@ Errors use `application/problem+json`: `type`, `title`, `status`, `detail`, `err
   - Instagram Graph version string format;
   - LinkedIn API version string format (a month, `YYYYMM`);
   - YouTube app credential present;
+  - the Sandbox and guest login: when guest login is on, `ENABLE_SANDBOX` is on too; when the Sandbox is on, the publisher (cron) says it has it on as well; how many guest demos are in the database, and a warning when one that ended over an hour ago has not been deleted;
   - clock skew (compared with an HTTP `Date` header from googleapis.com).
 
 ## 13. Tests and quality gates

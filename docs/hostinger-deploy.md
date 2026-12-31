@@ -44,7 +44,8 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
 node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"
 ```
 
-Leave `PORT`, `MEDIA_PORT`, `MEDIA_PUBLIC_URL` and `ENABLE_SANDBOX` unset.
+Leave `PORT`, `MEDIA_PORT` and `MEDIA_PUBLIC_URL` unset. `ENABLE_SANDBOX` and `ENABLE_GUEST_LOGIN` stay unset too
+unless you want the guest demo ([its section](#guest-demo-adr-0023-migration-0016)).
 
 ## 2. Push the repository
 
@@ -156,7 +157,8 @@ delete the variable and redeploy: Instagram then downloads from this site again.
 
 ## Known limits of this release
 
-- The Sandbox (the built-in fake platform) is not available on Hostinger.
+- The Sandbox (the built-in fake platform) is off on Hostinger unless you switch it on. It works there
+  since the [guest demo](#guest-demo-adr-0023-migration-0016) release.
 - Video fixes (the Fix button) run in the publisher's cron job, so one starts within about a minute
   and the fixed copy is ready a little later. Uploads that already meet a platform's rules publish
   as they are.
@@ -380,3 +382,64 @@ one still inside its 30 minutes when the release goes live is submitted. The fir
 its Submissions page (ADR 0017, "To confirm"): if Cloudy presses Submit clip but never sees the
 post there, it says **needs you** after 10 minutes and never presses again; check the post on
 Content Rewards and tell the AI session which link it shows.
+
+## Guest demo (ADR 0023, migration 0016)
+
+A visitor clicks **Try it as a guest** on the sign-in page and gets a working Cloudy for 24 hours: a
+private workspace with three pretend channels, no email and no password. Afterwards everything they
+made is deleted. **It is switched off until you switch it on**, so after this release nothing looks
+different to anybody. The release adds three tables, changes the database rule that guards new
+accounts, and moves the Sandbox's posts into the database.
+
+**Before you merge**
+
+1. **Migration 0015 comes first.** Your own copy (`D:\cloudyy`) has a migration 0015 (with ADR 0022)
+   that is not on GitHub. `migrate.js` refuses a file numbered below one it has already run. So either
+   release 0015 before this, or, if this goes first, rename that file to `0017_…` before you ever push it.
+2. Pick a time with **no post due in the next hour**, outside the 30 minutes after a posting slot
+   (00:05, 05:30 and 23:30 IST, and each campaign's 10-minute offsets). Between the end of the build and
+   step 2 below, the website, the publisher and the submit job all refuse to start.
+3. Back up the database (hPanel → Databases → backups).
+4. Have the `migrate.js` command ready to paste (section 3).
+
+**Merge and migrate**
+
+1. Merge the pull request into `main` and wait for Hostinger's build to finish.
+2. **Run `migrate.js` once** (section 3). It should say `applied 1 migration(s)` (0016). Delete that job.
+3. `https://cloudy.vernatix.com/api/healthz` shows `"status":"ok"` within two minutes.
+4. Sign in as yourself: your posts, channels and calendar look as before, and the sign-in page too.
+
+**Switch it on** (whenever you like)
+
+1. hPanel → the website → Environment variables, add:
+
+   | Name | Value |
+   |---|---|
+   | `ENABLE_SANDBOX` | `true` |
+   | `ENABLE_GUEST_LOGIN` | `true` |
+
+2. The publisher reads the `.env` file named in its own cron command. If that is not the file hPanel
+   writes, add the same two lines there. Without them a guest's posts would stay "scheduled", so Cloudy
+   starts no demo until the publisher has them.
+3. Redeploy. The button appears after the publisher's next run, so within about two minutes. If it does
+   not, **Settings → System → Sandbox and guest demo** says what is missing.
+4. In a private window: **Try it as a guest**, then **Compose**, pick all three channels, **Launch now**.
+   Within a minute the Sandbox feed shows all three posts. Demo: unreliable says "Checks after a lost
+   reply 1" and "Duplicates 0"; Demo: rate limited comes about half a minute later ("Told to wait 1").
+   Then press **End demo**.
+5. A few minutes later **Settings → System** says "Guest demos in the database: 0": the demo is deleted.
+   Look again the next day. It warns if an ended demo was not deleted.
+
+**What you will see.** With the Sandbox on, you and the people you invited also find it in "Connect a
+channel", and the Sandbox feed in the menu. Guests never appear on the Users page. At most 50 demos
+exist at once, 10 can start in a minute, and a guest can make 20 text posts. If hundreds of guest posts
+are due in the same minute, `/api/healthz` can say "due and unclaimed" for a minute or two; your own
+posts still go out first (measured: about 2 seconds later than usual at worst).
+
+**If something goes wrong**
+
+- **With guests:** set `ENABLE_GUEST_LOGIN` to `false` and redeploy. The button disappears and every open
+  demo stops at once. What the guests made is deleted when their 24 hours are over. Your own account is
+  not affected.
+- **Do not undo the merge once `migrate.js` has run.** The old release refuses to start with a newer
+  database. Switch the feature off, and fix it with another release.

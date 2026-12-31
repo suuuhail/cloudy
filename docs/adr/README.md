@@ -25,5 +25,8 @@ One file per decision: dated, in plain language, written or reviewed by the owne
 | [0019](0019-campaign-clean-up-and-retention.md) | Clean a campaign up (cancel all its posts not yet posted; remove its files, scheduled ones included), choose how many days files stay (default 30), and thin out post records 30 days after a post finished (changes 0018 §5) | Proposed |
 | [0020](0020-network-outage-never-disconnects.md) | A network outage (proxy down, no connection) never makes a channel need reconnecting: only refreshes the platform answered count; the channel shows degraded and heals itself (changes engine.md §11.3, §11.4) | Proposed |
 | [0021](0021-chrome-runs-while-a-post-waits-for-its-recheck.md) | Chrome may run while a post only waits for its recheck (publishing, its attempt unknown): nothing is sent meanwhile (changes 0013 §6) | Proposed |
+| [0023](0023-temporary-guests.md) | Temporary guests: a visitor tries Cloudy for 24 hours in a private workspace with three pretend channels, off by default; the Sandbox moves into MariaDB so it works on Hostinger (changes 0009 §1.3, §5 and 0013 §6) | Proposed |
+
+Number 0022 is taken by a record that is not on GitHub yet.
 
 CloudClipp's records 0002 (Postgres only) and 0003 (first-run scope) are not copied: 0002 is replaced here by 0003, and the first-run scope is described in `docs/spec/first-run.md`.

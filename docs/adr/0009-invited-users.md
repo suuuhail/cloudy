@@ -3,6 +3,7 @@
 - **Date:** 2026-11-15
 - **Status:** Proposed. Drafted by an AI session from the owner's answers of 2026-11-15; awaiting the owner's review.
 - **Replaces:** [ADR 0004](0004-single-owner.md) (a single owner with many channels).
+- **Changed by:** [ADR 0023](0023-temporary-guests.md) (§1.3 and §5: the database also accepts a temporary guest, who is not a sign-up; open sign-up stays unbuilt).
 - **Changes:** CLAUDE.md (the "One owner" rule), README.md, `docs/PLAN.md` (§0, §1, §3.2, §3.5, §3.6, §4, §8, §9, §10 D3 and Phase 4b), `docs/hostinger-deploy.md` (a section for this release) and the run-locally guide. The specs are left for the owner to update (listed at the end).
 
 ## Context
