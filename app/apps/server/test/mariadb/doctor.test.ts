@@ -39,13 +39,13 @@ describe('doctor: database checks', () => {
     expect(checks.db?.detail).toContain(`@127.0.0.1:`);
     expect(checks.db?.detail).toContain(`/${t.name}`);
     expect(JSON.stringify(res)).not.toContain(decodeURIComponent(new URL(t.url).password));
-    expect(checks.migrations?.detail).toBe('13 applied');
+    expect(checks.migrations?.detail).toBe('14 applied');
     expect(checks.db_session?.detail).toMatch(/UTC, READ COMMITTED, strict sql_mode, 10 s lock wait; the server closes idle connections after 20 s/);
     expect(checks.db_guards?.detail).toBe(`${REQUIRED_TRIGGERS.length} triggers present and unchanged`);
     expect(checks.db_tenancy?.detail).toBe(`${TENANT_TABLES.length} tenant tables keyed by workspace, ${SCHEMA_FOREIGN_KEYS.length} foreign keys in place`);
     // The old role and row-level-security check is gone; the ids of the ones that stayed are unchanged.
     expect(res.checks.map((c) => c.id)).not.toContain('rls');
-    expect(res.checks.map((c) => c.id)).toEqual(['node', ...DATABASE_CHECKS, 'kek', 'ffmpeg', 'ffprobe', 'outbound_proxy', 'disk', 'instagram_version', 'linkedin_version', 'youtube_app']);
+    expect(res.checks.map((c) => c.id)).toEqual(['node', ...DATABASE_CHECKS, 'kek', 'ffmpeg', 'ffprobe', 'outbound_proxy', 'guest_login', 'disk', 'instagram_version', 'linkedin_version', 'youtube_app']);
     // No proxy is set in this configuration: said plainly, and nothing to fail.
     expect(checks.outbound_proxy).toMatchObject({ status: 'pass' });
     expect(checks.outbound_proxy?.detail).toMatch(/^Not set: .*own address/);

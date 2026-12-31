@@ -18,6 +18,7 @@ import { checkMediaListenerReachable } from '../media/reachability';
 import { SCHEMA_FOREIGN_KEYS, TENANT_TABLES, TENANT_WORKSPACE_KEYS, type DB } from '../db/types';
 import { keyIdFor, decodeKek } from '../vault/index';
 import { isMainModule } from './is-main';
+import { guestLoginCheck } from './guest-login-check';
 import { outboundProxyCheck } from './outbound-proxy-check';
 
 const GB = 1024 ** 3;
@@ -42,7 +43,7 @@ export interface GuardTrigger {
  * migration that changes a trigger changes its hash here.
  */
 export const GUARD_TRIGGERS: readonly GuardTrigger[] = [
-  { name: 'user_insert_guard', table: 'user', timing: 'AFTER', event: 'INSERT', body: '0c284c2ccc0b49d08b99213a0ccaa45563da28606959d96da66ef3f8380c9a36' },
+  { name: 'user_insert_guard', table: 'user', timing: 'AFTER', event: 'INSERT', body: 'd33dc2cf23e80fb0154ff01991e186e90aeee1b2f5e36cd7ea3152e4c2b35c23' },
   { name: 'part_guard', table: 'part', timing: 'BEFORE', event: 'UPDATE', body: '0c87770f7bf3206bd3cb9e39d09381a1fb7d993e872713974d435b2e2883b9f9' },
   { name: 'attempt_guard_insert', table: 'attempt', timing: 'BEFORE', event: 'INSERT', body: 'cc73d09f566523b689726f49eafbbfcef97f6b6cfbe71d1bd025bf2f890c3156' },
   { name: 'attempt_guard_update', table: 'attempt', timing: 'BEFORE', event: 'UPDATE', body: 'd7925d40a0f101423c10907b39e28cbd961fdd4846ecd6e622f69b15827281c3' },
@@ -518,6 +519,9 @@ async function runChecks(deps: DoctorDeps, checks: DoctorCheck[], f: typeof fetc
 
   // The outbound proxy (docs/adr/0008-outbound-proxy.md): set or not, working, which country, and does cron use it too.
   checks.push(await outboundProxyCheck({ config, ...(deps.offline ? { offline: true } : {}) }));
+
+  // The Sandbox and the guest demo (ADR 0023): does the cron publisher have the Sandbox on too?
+  checks.push(await guestLoginCheck(config, deps.db));
 
   // Disk space in DATA_DIR
   try {

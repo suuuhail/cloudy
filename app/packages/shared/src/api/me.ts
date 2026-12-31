@@ -34,6 +34,9 @@ export const meResponseSchema = z.object({
   campaignTools: z.boolean(),
   /** Media kept in Cloudy against the workspace's cap (null: no cap). */
   storage: z.object({ usedBytes: z.number(), limitMb: z.number().int().nullable() }),
+  /** A guest of the demo (ADR 0023): text posts to the Sandbox, until `guestEndsAt`. */
+  isGuest: z.boolean(),
+  guestEndsAt: isoDateTimeSchema.nullable(),
 });
 export type MeResponse = z.infer<typeof meResponseSchema>;
 

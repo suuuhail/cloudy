@@ -1,7 +1,8 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Context, MiddlewareHandler } from 'hono';
-import { API_KEY_WRITES_PER_MINUTE, RAW_ENDPOINTS, endpoints, type ApiKeyScope } from '@cloudclipp/shared';
+import { API_KEY_WRITES_PER_MINUTE, GUEST_MESSAGES, GUEST_WRITES_PER_MINUTE, RAW_ENDPOINTS, endpoints, type ApiKeyScope } from '@cloudclipp/shared';
 import { findApiKey } from '../auth/api-keys';
+import { demoIsRunning } from '../auth/guests';
 import { userAccess } from '../auth/users';
 import { ensureUserWorkspace, findMembership } from '../auth/workspace';
 import { ProblemError, problemResponse, problems } from './problem';
@@ -120,8 +121,17 @@ export function keyMatches(presented: string | undefined, expected: string): boo
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** The Better Auth endpoints M1 uses (first-run.md §8: sign up, sign in, sign out, session). */
-export const AUTH_ROUTES: ReadonlySet<string> = new Set(['POST /api/auth/sign-up/email', 'POST /api/auth/sign-in/email', 'POST /api/auth/sign-out', 'GET /api/auth/get-session']);
+/**
+ * The Better Auth endpoints M1 uses (first-run.md §8: sign up, sign in, sign out, session), and
+ * the start of a guest demo, which answers 404 itself while guest login is off (./guest-auth.ts).
+ */
+export const AUTH_ROUTES: ReadonlySet<string> = new Set([
+  'POST /api/auth/sign-up/email',
+  'POST /api/auth/sign-in/email',
+  'POST /api/auth/sign-in/anonymous',
+  'POST /api/auth/sign-out',
+  'GET /api/auth/get-session',
+]);
 
 /** Redirect-target parameters Better Auth accepts on some endpoints. */
 const REDIRECT_PARAMS = ['callbackURL', 'redirectTo', 'errorCallbackURL', 'newUserCallbackURL'] as const;
@@ -166,8 +176,12 @@ export function isPublicApiPath(path: string): boolean {
 
 /**
  * Resolves the Better Auth session and the user's own workspace; sets `user`, `sessionId`,
- * `workspaceId`, `role` and `isOwner`. 401 problem when not signed in, or when the owner has
+ * `workspaceId`, `role`, `isOwner` and `guest`. 401 problem when not signed in, or when the owner has
  * disabled the user (their sessions are ended when that happens; this covers one still in use).
+ *
+ * A guest whose demo has ended gets 401 `guest_demo_ended`, whatever the session says (ADR 0023 §4).
+ * The session is left for the publisher to delete with the guest, so every request of an open page
+ * gets this answer, not only the first.
  */
 export function requireSession(deps: Pick<AppDeps, 'auth' | 'dbs' | 'config'>): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
@@ -175,9 +189,15 @@ export function requireSession(deps: Pick<AppDeps, 'auth' | 'dbs' | 'config'>): 
     if (!session) throw problems.unauthorized();
     const { user } = session;
     const access = await userAccess(deps.dbs.app, user.id);
+    // Deleted a moment ago, after the session was read.
+    if (!access.exists) throw problems.unauthorized();
     if (access.disabled) {
       await deps.dbs.app.deleteFrom('session').where('userId', '=', user.id).execute();
       throw problems.unauthorized();
+    }
+    const { guest } = access;
+    if (guest && (!demoIsRunning(deps.config, guest) || guest.endsAt === null)) {
+      throw new ProblemError(401, 'Guest demo ended', { detail: GUEST_MESSAGES.ended, code: 'guest_demo_ended' });
     }
     let membership = await findMembership(deps.dbs.app, user.id);
     // Fallback for a failed after-signup bootstrap.
@@ -188,6 +208,7 @@ export function requireSession(deps: Pick<AppDeps, 'auth' | 'dbs' | 'config'>): 
     c.set('role', membership.role);
     c.set('isOwner', access.isOwner);
     c.set('apiKey', null);
+    c.set('guest', guest?.endsAt ? { endsAt: guest.endsAt } : null);
     await next();
   };
 }
@@ -203,10 +224,12 @@ function bearerKey(header: string): string | null {
   return m?.[1] ?? null;
 }
 
-interface KeyRoute {
+interface ApiRoute {
   method: string;
   pattern: RegExp;
-  scope: ApiKeyScope;
+  params: number;
+  keyScope: ApiKeyScope | undefined;
+  guest: boolean;
 }
 
 /** `/api/media/:id` → a pattern matching exactly one segment for each `:param`. */
@@ -215,19 +238,38 @@ function pathPattern(path: string): RegExp {
   return new RegExp(`^${parts.join('/')}$`);
 }
 
-/** Every endpoint a key may use, with its scope: the `keyScope` entries of the shared endpoint table. */
-const KEY_ROUTES: readonly KeyRoute[] = [...Object.values(endpoints), ...Object.values(RAW_ENDPOINTS)].flatMap((e) =>
-  'keyScope' in e && e.keyScope ? [{ method: e.method, pattern: pathPattern(e.path), scope: e.keyScope }] : [],
-);
+/**
+ * The shared endpoint table, with who may use what: API keys (`keyScope`) and guests (`guest`).
+ * Fixed paths come before those with a `:param`, so `/api/things/settings` is judged by its own
+ * entry and never by that of `/api/things/:id`.
+ */
+const API_ROUTES: readonly ApiRoute[] = [...Object.values(endpoints), ...Object.values(RAW_ENDPOINTS)]
+  .map((e) => ({
+    method: e.method,
+    pattern: pathPattern(e.path),
+    params: e.path.split('/').filter((seg) => seg.startsWith(':')).length,
+    keyScope: 'keyScope' in e ? e.keyScope : undefined,
+    guest: 'guest' in e && e.guest,
+  }))
+  .sort((a, b) => a.params - b.params);
+
+function routeFor(method: string, path: string): ApiRoute | undefined {
+  return API_ROUTES.find((r) => r.method === method && r.pattern.test(path));
+}
 
 /** The scope a key needs for this request, or undefined when no key may make it. */
 export function keyScopeFor(method: string, path: string): ApiKeyScope | undefined {
-  return KEY_ROUTES.find((r) => r.method === method && r.pattern.test(path))?.scope;
+  return routeFor(method, path)?.keyScope;
+}
+
+/** May a guest of the demo make this request? Only when the endpoint table says so. */
+export function guestMayUse(method: string, path: string): boolean {
+  return routeFor(method, path)?.guest === true;
 }
 
 /**
- * At most `perMinute` writes per key in any minute, counted in this process. It stops a program
- * stuck in a loop from filling the database; it is not a security boundary.
+ * At most `perMinute` writes per key (or per guest) in any minute, counted in this process. It stops
+ * a program stuck in a loop from filling the database; it is not a security boundary.
  */
 export class KeyWriteLimit {
   private readonly writes = new Map<string, number[]>();
@@ -235,6 +277,8 @@ export class KeyWriteLimit {
 
   /** 0 when the write may go ahead (it is then counted), else the seconds to wait. */
   take(keyId: string, nowMs: number): number {
+    // Guests come and go: forget those who did nothing for a minute.
+    if (this.writes.size > 500) for (const [id, times] of this.writes) if ((times.at(-1) ?? 0) <= nowMs - 60_000) this.writes.delete(id);
     const recent = (this.writes.get(keyId) ?? []).filter((t) => t > nowMs - 60_000);
     if (recent.length >= this.perMinute) {
       this.writes.set(keyId, recent);
@@ -277,14 +321,7 @@ export function requireSessionOrKey(deps: Pick<AppDeps, 'auth' | 'dbs' | 'config
     }
     if (MUTATING.has(c.req.method)) {
       const wait = limit.take(key.keyId, deps.now().getTime());
-      if (wait > 0) {
-        const res = problemResponse(
-          c,
-          new ProblemError(429, 'Too many requests', { detail: `This API key may make ${API_KEY_WRITES_PER_MINUTE} changes a minute. Try again in ${wait} s.`, code: 'key_rate_limited' }),
-        );
-        res.headers.set('retry-after', String(wait));
-        return res;
-      }
+      if (wait > 0) return tooManyChanges(c, wait, `This API key may make ${API_KEY_WRITES_PER_MINUTE} changes a minute. Try again in ${wait} s.`, 'key_rate_limited');
     }
     c.set('user', key.user);
     c.set('sessionId', `api-key:${key.keyId}`);
@@ -292,6 +329,35 @@ export function requireSessionOrKey(deps: Pick<AppDeps, 'auth' | 'dbs' | 'config
     c.set('role', key.role);
     c.set('isOwner', false);
     c.set('apiKey', { id: key.keyId, scopes: key.scopes });
+    c.set('guest', null);
+    await next();
+    return undefined;
+  };
+}
+
+function tooManyChanges(c: Context<AppEnv>, waitSeconds: number, detail: string, code: string): Response {
+  const res = problemResponse(c, new ProblemError(429, 'Too many requests', { detail, code }));
+  res.headers.set('retry-after', String(waitSeconds));
+  return res;
+}
+
+/**
+ * What a guest of the demo may do (ADR 0023 §4, §5). Runs after the session check, for everyone;
+ * only a guest is held to it:
+ *
+ * - only the endpoints marked `guest` in the shared table, whatever else exists or is added later
+ *   (403 `guest_not_allowed`);
+ * - at most GUEST_WRITES_PER_MINUTE changes a minute (429 `rate_limited`).
+ *
+ * What a guest's post may hold is checked where the post is read (./guest-rules.ts).
+ */
+export function guestAccess(deps: Pick<AppDeps, 'now'>, limit = new KeyWriteLimit(GUEST_WRITES_PER_MINUTE)): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
+    if (c.var.guest) {
+      if (!guestMayUse(c.req.method, c.req.path)) throw problems.forbidden(GUEST_MESSAGES.notAllowed, { code: 'guest_not_allowed' });
+      const wait = MUTATING.has(c.req.method) ? limit.take(c.var.user.id, deps.now().getTime()) : 0;
+      if (wait > 0) return tooManyChanges(c, wait, GUEST_MESSAGES.tooManyChanges, 'rate_limited');
+    }
     await next();
     return undefined;
   };

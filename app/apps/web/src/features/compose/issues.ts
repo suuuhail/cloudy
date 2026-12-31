@@ -2,7 +2,7 @@
  * The composer's issues panel (ui.md §3.3): every problem across the selected channels, each with
  * where to jump. "Launch" stays disabled while any blocking issue remains.
  */
-import { getPlatform, measureFields, type Channel, type ChannelMediaValidation, type TargetResult, type VideoProbe } from '@cloudclipp/shared';
+import { getPlatform, GUEST_MESSAGES, GUEST_TEXT_MAX, measureFields, type Channel, type ChannelMediaValidation, type TargetResult, type VideoProbe } from '@cloudclipp/shared';
 import { connectorUi } from '../../lib/connector-ui';
 import { healthNeedsReconnect } from '../../lib/states';
 import { effectiveText, mediaFitProblems, postTypeOf, type AssetBrief, type ComposeDraft } from './draft';
@@ -39,6 +39,8 @@ export interface IssueInput {
   now: number;
   /** Per-target results from the last server answer (422 on launch). */
   serverResults?: readonly TargetResult[];
+  /** A guest of the demo (ADR 0023 §5): text only, with a limit, and before the demo ends. */
+  guest?: { endsAt: number } | null;
 }
 
 export const EDITOR_ID = 'compose-editor';
@@ -47,12 +49,13 @@ export const SCHEDULE_ID = 'compose-schedule-date';
 export const overrideId = (channelId: string) => `override-${channelId}`;
 
 export function collectIssues(input: IssueInput): Issue[] {
-  const { draft, channels, media, uploading, scheduledAt, now } = input;
+  const { draft, channels, media, uploading, scheduledAt, now, guest } = input;
   const out: Issue[] = [];
   const selected = draft.channelIds.map((id) => channels.find((c) => c.id === id)).filter((c): c is Channel => Boolean(c));
 
   if (selected.length === 0) out.push({ id: 'no-channels', severity: 'blocking', message: 'Pick at least one channel.', focusId: PICKER_ID });
-  if (!draft.text.trim() && draft.assetIds.length === 0) out.push({ id: 'empty', severity: 'blocking', message: 'Write something or add media.', focusId: EDITOR_ID });
+  if (!draft.text.trim() && draft.assetIds.length === 0) out.push({ id: 'empty', severity: 'blocking', message: guest ? 'Write something.' : 'Write something or add media.', focusId: EDITOR_ID });
+  if (guest && draft.text.length > GUEST_TEXT_MAX) out.push({ id: 'guest-text', severity: 'blocking', message: GUEST_MESSAGES.textLimit, focusId: EDITOR_ID });
   if (uploading > 0) out.push({ id: 'uploading', severity: 'blocking', message: `Waiting for ${uploading} upload${uploading === 1 ? '' : 's'} to finish.` });
 
   for (const ch of selected) {
@@ -65,6 +68,7 @@ export function collectIssues(input: IssueInput): Issue[] {
     const textFocus = t?.overrideOn ? overrideId(ch.id) : EDITOR_ID;
 
     const settingsErrors = validateSettings(ch.connectorId, settings);
+    if (guest && t?.overrideOn && t.overrideText.length > GUEST_TEXT_MAX) out.push({ id: `guest-text-${ch.id}`, severity: 'blocking', channelId: ch.id, focusId: textFocus, message: `${who}: ${GUEST_MESSAGES.textLimit}` });
 
     // Text counters and text rules. Settings-backed fields that the schema already rejects are
     // reported once, through the settings validation below.
@@ -120,6 +124,7 @@ export function collectIssues(input: IssueInput): Issue[] {
   if (draft.schedule.mode === 'at') {
     if (!scheduledAt) out.push({ id: 'when', severity: 'blocking', message: 'Pick a valid date and time.', focusId: SCHEDULE_ID });
     else if (scheduledAt.getTime() < now - 60_000) out.push({ id: 'past', severity: 'blocking', message: 'That time has passed. Pick a later time or choose Post now.', focusId: SCHEDULE_ID });
+    else if (guest && scheduledAt.getTime() >= guest.endsAt) out.push({ id: 'guest-time', severity: 'blocking', message: GUEST_MESSAGES.timeLimit, focusId: SCHEDULE_ID });
   }
 
   // What the server said last time.

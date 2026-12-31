@@ -7,6 +7,7 @@ import {
   FACEBOOK_LIMITS,
   INSTAGRAM_LIMITS,
   LINKEDIN_LIMITS,
+  PLATFORMS,
   SANDBOX_FAULTS,
   YOUTUBE_LIMITS,
   youtubeLikelyShort,
@@ -37,6 +38,11 @@ export interface FieldHint {
   /** For yes-no: labels of the two answers. */
   yesLabel?: string;
   noLabel?: string;
+}
+
+/** The pretend platform (the Sandbox): the only one that connects without any sign-in. Its posts are in the Sandbox feed. */
+export function isPretendPlatform(id: ConnectorId): boolean {
+  return PLATFORMS[id].connect === 'none';
 }
 
 export type PreviewKind = 'square-feed' | 'video-card' | 'text-feed';

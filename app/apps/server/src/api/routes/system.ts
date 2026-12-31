@@ -6,11 +6,13 @@
  *                   Hostinger: if the cron publisher's heartbeat is older than 90 s), any
  *                   delivery has been due and unclaimed for more than 60 s, or the database is down
  * GET /api/doctor   the `npm run doctor` checks (signed in, the owner only)
- * GET /api/install  { hasOwner } so the auth screen shows sign-up only on a fresh install (public)
+ * GET /api/install  { hasOwner, guestLogin… } so the auth screen shows sign-up only on a fresh install,
+ *                   and the guest demo only when one can be started (public)
  */
 import { Hono } from 'hono';
 import { sql } from 'kysely';
 import { doctorResponseSchema, healthResponseSchema, healthzResponseSchema, installStatusResponseSchema, type HealthzResponse } from '@cloudclipp/shared';
+import { guestLoginOffered } from '../../auth/guests';
 import { hasAnyUser } from '../../auth/workspace';
 import { runDoctor } from '../../cli/doctor';
 import { getEngineHealth, unclaimedDueCount } from '../../engine/index';
@@ -96,7 +98,12 @@ export function systemRoutes(deps: AppDeps): Hono<AppEnv> {
 
   r.get('/api/install', async (c) => {
       const hasOwner = await hasAnyUser(deps.dbs.app);
-      return respond(c, installStatusResponseSchema, { hasOwner, sandboxEnabled: deps.config.ENABLE_SANDBOX, setupKeyRequired: !hasOwner && deps.config.SETUP_KEY !== undefined });
+      return respond(c, installStatusResponseSchema, {
+        hasOwner,
+        sandboxEnabled: deps.config.ENABLE_SANDBOX,
+        setupKeyRequired: !hasOwner && deps.config.SETUP_KEY !== undefined,
+        guestLogin: await guestLoginOffered({ config: deps.config, db: deps.dbs.app, now: deps.now() }),
+      });
   });
 
   r.get('/api/doctor', async (c) => {

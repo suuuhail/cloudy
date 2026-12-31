@@ -68,13 +68,15 @@ function hits(pattern: RegExp, skip: (rel: string) => boolean = () => false): st
  *   finished more than 30 days ago (attempts, all but the last state change) and old events
  *   (ADR 0019 §4);
  * - auth/remove-user.ts, which deletes the rows of an invited user's workspace when the owner
- *   deletes that user (ADR 0009 §3), after it has made sure nothing of theirs is in flight.
+ *   deletes that user (ADR 0009 §3), after it has made sure nothing of theirs is in flight;
+ * - auth/guest-posts.ts, which deletes one post of a guest of the demo when they ask for it (ADR
+ *   0023 §5): only in a guest's workspace, never while the post is in flight.
  *
  * Each must set the variable on a connection of its own (`databaseInfoOf(db).openDedicated()`),
  * which is closed afterwards: never on a pooled connection, where one missed reset would leave a
  * session that can delete the ledger.
  */
-const MAINTENANCE_MODULES: readonly string[] = ['auth/remove-user.ts', 'maintenance/housekeeping.ts'];
+const MAINTENANCE_MODULES: readonly string[] = ['auth/guest-posts.ts', 'auth/remove-user.ts', 'maintenance/housekeeping.ts'];
 
 /** A file's text with every run of white space made one blank, so a rule cannot be dodged with a line break. */
 const flat = (text: string): string => text.replace(/\s+/g, ' ');
@@ -189,6 +191,9 @@ describe('what the source must never do', () => {
       // live_sha256 (the sha256 of a file that was not freed); the new key and a plain lookup
       // index are made in the statements before.
       'db/migrations-mariadb/0014_free_files_and_retention.sql: ALTER TABLE asset DROP KEY asset_ws_sha_uq',
+      // 0016 (ADR 0023 §3, 2026-12-30): the sign-up guard made again in one step, with a rule for
+      // guests of the demo in front; for everyone else it is word for word what 0006 made.
+      'db/migrations-mariadb/0016_guest_demo.sql: CREATE OR REPLACE TRIGGER user_insert_guard AFTER INSERT ON ',
     ];
     expect(flatHits(DESTRUCTIVE_DDL, runner)).toEqual(REVIEWED);
     expect(hits(/foreign_key_checks|unique_checks|check_constraint_checks/i)).toEqual([]);

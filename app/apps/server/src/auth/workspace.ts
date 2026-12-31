@@ -17,6 +17,7 @@ import type { Kysely } from 'kysely';
 import { isValidTimeZone, type MemberRole } from '@cloudclipp/shared';
 import { acrossWorkspaces, retryOnDeadlock } from '../db/index';
 import type { DB } from '../db/types';
+import { createGuestChannels } from './guest-workspace';
 
 export interface Membership {
   workspaceId: string;
@@ -54,7 +55,8 @@ export function normaliseTimeZone(tz: unknown): string {
  * the database is touched, so a deadlock or a lock wait that times out runs it again.
  *
  * `defaultStorageLimitMb` is the cap an invited user's new workspace gets (USER_STORAGE_LIMIT_MB);
- * the install owner's workspace gets none.
+ * the install owner's workspace gets none. A guest's workspace (ADR 0023) takes no files and gets
+ * its three Sandbox channels in this same transaction.
  */
 export async function ensureUserWorkspace(
   db: Kysely<DB>,
@@ -64,7 +66,7 @@ export async function ensureUserWorkspace(
 ): Promise<Membership> {
   if (!user.id) throw new Error('ensureUserWorkspace: user id is required');
   return retryOnDeadlock(db, async (trx) => {
-    const found = await trx.selectFrom('user').select('id').where('id', '=', user.id).forUpdate().executeTakeFirst();
+    const found = await trx.selectFrom('user').select(['id', 'isAnonymous']).where('id', '=', user.id).forUpdate().executeTakeFirst();
     if (!found) throw new Error('ensureUserWorkspace: user not found');
     const existing = await acrossWorkspaces({ reason: 'user bootstrap: looks for a workspace the user already belongs to, by their user id', tables: ['member'] }, () =>
       trx.selectFrom('member').select(['workspace_id', 'role']).where('user_id', '=', user.id).orderBy('created_at').orderBy('id').limit(1).executeTakeFirst(),
@@ -73,13 +75,15 @@ export async function ensureUserWorkspace(
     const owner = await trx.selectFrom('install_owner').select('user_id').where('slot', '=', 1).executeTakeFirst();
     const isInstallOwner = owner?.user_id === user.id;
     const workspaceId = randomUUID();
+    const guest = Boolean(found.isAnonymous);
     const base = (user.name ?? '').trim();
-    const name = (base ? `${base}'s workspace` : 'My workspace').slice(0, 80);
+    const name = guest ? 'Guest demo' : (base ? `${base}'s workspace` : 'My workspace').slice(0, 80);
     await trx
       .insertInto('workspace')
-      .values({ id: workspaceId, name, timezone: normaliseTimeZone(timezone), storage_limit_mb: isInstallOwner ? null : opts.defaultStorageLimitMb })
+      .values({ id: workspaceId, name, timezone: normaliseTimeZone(timezone), storage_limit_mb: isInstallOwner ? null : guest ? 0 : opts.defaultStorageLimitMb })
       .execute();
     await trx.insertInto('member').values({ workspace_id: workspaceId, user_id: user.id, role: 'owner' }).execute();
+    if (guest) await createGuestChannels(trx, workspaceId);
     return { workspaceId, role: 'owner' as const };
   });
 }

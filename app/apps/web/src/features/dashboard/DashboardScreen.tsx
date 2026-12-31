@@ -12,7 +12,7 @@ import { cn } from '../../lib/cn';
 import { connectorUi } from '../../lib/connector-ui';
 import { riseIn, stagger } from '../../lib/motion';
 import { channelsQuery, deliveriesQuery } from '../../lib/queries';
-import { useTimeZone } from '../../lib/session';
+import { useGuest, useTimeZone } from '../../lib/session';
 import { healthNeedsReconnect, HEALTH_LOOK, NEEDS_YOU_STATES, UPCOMING_STATES } from '../../lib/states';
 import { dayKey, formatDateTime, fromZoneInputs, relative } from '../../lib/time';
 import { useNow } from '../../lib/use-now';
@@ -86,13 +86,13 @@ function attentionFor(d: DeliverySummary, tz: string): Attention {
   };
 }
 
-function attentionForChannel(c: Channel): Attention {
+function attentionForChannel(c: Channel, guest: boolean): Attention {
   return {
     key: c.id,
     title: `${c.displayName} ${HEALTH_LOOK[c.health].label.toLowerCase()}`,
     detail: c.healthReason ?? 'Reconnect to keep publishing.',
     icon: <ChannelAvatar channel={c} size={26} />,
-    action: (
+    action: guest ? null : (
       <Link to="/channels" className={buttonClass({ size: 'sm', variant: 'soft' })}>
         Reconnect
       </Link>
@@ -100,9 +100,10 @@ function attentionForChannel(c: Channel): Attention {
   };
 }
 
-/** Dashboard, "Mission control" (ui.md §3.2). */
+/** Dashboard, "Mission control" (ui.md §3.2). A guest of the demo has no Channels page to go to. */
 export function DashboardScreen() {
   const tz = useTimeZone();
+  const guest = useGuest() !== null;
   const now = useNow(30_000);
   const channels = useSuspenseQuery(channelsQuery).data.items;
   const today = dayKey(now, tz);
@@ -125,7 +126,7 @@ export function DashboardScreen() {
   const sickChannels = channels.filter((c) => healthNeedsReconnect(c.health) || c.health === 'expiring');
   const healthy = channels.filter((c) => c.health === 'healthy').length;
   const needCount = needItems.length + channels.filter((c) => healthNeedsReconnect(c.health)).length;
-  const attention: Attention[] = [...sickChannels.map(attentionForChannel), ...needItems.map((d) => attentionFor(d, tz))];
+  const attention: Attention[] = [...sickChannels.map((c) => attentionForChannel(c, guest)), ...needItems.map((d) => attentionFor(d, tz))];
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
@@ -238,9 +239,11 @@ export function DashboardScreen() {
         <PanelTitle
           icon={<Activity size={16} strokeWidth={2} className="text-tone-emerald" aria-hidden="true" />}
           action={
-            <Link to="/channels" className="cc-focus inline-flex items-center gap-1 rounded-md text-xs font-bold text-tone-violet hover:underline">
-              Channels <ArrowRight size={13} />
-            </Link>
+            guest ? null : (
+              <Link to="/channels" className="cc-focus inline-flex items-center gap-1 rounded-md text-xs font-bold text-tone-violet hover:underline">
+                Channels <ArrowRight size={13} />
+              </Link>
+            )
           }
         >
           <span id="health-title">Channel health</span>
@@ -274,11 +277,13 @@ export function DashboardScreen() {
                 </div>
               </li>
             ))}
-            <li className="flex shrink-0 items-center">
-              <Link to="/channels" className={buttonClass({ variant: 'ghost', size: 'sm' })} aria-label="Manage channels">
-                <RadioTower size={15} strokeWidth={1.75} aria-hidden="true" /> Manage
-              </Link>
-            </li>
+            {guest ? null : (
+              <li className="flex shrink-0 items-center">
+                <Link to="/channels" className={buttonClass({ variant: 'ghost', size: 'sm' })} aria-label="Manage channels">
+                  <RadioTower size={15} strokeWidth={1.75} aria-hidden="true" /> Manage
+                </Link>
+              </li>
+            )}
           </ul>
         )}
       </GlassPanel>

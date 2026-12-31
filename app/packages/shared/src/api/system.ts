@@ -83,13 +83,15 @@ export const installStatusResponseSchema = z.object({
   sandboxEnabled: z.boolean(),
   /** True while there is no owner and this install asks for its setup key on the sign-up screen. */
   setupKeyRequired: z.boolean(),
+  /** The sign-in screen offers "Try it as a guest" (ADR 0023). */
+  guestLogin: z.boolean(),
 });
 
 /** Carries the setup key with the sign-up request (never stored by the browser). */
 export const SETUP_KEY_HEADER = 'x-cloudy-setup-key';
 export type InstallStatusResponse = z.infer<typeof installStatusResponseSchema>;
 
-// ---------------------------------------------------------------- sandbox feed (dev only)
+// ---------------------------------------------------------------- sandbox feed (with ENABLE_SANDBOX)
 
 export const sandboxPostSchema = z.object({
   id: z.string(),
@@ -104,9 +106,13 @@ export const sandboxPostSchema = z.object({
   createdAt: isoDateTimeSchema,
   /** When the post becomes visible to lookups (read-after-write delay). */
   visibleAt: isoDateTimeSchema,
-  /** Requests received for this part key (proof of no duplicates). */
+  /** Requests to publish this part. */
   requestCount: z.number().int(),
-  /** Posts created for this part key (must be ≤ 1). */
+  /** Times Cloudy asked what became of a request whose reply was lost. */
+  checkCount: z.number().int(),
+  /** Times the platform answered "wait" (429). */
+  waitCount: z.number().int(),
+  /** Posts the platform holds for this part key: 1, or something went out twice. */
   postsForPartKey: z.number().int(),
 });
 export type SandboxPost = z.infer<typeof sandboxPostSchema>;
@@ -116,7 +122,7 @@ export const sandboxFeedQuerySchema = z.object({ channelId: uuidSchema.optional(
 export const sandboxFeedResponseSchema = z.object({
   posts: z.array(sandboxPostSchema),
   counters: z.object({
-    requestsByEndpoint: z.record(z.string(), z.number().int()),
+    /** Parts with more than one post, among the posts above. */
     duplicatePartKeys: z.number().int(),
   }),
 });

@@ -119,6 +119,8 @@ export const configSchema = z
       .default('202610'),
     // Default: on locally, off on Hostinger.
     ENABLE_SANDBOX: z.preprocess(emptyToUndefined, z.stringbool().optional()),
+    // Off unless switched on, everywhere (ADR 0023 §2). Needs the Sandbox: see `guestLogin` in index.ts.
+    ENABLE_GUEST_LOGIN: z.preprocess(emptyToUndefined, z.stringbool().default(false)),
     LOG_LEVEL: z.preprocess(emptyToUndefined, z.enum(LOG_LEVELS).default('info')),
   })
   .refine((c) => c.PORT !== c.MEDIA_PORT, { path: ['MEDIA_PORT'], message: 'must differ from PORT' })
@@ -141,7 +143,6 @@ export const configSchema = z
     if (!c.SETUP_KEY) issue('SETUP_KEY', 'required when HOSTING=hostinger: without it anyone could create the owner account');
     // Windows drive paths count as absolute too, so a rehearsal on this PC works.
     if (!/^(\/|[A-Za-z]:[\\/])/.test(c.DATA_DIR)) issue('DATA_DIR', 'must be a full path when HOSTING=hostinger (the web app and cron start in different folders)');
-    if (c.ENABLE_SANDBOX === true) issue('ENABLE_SANDBOX', 'the Sandbox is not available on Hostinger yet: leave it empty or false');
   })
   // Two logins, one database: the restricted login must reach the tables DATABASE_URL owns.
   .refine(
@@ -218,7 +219,8 @@ export const CONFIG_VARS: readonly ConfigVarDoc[] = [
   { name: 'FFPROBE_PATH', example: '', description: 'ffprobe binary (detected on PATH by npm run setup).' },
   { name: 'INSTAGRAM_GRAPH_VERSION', example: 'v27.0', description: 'Pinned Meta Graph API version for Instagram (graph.facebook.com, Unified login).' },
   { name: 'LINKEDIN_API_VERSION', example: '202610', description: 'Pinned LinkedIn API version (YYYYMM). LinkedIn retires each version after about a year; raise it before then.' },
-  { name: 'ENABLE_SANDBOX', example: '', description: 'Show the Sandbox connector and mount the fake platform. Empty: on locally, off on Hostinger (where it is not available yet).' },
+  { name: 'ENABLE_SANDBOX', example: '', description: 'The Sandbox: a pretend platform to try Cloudy with. Nothing on it reaches a real platform. Empty: on locally, off on Hostinger. On Hostinger set it for the website and for the cron publisher, or posts to it stay scheduled.' },
+  { name: 'ENABLE_GUEST_LOGIN', example: '', description: 'Show "Try it as a guest" on the sign-in page: a demo of 24 hours without an account, on Sandbox channels only (docs/adr/0023-temporary-guests.md). Empty: off. Needs ENABLE_SANDBOX, for the website and for the cron publisher. Switching it off ends every running demo.' },
   { name: 'LOG_LEVEL', example: 'info', description: 'pino level: fatal, error, warn, info, debug, trace or silent.' },
 ];
 

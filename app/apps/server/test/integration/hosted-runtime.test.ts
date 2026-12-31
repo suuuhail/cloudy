@@ -39,7 +39,7 @@ const hosted = (extra: Record<string, string> = {}) =>
   testConfig(tdb(), { HOSTING: 'hostinger', APP_URL: SITE, SETUP_KEY, DATA_DIR: dataDir, ENABLE_SANDBOX: '', ...extra });
 
 describe('HOSTING=hostinger settings', () => {
-  it('refuses development defaults, a relative data folder, a missing setup key and the Sandbox', () => {
+  it('refuses development defaults, a relative data folder and a missing setup key', () => {
     const problems = (overrides: Record<string, string>): string[] => {
       try {
         hosted(overrides);
@@ -54,14 +54,15 @@ describe('HOSTING=hostinger settings', () => {
     expect(problems({ SETUP_KEY: '' })).toContain('SETUP_KEY');
     expect(problems({ SETUP_KEY: 'short' })).toContain('SETUP_KEY');
     expect(problems({ DATA_DIR: './.data' })).toContain('DATA_DIR');
-    expect(problems({ ENABLE_SANDBOX: 'true' })).toContain('ENABLE_SANDBOX');
     expect(problems({ DATABASE_URL: 'mysql://root:cloudy-dev-only@127.0.0.1:33306/cloudy' })).toContain('DATABASE_URL');
   });
 
-  it('fills in what follows from the mode: no Sandbox, media on the main address', () => {
+  it('fills in what follows from the mode: no Sandbox unless asked for, media on the main address', () => {
     const c = hosted();
     expect(c.hosted).toBe(true);
     expect(c.ENABLE_SANDBOX).toBe(false);
+    // Its posts are in the database, so it works across the website and the cron job (ADR 0023 §7).
+    expect(hosted({ ENABLE_SANDBOX: 'true' }).ENABLE_SANDBOX).toBe(true);
     expect(c.mediaOnMainAddress).toBe(true);
     expect(c.MEDIA_PUBLIC_URL).toBe(SITE);
     // Locally nothing changes: the Sandbox is on and media keeps its own listener.

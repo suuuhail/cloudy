@@ -42,8 +42,8 @@ export function defaultScheduleInputs(tz: string, now = Date.now()): { date: str
   return toZoneInputs(new Date(Math.ceil((now + 30 * 60_000) / q) * q), tz);
 }
 
-export function emptyDraft(tz: string): ComposeDraft {
-  return { v: 1, title: '', doc: EMPTY_DOC, text: '', channelIds: [], targets: {}, assetIds: [], schedule: { mode: 'at', ...defaultScheduleInputs(tz) }, campaignId: null };
+export function emptyDraft(tz: string, mode: ScheduleMode = 'at'): ComposeDraft {
+  return { v: 1, title: '', doc: EMPTY_DOC, text: '', channelIds: [], targets: {}, assetIds: [], schedule: { mode, ...defaultScheduleInputs(tz) }, campaignId: null };
 }
 
 // ------------------------------------------------------------------ post types (data-driven)
@@ -134,8 +134,8 @@ export function toPatchBody(d: ComposeDraft, schedule: Schedule, expectedContent
   };
 }
 
-/** Draft from an existing piece (Compose ?pieceId=). */
-export function draftFromPiece(p: PieceDetailResponse, tz: string, now = Date.now()): ComposeDraft {
+/** Draft from an existing piece (Compose ?pieceId=). `mode`: when the piece has no time of its own. */
+export function draftFromPiece(p: PieceDetailResponse, tz: string, now = Date.now(), mode: ScheduleMode = 'at'): ComposeDraft {
   const doc = isDoc(p.piece.doc) ? p.piece.doc : EMPTY_DOC;
   const targets: Record<string, TargetDraft> = {};
   for (const v of p.variants) {
@@ -151,7 +151,7 @@ export function draftFromPiece(p: PieceDetailResponse, tz: string, now = Date.no
     channelIds: p.variants.map((v) => v.channelId),
     targets,
     assetIds: p.assets.slice().sort((a, b) => a.position - b.position).map((a) => a.asset.id),
-    schedule: future && due ? { mode: 'at', ...toZoneInputs(due, tz) } : { mode: 'at', ...defaultScheduleInputs(tz, now) },
+    schedule: future && due ? { mode: 'at', ...toZoneInputs(due, tz) } : { mode, ...defaultScheduleInputs(tz, now) },
     campaignId: p.piece.campaign?.id ?? null,
   };
 }
@@ -159,9 +159,11 @@ export function draftFromPiece(p: PieceDetailResponse, tz: string, now = Date.no
 // ------------------------------------------------------------------ local autosave
 
 const PREFIX = 'cc.compose.v1:';
+/** A guest's drafts (ADR 0023) stay apart from those of the browser's own user. */
+const GUEST_PREFIX = 'cc.guest-compose.v1:';
 
-export function draftStorageKey(pieceId: string | undefined): string {
-  return `${PREFIX}${pieceId ?? 'new'}`;
+export function draftStorageKey(pieceId: string | undefined, guest = false): string {
+  return `${guest ? GUEST_PREFIX : PREFIX}${pieceId ?? 'new'}`;
 }
 
 export interface StoredDraft {
@@ -190,13 +192,13 @@ export function loadStoredDraft(key: string): StoredDraft | null {
   }
 }
 
-/** Removes every saved compose draft from this browser (sign-out). */
-export function clearStoredDrafts(): void {
+/** Removes every saved compose draft from this browser (sign-out), or only a guest's (the end of a demo). */
+export function clearStoredDrafts(guest = false): void {
   try {
     const keys: string[] = [];
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
-      if (key?.startsWith(PREFIX)) keys.push(key);
+      if (key?.startsWith(guest ? GUEST_PREFIX : PREFIX)) keys.push(key);
     }
     for (const key of keys) window.localStorage.removeItem(key);
   } catch {

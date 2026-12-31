@@ -98,11 +98,16 @@ export interface EndpointDef {
    * every key: it needs the signed-in browser.
    */
   keyScope?: ApiKeyScope;
+  /**
+   * A guest of the demo may use this endpoint (ADR 0023 §4). Without it, a guest gets 403: an
+   * endpoint added later is closed to guests until someone decides otherwise.
+   */
+  guest?: true;
 }
 
 export const endpoints = {
   // me.ts
-  getMe: { method: 'GET', path: '/api/me', response: meResponseSchema, status: 200, keyScope: 'read' },
+  getMe: { method: 'GET', path: '/api/me', response: meResponseSchema, status: 200, keyScope: 'read', guest: true },
   patchWorkspace: { method: 'PATCH', path: '/api/workspace', body: workspacePatchSchema, response: workspacePatchResponseSchema, status: 200 },
 
   // users.ts (the owner only) and the public password reset
@@ -123,8 +128,8 @@ export const endpoints = {
   deleteAppCredential: { method: 'DELETE', path: '/api/app-credentials/:platform', response: null, status: 204 },
 
   // channels.ts
-  listConnectors: { method: 'GET', path: '/api/connectors', response: listConnectorsResponseSchema, status: 200, keyScope: 'read' },
-  listChannels: { method: 'GET', path: '/api/channels', response: listChannelsResponseSchema, status: 200, keyScope: 'read' },
+  listConnectors: { method: 'GET', path: '/api/connectors', response: listConnectorsResponseSchema, status: 200, keyScope: 'read', guest: true },
+  listChannels: { method: 'GET', path: '/api/channels', response: listChannelsResponseSchema, status: 200, keyScope: 'read', guest: true },
   deleteChannel: { method: 'DELETE', path: '/api/channels/:id', response: null, status: 204 },
   refreshChannel: { method: 'POST', path: '/api/channels/:id/refresh', response: channelResponseSchema, status: 200 },
   checkChannel: { method: 'POST', path: '/api/channels/:id/check', response: channelCheckResponseSchema, status: 200 },
@@ -160,10 +165,12 @@ export const endpoints = {
 
   // pieces.ts
   // A key needs `drafts`, and `schedule` as well for a post with a time (routes/pieces.ts).
-  createPiece: { method: 'POST', path: '/api/pieces', body: createPieceRequestSchema, response: createPieceResponseSchema, status: 201, keyScope: 'drafts' },
-  getPiece: { method: 'GET', path: '/api/pieces/:id', response: pieceDetailResponseSchema, status: 200, keyScope: 'read' },
+  createPiece: { method: 'POST', path: '/api/pieces', body: createPieceRequestSchema, response: createPieceResponseSchema, status: 201, keyScope: 'drafts', guest: true },
+  getPiece: { method: 'GET', path: '/api/pieces/:id', response: pieceDetailResponseSchema, status: 200, keyScope: 'read', guest: true },
   // Without `schedule`, a key may only edit a post that is still a draft, and keep it one (routes/pieces.ts).
-  patchPiece: { method: 'PATCH', path: '/api/pieces/:id', body: patchPieceBodySchema, response: pieceDetailResponseSchema, status: 200, keyScope: 'drafts' },
+  patchPiece: { method: 'PATCH', path: '/api/pieces/:id', body: patchPieceBodySchema, response: pieceDetailResponseSchema, status: 200, keyScope: 'drafts', guest: true },
+  // Guests of the demo only (ADR 0023 §5). Cloudy never deletes the record of a real post: 404 for everyone else.
+  deletePiece: { method: 'DELETE', path: '/api/pieces/:id', response: null, status: 204, guest: true },
   setPieceCampaign: {
     method: 'PUT',
     path: '/api/pieces/:id/campaign',
@@ -207,10 +214,12 @@ export const endpoints = {
     response: listDeliveriesResponseSchema,
     status: 200,
     keyScope: 'read',
+    guest: true,
   },
-  getDelivery: { method: 'GET', path: '/api/deliveries/:id', response: deliveryDetailResponseSchema, status: 200, keyScope: 'read' },
+  getDelivery: { method: 'GET', path: '/api/deliveries/:id', response: deliveryDetailResponseSchema, status: 200, keyScope: 'read', guest: true },
   // A key may publish now, reschedule, unschedule and cancel. The decisions the engine leaves to a
   // person (resolve an unclear post, resume, skip the rest) need the signed-in user (routes/deliveries.ts).
+  // A guest may publish now, reschedule and cancel (GUEST_DELIVERY_ACTIONS).
   deliveryAction: {
     method: 'POST',
     path: '/api/deliveries/:id/actions',
@@ -218,6 +227,7 @@ export const endpoints = {
     response: deliveryActionResponseSchema,
     status: 200,
     keyScope: 'schedule',
+    guest: true,
   },
 
   // notifications.ts
@@ -228,6 +238,7 @@ export const endpoints = {
     response: listNotificationsResponseSchema,
     status: 200,
     keyScope: 'read',
+    guest: true,
   },
   markNotificationsRead: {
     method: 'POST',
@@ -235,6 +246,7 @@ export const endpoints = {
     body: markNotificationsReadBodySchema,
     response: markNotificationsReadResponseSchema,
     status: 200,
+    guest: true,
   },
 
   // api-keys.ts (the signed-in browser only: a key never manages keys)
@@ -249,7 +261,7 @@ export const endpoints = {
   installStatus: { method: 'GET', path: '/api/install', response: installStatusResponseSchema, status: 200, public: true },
 
   // sandbox.ts (ENABLE_SANDBOX only)
-  sandboxFeed: { method: 'GET', path: '/api/sandbox/feed', query: sandboxFeedQuerySchema, response: sandboxFeedResponseSchema, status: 200, keyScope: 'read' },
+  sandboxFeed: { method: 'GET', path: '/api/sandbox/feed', query: sandboxFeedQuerySchema, response: sandboxFeedResponseSchema, status: 200, keyScope: 'read', guest: true },
 } as const satisfies Record<string, EndpointDef>;
 
 export type Endpoints = typeof endpoints;
@@ -257,7 +269,7 @@ export type EndpointName = keyof Endpoints;
 
 /** Non-JSON endpoints (documented here so every §8 route has one home). */
 export const RAW_ENDPOINTS = {
-  auth: { method: 'POST', path: '/api/auth/*', note: 'Better Auth: sign-up/email, sign-in/email, sign-out, get-session (GET)' },
+  auth: { method: 'POST', path: '/api/auth/*', note: 'Better Auth: sign-up/email, sign-in/email, sign-in/anonymous (a guest demo), sign-out, get-session (GET)' },
   youtubeStart: { method: 'GET', path: '/api/connect/youtube/start', note: '302 to Google consent (state + PKCE bound to the session)' },
   youtubeCallback: { method: 'GET', path: '/api/connect/youtube/callback', note: '302 to APP_URL/channels?connected=<channelId> or ?error=<code>' },
   linkedinStart: { method: 'GET', path: '/api/connect/linkedin/start', note: '302 to LinkedIn consent (state bound to the session)' },
@@ -265,7 +277,7 @@ export const RAW_ENDPOINTS = {
   uploadMedia: { method: 'POST', path: '/api/media', note: 'multipart/form-data, field "file"; responds 201 mediaAssetResponseSchema', keyScope: 'media' },
   mediaContent: { method: 'GET', path: '/api/media/:id/content', note: 'authenticated bytes for previews; supports Range; ?rendition=<id>' },
   signedMedia: { method: 'GET', path: '/m/:token', note: 'MEDIA_PORT only; GET/HEAD with Range; 404 for everything else' },
-  sandboxPlatform: { method: 'POST', path: '/sandbox-platform/*', note: 'in-process fake platform (ENABLE_SANDBOX); no session, no Origin check' },
+  sandboxPlatform: { method: 'POST', path: '/sandbox-platform/*', note: 'only where a test mounts the fake platform, with its access key. The real programs answer it inside the program, at no address (ADR 0023 §7)' },
 } as const;
 
 /** Fills `:param` segments. */

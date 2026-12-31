@@ -149,7 +149,8 @@ export async function findApiKey(db: Kysely<DB>, secret: string, now: Date): Pro
   if (!row) return null;
   if (row.expires_at && row.expires_at.getTime() <= now.getTime()) return null;
   const access = await userAccess(db, row.user_id);
-  if (access.disabled) return null;
+  // A guest cannot make a key (api/middleware.ts); if one ever existed, it would open nothing.
+  if (access.disabled || access.guest) return null;
   const membership = await findMembership(db, row.user_id);
   if (!membership || membership.workspaceId !== row.workspace_id) return null;
   const user = await db.selectFrom('user').select(['id', 'email', 'name', 'image']).where('id', '=', row.user_id).executeTakeFirst();

@@ -82,7 +82,9 @@ describe('rate buckets', () => {
 
 describe('projector', () => {
   it('describes events, collapses missed digests and projects once per user', async () => {
-    expect(describeEvent({ type: 'delivery.published', payload: { permalink: 'https://x' } }, { channelName: 'Main' })).toMatchObject({ title: 'Published on Main', level: 'success' });
+    expect(describeEvent({ type: 'delivery.published', payload: { permalink: 'https://x' } }, { channelName: 'Main' })).toMatchObject({ title: 'Published on Main', body: 'https://x', level: 'success' });
+    // The pretend platform's addresses lead nowhere.
+    expect(describeEvent({ type: 'delivery.published', payload: { permalink: 'https://sandbox.invalid/p/1' } }, { channelName: 'Demo' })).toMatchObject({ title: 'Published on Demo', body: 'It is in the Sandbox feed.' });
     expect(describeEvent({ type: 'delivery.scheduled', payload: {} })).toBeNull();
     expect(describeEvent({ type: 'delivery.missed', payload: { digestId: 'd', digestFirst: false } })).toBeNull();
     expect(describeEvent({ type: 'delivery.missed', payload: { digestId: 'd', digestFirst: true, digestSize: 7 } })?.title).toBe('7 posts were missed');

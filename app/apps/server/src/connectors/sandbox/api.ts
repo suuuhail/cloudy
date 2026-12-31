@@ -1,31 +1,28 @@
 /**
  * Calls from the Sandbox connector to the in-process fake platform (sandbox/platform.ts), through
- * the shared HTTP client like any real platform.
+ * the shared HTTP client like any real platform. The client answers this one address inside the
+ * program (`local` in ../http.ts): no network and no proxy (ADR 0023 §7).
  */
 import type { HttpClient, HttpResponse } from '../http';
 
-/** Mount point of the fake platform on the main HTTP app (when ENABLE_SANDBOX=true). */
+/** The path of the fake platform, and where a test may mount it on the main HTTP app. */
 export const SANDBOX_PLATFORM_MOUNT = '/sandbox-platform';
 
-/** `http://127.0.0.1:{PORT}/sandbox-platform` */
-export function sandboxBaseUrl(port: number): string {
-  return `http://127.0.0.1:${port}${SANDBOX_PLATFORM_MOUNT}`;
-}
+/**
+ * The fake platform's address. A name under `.invalid` never exists (RFC 6761), so in a program
+ * that does not run the Sandbox a request to it cannot reach anyone: it fails as "not sent".
+ */
+export const SANDBOX_ORIGIN = 'http://sandbox.invalid';
+export const SANDBOX_BASE_URL = `${SANDBOX_ORIGIN}${SANDBOX_PLATFORM_MOUNT}`;
 
-/** Header carrying the mounted platform's per-boot access key (api/app.ts refuses requests without it). */
+/** Header carrying the per-instance access key of a mounted platform (api/app.ts refuses requests without it). */
 export const SANDBOX_KEY_HEADER = 'x-cloudclipp-sandbox-key';
 
-let mountedKey: string | undefined;
-
-/** Registers the access key of the platform this process mounts (main.ts, at boot). */
-export function setSandboxAccessKey(key: string | undefined): void {
-  mountedKey = key;
-}
-
-/** The access key the Sandbox connector sends (undefined when no platform is mounted, e.g. tests). */
-export function sandboxAccessKey(): string | undefined {
-  return mountedKey;
-}
+/** Whose request it is. The stored platform keeps every workspace's posts apart by these two. */
+export const SANDBOX_WORKSPACE_HEADER = 'x-sandbox-workspace';
+export const SANDBOX_CHANNEL_HEADER = 'x-sandbox-channel';
+/** On a request that asks what became of an earlier one whose reply was lost: the part it is about. */
+export const SANDBOX_CHECK_HEADER = 'x-sandbox-check';
 
 export interface SandboxCall {
   http: HttpClient;

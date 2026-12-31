@@ -24,19 +24,18 @@
  */
 import { createAdaptorServer } from '@hono/node-server';
 import type { Server } from 'node:http';
-import { join } from 'node:path';
 import { createApp } from './api/app';
+import { cleanUpGuests } from './auth/guest-cleanup';
 import { createAuth } from './auth/index';
 import { remindNextBatch } from './campaign-stock';
 import { runMaintenance } from './maintenance/daily';
 import { loadConfigOrExit } from './config/index';
-import { HttpClient } from './connectors/http';
+import { createOutbound } from './connectors/outbound';
 import { CONNECTORS } from './connectors/registry';
-import { sandboxBaseUrl, setSandboxAccessKey } from './connectors/sandbox/api';
-import { createSandboxPlatform } from './connectors/sandbox/platform';
 import { createDatabases, setDatabases } from './db/index';
 import { assertMigrationsCurrent, PendingMigrationsError } from './db/migrate';
 import { startEngine, stopEngine } from './engine/index';
+import { serviceCore } from './engine/service';
 import { createLogger, setLogger } from './log';
 import { createMediaService } from './media/index';
 import { createMediaListenerApp } from './media/listener';
@@ -124,12 +123,11 @@ async function main(): Promise<void> {
 
   const vault = Vault.fromBase64(config.CLOUDCLIPP_KEK);
   setVault(vault);
-  const http = new HttpClient({ log: log.child({ component: 'http' }), ...(config.OUTBOUND_PROXY_URL ? { proxyUrl: config.OUTBOUND_PROXY_URL } : {}) });
+  const { http, sandbox } = createOutbound({ config, db: dbs.app, log });
+
+  if (config.ENABLE_GUEST_LOGIN && !config.guestLogin) log.warn('ENABLE_GUEST_LOGIN is on but ENABLE_SANDBOX is not: guest login stays off');
 
   const media = createMediaService({ config, dbs, log, vault });
-  const sandbox = config.ENABLE_SANDBOX ? createSandboxPlatform({ persistPath: join(config.dataDir, 'sandbox.json') }) : undefined;
-  // The Sandbox connector proves itself to the mounted fake platform with this per-boot key.
-  setSandboxAccessKey(sandbox?.accessKey);
   const auth = createAuth({ config, dbs, log });
 
   // The web process does no background work on Hostinger (ADR 0002): cron runs the publisher,
@@ -138,13 +136,16 @@ async function main(): Promise<void> {
   if (!config.hosted) {
     await startEngine({ config, dbs, log, vault, media, http, connectors: CONNECTORS });
     await media.startWorkers();
-    // Also the maintenance the cron publisher does after its minute (ADR 0019 §5), one at a time.
+    // Also the maintenance the cron publisher does after its minute (ADR 0019 §5, ADR 0023 §6), one at a time.
     let maintaining = false;
+    const core = serviceCore({ config, dbs, log, vault, media, http, connectors: CONNECTORS, now: () => new Date() });
     const maintain = () => {
       if (maintaining) return;
       maintaining = true;
       void runMaintenance({ db: dbs.worker, media, log: log.child({ component: 'maintenance' }) })
         .catch((err: unknown) => log.warn({ err }, 'maintenance failed'))
+        .then(() => cleanUpGuests({ db: dbs.worker, core, media, log }))
+        .catch((err: unknown) => log.warn({ err }, 'deleting ended guest demos failed'))
         .finally(() => {
           maintaining = false;
         });
@@ -172,7 +173,7 @@ async function main(): Promise<void> {
       serveWeb,
       databaseLogin: config.APP_DATABASE_URL ? 'APP_DATABASE_URL (second login)' : 'DATABASE_URL (one login)',
       outboundProxy: http.proxyLabel !== null,
-      sandbox: config.ENABLE_SANDBOX ? sandboxBaseUrl(config.PORT) : false,
+      sandbox: sandbox !== undefined,
     },
     config.hosted ? `Cloudy is serving ${config.appOrigin}` : `CloudClipp API on http://localhost:${config.PORT}, media listener on http://localhost:${config.MEDIA_PORT}`,
   );
@@ -192,7 +193,6 @@ async function main(): Promise<void> {
         await stopEngine();
         await media.stopWorkers();
       }
-      sandbox?.close(); // flushes DATA_DIR/sandbox.json
       await http.close();
       await dbs.destroy();
     } catch (err) {

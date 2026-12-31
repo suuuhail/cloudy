@@ -1,6 +1,6 @@
-import { allowedActions, isSafePermalink, isTerminalState, type DeliveryAction, type DeliveryActionBody, type DeliveryDetailResponse } from '@cloudclipp/shared';
+import { allowedActions, GUEST_DELIVERY_ACTIONS, GUEST_MESSAGES, isSafePermalink, isTerminalState, type Channel, type DeliveryAction, type DeliveryActionBody, type DeliveryDetailResponse } from '@cloudclipp/shared';
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
-import { Link } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
 import {
   ArrowLeft,
   Ban,
@@ -9,6 +9,7 @@ import {
   CircleAlert,
   CloudUpload,
   ExternalLink,
+  FlaskConical,
   History,
   Layers,
   PencilLine,
@@ -16,6 +17,7 @@ import {
   RotateCcw,
   Send,
   SkipForward,
+  Trash2,
   Undo2,
   Zap,
   type LucideIcon,
@@ -29,11 +31,12 @@ import { DateTimeField, type DateTimeValue } from '../../components/DateTimeFiel
 import { Button, buttonClass, Chip, ConfirmDialog, Countdown, Dialog, Field, GlassPanel, Input, PanelTitle, StateChip, useToast } from '../../components/ui';
 import { SUBMISSION_LOOK } from '../submissions/SubmissionsScreen';
 import { cn } from '../../lib/cn';
+import { isPretendPlatform } from '../../lib/connector-ui';
 import { useDeliveryAction } from '../../lib/delivery-actions';
 import { slideIn } from '../../lib/motion';
 import { api } from '../../lib/api';
 import { deliveryQuery, qk } from '../../lib/queries';
-import { useMe, useTimeZone } from '../../lib/session';
+import { useGuest, useMe, useTimeZone } from '../../lib/session';
 import { ACTION_LABEL, humanize, OUTCOME_LOOK, STATE_LOOK, toneColor, VERIFICATION_LOOK } from '../../lib/states';
 import { formatDateTime, formatStamp, fromZoneInputs, toZoneInputs, zoneAbbrev } from '../../lib/time';
 import { buildTimeline, type TimelineEntry } from './timeline';
@@ -74,7 +77,22 @@ const TAKE_BACK_CONFIRM: Partial<Record<DeliveryAction, { title: string; body: s
   },
 };
 
-function TimelineItem({ entry, tz }: { entry: TimelineEntry; tz: string }) {
+/** Link to the live post. A post to the pretend platform is in the Sandbox feed, and nowhere else. */
+function PostLink({ permalink, channel, className, children }: { permalink: string | null; channel: Pick<Channel, 'id' | 'connectorId'>; className: string; children: string }) {
+  if (!isSafePermalink(permalink)) return null;
+  const look = cn('cc-focus inline-flex items-center gap-1 rounded-md text-xs font-bold text-tone-violet hover:underline', className);
+  return isPretendPlatform(channel.connectorId) ? (
+    <Link to="/sandbox" search={{ channelId: channel.id }} className={look}>
+      See it in the Sandbox feed <FlaskConical size={12} aria-hidden="true" />
+    </Link>
+  ) : (
+    <a href={permalink} target="_blank" rel="noreferrer noopener" className={look}>
+      {children} <ExternalLink size={12} aria-hidden="true" />
+    </a>
+  );
+}
+
+function TimelineItem({ entry, tz, channel }: { entry: TimelineEntry; tz: string; channel: Pick<Channel, 'id' | 'connectorId'> }) {
   if (entry.kind === 'state') {
     const c = entry.change;
     const color = toneColor(STATE_LOOK[c.toState].tone);
@@ -137,11 +155,9 @@ function TimelineItem({ entry, tz }: { entry: TimelineEntry; tz: string }) {
             </>
           ) : null}
         </dl>
-        {isSafePermalink(a.permalink) ? (
-          <a href={a.permalink} target="_blank" rel="noreferrer noopener" className="cc-focus mt-2 inline-flex items-center gap-1 rounded-md text-xs font-bold text-tone-violet hover:underline">
-            View live post <ExternalLink size={12} aria-hidden="true" />
-          </a>
-        ) : null}
+        <PostLink permalink={a.permalink} channel={channel} className="mt-2">
+          View live post
+        </PostLink>
         {a.responseExcerpt ? (
           <details className="mt-2">
             <summary className="cc-focus cursor-pointer rounded-md text-xs font-bold text-ink-2">Platform response</summary>
@@ -156,10 +172,54 @@ function TimelineItem({ entry, tz }: { entry: TimelineEntry; tz: string }) {
   );
 }
 
+/**
+ * A guest of the demo may delete a post, to make room for another one (ADR 0023 §5). Nobody else can:
+ * Cloudy keeps the history of every real post.
+ */
+function DeletePost({ pieceId }: { pieceId: string }) {
+  const [asking, setAsking] = useState(false);
+  const qc = useQueryClient();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const del = useMutation({
+    mutationFn: () => api.deletePiece({ params: { id: pieceId } }),
+    onSuccess: async () => {
+      qc.removeQueries({ queryKey: qk.deliveriesRoot });
+      await navigate({ to: '/deliveries' });
+      // Not before: this page would ask again for the post that is gone.
+      qc.removeQueries({ queryKey: ['delivery'] });
+      qc.removeQueries({ queryKey: qk.piece(pieceId) });
+      toast.success('Post deleted');
+    },
+    onError: (err) => {
+      setAsking(false);
+      toast.problem(err, 'Could not delete the post');
+    },
+  });
+  return (
+    <>
+      <Button size="sm" variant="ghost" icon={<Trash2 size={15} aria-hidden="true" />} onClick={() => setAsking(true)}>
+        Delete post
+      </Button>
+      <ConfirmDialog
+        open={asking}
+        onClose={() => setAsking(false)}
+        title="Delete this post?"
+        body="It is deleted for every channel you picked, with its history. This cannot be undone."
+        confirmLabel="Delete post"
+        tone="danger"
+        busy={del.isPending}
+        onConfirm={() => del.mutate()}
+      />
+    </>
+  );
+}
+
 function ActionBar({ data, tz }: { data: DeliveryDetailResponse; tz: string }) {
   const d = data.delivery;
+  const guest = useGuest();
   // The server's list: only it knows whether a post the platform holds can be taken back now.
-  const actions = d.allowedActions;
+  const actions = guest ? d.allowedActions.filter((a) => (GUEST_DELIVERY_ACTIONS as readonly DeliveryAction[]).includes(a)) : d.allowedActions;
   const takeBack = d.platformScheduled && d.anyPartLive;
   const [open, setOpen] = useState<DeliveryAction | null>(null);
   const run = useDeliveryAction({ onDone: () => setOpen(null) });
@@ -223,6 +283,7 @@ function ActionBar({ data, tz }: { data: DeliveryDetailResponse; tz: string }) {
                 const at = fromZoneInputs(when.date, when.time, tz);
                 if (!at) return setWhenError('Enter a valid date and time.');
                 if (at.getTime() < Date.now() - 60_000) return setWhenError('Choose a time in the future, or use Publish now.');
+                if (guest && at.getTime() >= guest.endsAt) return setWhenError(GUEST_MESSAGES.timeLimit);
                 send({ action: 'reschedule', at: at.toISOString() });
               }}
             >
@@ -311,6 +372,7 @@ function SubmissionPanel({ delivery }: { delivery: DeliveryDetailResponse['deliv
 export function DeliveryDetailScreen({ id }: { id: string }) {
   const tz = useTimeZone();
   const { data } = useSuspenseQuery(deliveryQuery(id));
+  const guest = useGuest();
   const d = data.delivery;
   const timeline = buildTimeline(data.stateChanges, data.attempts, data.parts);
   const editable = !d.inFlight && !d.anyPartLive && allowedActions(d.state, { anyPartLive: d.anyPartLive, inFlight: d.inFlight }).includes('reschedule');
@@ -342,11 +404,14 @@ export function DeliveryDetailScreen({ id }: { id: string }) {
               </p>
             </div>
           </div>
-          {editable ? (
-            <Link to="/compose" search={{ pieceId: d.pieceId }} className={buttonClass({ size: 'sm', variant: 'secondary' })}>
-              <PencilLine size={15} aria-hidden="true" /> Edit post
-            </Link>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            {guest ? <DeletePost pieceId={d.pieceId} /> : null}
+            {editable ? (
+              <Link to="/compose" search={{ pieceId: d.pieceId }} className={buttonClass({ size: 'sm', variant: 'secondary' })}>
+                <PencilLine size={15} aria-hidden="true" /> Edit post
+              </Link>
+            ) : null}
+          </div>
         </div>
         {d.stateReason ? (
           <p className="flex items-start gap-2 rounded-control bg-white/70 p-3 text-sm text-ink-2">
@@ -382,7 +447,7 @@ export function DeliveryDetailScreen({ id }: { id: string }) {
             <ol className="relative space-y-4 before:absolute before:top-2 before:bottom-2 before:left-3 before:w-px before:bg-gradient-to-b before:from-violet/40 before:to-cyan/40" aria-live="polite">
               <AnimatePresence initial={false}>
                 {timeline.map((e) => (
-                  <TimelineItem key={e.id} entry={e} tz={tz} />
+                  <TimelineItem key={e.id} entry={e} tz={tz} channel={data.channel} />
                 ))}
               </AnimatePresence>
             </ol>
@@ -405,11 +470,9 @@ export function DeliveryDetailScreen({ id }: { id: string }) {
                   </div>
                   {p.platformId ? <p className="mt-1 font-mono text-[11px] break-all text-muted-strong">id {p.platformId}</p> : null}
                   {p.acceptedAt ? <p className="font-mono text-[11px] text-muted-strong">live {formatStamp(p.acceptedAt, tz)}</p> : null}
-                  {isSafePermalink(p.permalink) ? (
-                    <a href={p.permalink} target="_blank" rel="noreferrer noopener" className="cc-focus mt-1 inline-flex items-center gap-1 rounded-md text-xs font-bold text-tone-violet hover:underline">
-                      Open post <ExternalLink size={12} aria-hidden="true" />
-                    </a>
-                  ) : null}
+                  <PostLink permalink={p.permalink} channel={data.channel} className="mt-1">
+                    Open post
+                  </PostLink>
                 </li>
               ))}
             </ul>
@@ -434,9 +497,11 @@ export function DeliveryDetailScreen({ id }: { id: string }) {
                 ))}
               </ul>
             ) : null}
-            <div className="mt-3 border-t border-hairline pt-3">
-              <PieceCampaign pieceId={data.piece.id} campaign={data.delivery.campaign} />
-            </div>
+            {guest ? null : (
+              <div className="mt-3 border-t border-hairline pt-3">
+                <PieceCampaign pieceId={data.piece.id} campaign={data.delivery.campaign} />
+              </div>
+            )}
             <SubmissionPanel delivery={data.delivery} />
           </GlassPanel>
         </div>

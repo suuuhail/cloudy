@@ -39,6 +39,8 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
       isOwner: c.var.isOwner,
       campaignTools: await hasCampaignTools(deps.dbs.app, c.var.user.id),
       storage: { usedBytes, limitMb: row.storage_limit_mb },
+      isGuest: c.var.guest !== null,
+      guestEndsAt: c.var.guest?.endsAt.toISOString() ?? null,
     });
   });
 

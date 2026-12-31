@@ -14,6 +14,7 @@ import {
   type ClipSubmission,
   type SubmittedPlatform,
   type ClipSubmissionState,
+  type ConnectorId,
   type DeliverySubmission,
 } from '@cloudclipp/shared';
 import { readDetails } from '../campaign-details';
@@ -37,6 +38,9 @@ export async function workspacesToTend(db: Kysely<DB>): Promise<string[]> {
   );
   return [...new Set([...campaigns, ...open].map((r) => r.workspace_id))].sort();
 }
+
+/** The Sandbox: its posts are answered inside the publisher and reach no real platform. */
+const PRETEND_PLATFORM: ConnectorId = 'sandbox';
 
 /** What holds Chrome back: a delivery `publishing` (not only waiting for its recheck), or a request being sent. */
 export interface PostingBusy {
@@ -62,6 +66,11 @@ export interface PostingBusy {
  * the proxy outage kept one. A `publishing` delivery with one sends nothing until the recheck
  * decides (I5; the recheck only reads), so it does not count either (ADR 0021): during an outage
  * that wait lasted about 38 minutes, longer than a submission's 30-minute window.
+ *
+ * A post to the pretend platform never counts (ADR 0023): the publisher answers it itself, with
+ * nothing uploaded and nothing sent. Without this, the guests of the demo could hold back the
+ * submissions of real posts for as long as they like. Only a post that is known to be on a
+ * pretend channel is left out.
  *
  * Only the kind and the oldest time leave here, never which post or whose: this scans every workspace.
  */
@@ -96,6 +105,18 @@ export async function postingBusy(db: Kysely<DB>): Promise<PostingBusy | null> {
           eb.not(
             eb.exists(
               eb
+                .selectFrom('channel as ch')
+                .select('ch.id')
+                .whereRef('ch.workspace_id', '=', 'd.workspace_id')
+                .whereRef('ch.id', '=', 'd.channel_id')
+                .where('ch.connector_id', '=', PRETEND_PLATFORM),
+            ),
+          ),
+        )
+        .where((eb) =>
+          eb.not(
+            eb.exists(
+              eb
                 .selectFrom('attempt as a')
                 .innerJoin('part as p', (j) => j.onRef('p.workspace_id', '=', 'a.workspace_id').onRef('p.id', '=', 'a.part_id'))
                 .select('a.id')
@@ -109,7 +130,27 @@ export async function postingBusy(db: Kysely<DB>): Promise<PostingBusy | null> {
         .execute(),
   );
   const sending = await acrossWorkspaces({ reason: 'submissions: is a request being sent (an attempt dispatching) in any workspace, so Chrome waits', tables: ['attempt'] }, () =>
-    db.selectFrom('attempt').select('dispatched_at').where('outcome', '=', 'dispatching').orderBy('dispatched_at').limit(1).executeTakeFirst(),
+    db
+      .selectFrom('attempt as a')
+      .select('a.dispatched_at')
+      .where('a.outcome', '=', 'dispatching')
+      .where((eb) =>
+        eb.not(
+          eb.exists(
+            eb
+              .selectFrom('part as p')
+              .innerJoin('delivery as d', (j) => j.onRef('d.workspace_id', '=', 'p.workspace_id').onRef('d.id', '=', 'p.delivery_id'))
+              .innerJoin('channel as ch', (j) => j.onRef('ch.workspace_id', '=', 'd.workspace_id').onRef('ch.id', '=', 'd.channel_id'))
+              .select('p.id')
+              .whereRef('p.workspace_id', '=', 'a.workspace_id')
+              .whereRef('p.id', '=', 'a.part_id')
+              .where('ch.connector_id', '=', PRETEND_PLATFORM),
+          ),
+        ),
+      )
+      .orderBy('a.dispatched_at')
+      .limit(1)
+      .executeTakeFirst(),
   );
   const found: PostingBusy[] = [
     ...publishing.map((r) => {

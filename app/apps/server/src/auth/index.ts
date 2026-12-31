@@ -9,6 +9,11 @@
  * user gets a workspace of their own in the after-hook. A user the owner has disabled gets no new
  * session (`session.create.before`).
  *
+ * Guests of the demo (ADR 0023): with guest login on, the library's `anonymous` plugin makes a user
+ * without an email or a password. The same before-hook first takes a place in the demo for it
+ * (./guests.ts), and the trigger accepts it only with that place. Its session says nothing about
+ * when the demo ends: api/middleware.ts asks Cloudy's own table on every request.
+ *
  * Better Auth speaks to the database through its MySQL path (`type: 'mysql'`: no RETURNING,
  * booleans as 1/0) and writes a sign-up (user, account, session) in one real transaction
  * (`transaction: true`), so a failure half-way cannot leave an account without a password. Its
@@ -19,10 +24,12 @@
  */
 import { betterAuth } from 'better-auth';
 import { APIError } from 'better-auth/api';
-import { INVITE_HEADER, TIMEZONE_HEADER } from '@cloudclipp/shared';
+import { anonymous } from 'better-auth/plugins/anonymous';
+import { GUEST_MESSAGES, GUEST_STARTS_PER_MINUTE, INVITE_HEADER, TIMEZONE_HEADER } from '@cloudclipp/shared';
 import type { Config } from '../config/index';
 import type { Databases } from '../db/index';
 import type { Logger } from '../log';
+import { GUEST_SIGN_IN_PATH, newGuestEmail, reserveGuestPlace, type GuestPlace } from './guests';
 import { claimInvite, userAccess } from './users';
 import { ensureUserWorkspace, hasAnyUser, normaliseTimeZone } from './workspace';
 
@@ -31,7 +38,7 @@ export const INVITE_INVALID_MESSAGE = 'This invite link cannot be used any more:
 export const ACCOUNT_DISABLED_MESSAGE = 'This account is disabled. Ask the owner of this Cloudy.';
 
 export interface AuthDeps {
-  config: Pick<Config, 'APP_URL' | 'AUTH_SECRET' | 'appOrigin' | 'USER_STORAGE_LIMIT_MB'>;
+  config: Pick<Config, 'APP_URL' | 'AUTH_SECRET' | 'appOrigin' | 'USER_STORAGE_LIMIT_MB' | 'guestLogin'>;
   dbs: Pick<Databases, 'app'>;
   log: Logger;
 }
@@ -48,6 +55,13 @@ function timezoneFrom(ctx: unknown): string {
   return normaliseTimeZone(fromBody ?? headerFrom(ctx, TIMEZONE_HEADER));
 }
 
+/** Why a guest got no place in the demo (api/guest-auth.ts turns it into Cloudy's own answer). */
+function noPlace(place: Exclude<GuestPlace, 'reserved'>): APIError {
+  if (place === 'full') return new APIError('SERVICE_UNAVAILABLE', { message: GUEST_MESSAGES.full, code: 'GUEST_DEMO_FULL' });
+  if (place === 'busy') return new APIError('TOO_MANY_REQUESTS', { message: GUEST_MESSAGES.busy, code: 'GUEST_DEMO_BUSY' });
+  return new APIError('NOT_FOUND', { message: GUEST_MESSAGES.unavailable, code: 'GUEST_DEMO_OFF' });
+}
+
 export function createAuth(deps: AuthDeps) {
   const { config, dbs, log } = deps;
   const secure = new URL(config.APP_URL).protocol === 'https:';
@@ -60,6 +74,9 @@ export function createAuth(deps: AuthDeps) {
     database: { db: dbs.app, type: 'mysql', transaction: true },
     trustedOrigins: [config.appOrigin],
     telemetry: { enabled: false },
+    // Not loaded at all while guest login is off. Deleting a guest is the publisher's work, with
+    // everything they made (./guest-cleanup.ts), never the library's.
+    plugins: config.guestLogin ? [anonymous({ generateRandomEmail: newGuestEmail, generateName: () => 'Guest', disableDeleteAnonymousUser: true })] : [],
     emailAndPassword: {
       enabled: true,
       autoSignIn: true,
@@ -77,6 +94,7 @@ export function createAuth(deps: AuthDeps) {
       customRules: {
         '/sign-in/email': { window: 60, max: 10 },
         '/sign-up/email': { window: 60, max: 5 },
+        [GUEST_SIGN_IN_PATH]: { window: 60, max: GUEST_STARTS_PER_MINUTE },
       },
     },
     advanced: {
@@ -94,6 +112,11 @@ export function createAuth(deps: AuthDeps) {
       user: {
         create: {
           before: async (user, ctx) => {
+            if ((user as { isAnonymous?: unknown }).isAnonymous) {
+              const place = config.guestLogin && ctx?.path === GUEST_SIGN_IN_PATH ? await reserveGuestPlace(dbs.app, user.email) : 'no_owner';
+              if (place !== 'reserved') throw noPlace(place);
+              return;
+            }
             // The first account is the owner (the route guard in api/app.ts checked the setup
             // key). Every later one needs an invite: the route guard answers 403 problem+json
             // first; this claims the invite for the email being created, and the trigger
@@ -117,9 +140,12 @@ export function createAuth(deps: AuthDeps) {
         create: {
           before: async (session) => {
             // A user the owner has disabled cannot sign in (ADR 0009 §3).
-            if ((await userAccess(dbs.app, session.userId)).disabled) {
+            const access = await userAccess(dbs.app, session.userId);
+            if (access.disabled) {
               throw new APIError('FORBIDDEN', { message: ACCOUNT_DISABLED_MESSAGE, code: 'ACCOUNT_DISABLED' });
             }
+            // Nothing about a visitor is kept, not even which address and browser they came with.
+            return access.guest ? { data: { ...session, ipAddress: null, userAgent: null } } : undefined;
           },
         },
       },

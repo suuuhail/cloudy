@@ -10,6 +10,9 @@
  * GET   /api/pieces/:id   -> pieceDetailResponseSchema
  * PATCH /api/pieces/:id   body patchPieceBodySchema -> pieceDetailResponseSchema
  *                         (engine.md §13.1; I7: 409 publishing_in_progress while in flight)
+ * DELETE /api/pieces/:id  -> 204. Guests of the demo only (ADR 0023 §5); 404 for everyone else
+ *
+ * A guest's posts are text only and counted: see ../guest-rules.ts and auth/guest-posts.ts.
  *
  * The optional `campaignId` of both bodies is a label (docs/spec/campaigns.md). It is applied here,
  * in the same transaction, by campaigns.ts; the engine functions never see or act on it.
@@ -31,6 +34,7 @@ import {
   type CreatePieceResponse,
   type PieceDetailResponse,
 } from '@cloudclipp/shared';
+import { deleteGuestPost, guestPostPlace } from '../../auth/guest-posts';
 import { assignCampaign } from '../../campaigns';
 import { withWorkspaceOn, type Trx } from '../../db/index';
 import { isDuplicateKey } from '../../db/errors';
@@ -38,6 +42,7 @@ import { createPiece, patchPiece } from '../../engine/pieces';
 import { serviceCore, ServiceError } from '../../engine/service';
 import { pieceDetail } from '../../engine/views';
 import { withSubmissions } from '../../submissions/store';
+import { checkGuestPost, guestDemoEnded, guestPostLimit, tooManyAtOnce } from '../guest-rules';
 import { requireKeyScope } from '../middleware';
 import { ProblemError, problems } from '../problem';
 import type { AppDeps, AppEnv } from '../types';
@@ -96,8 +101,11 @@ export function pieceRoutes(deps: AppDeps): Hono<AppEnv> {
 
   r.post('/api/pieces', async (c) => {
     const { clientRef, doc, ...rest } = await parseJson(c, createPieceRequestSchema);
-    // A program may send the text alone; the editor document is then built from it.
-    const body = { ...rest, doc: doc ?? textToDoc(rest.text) };
+    const guest = c.var.guest;
+    if (guest) checkGuestPost(guest, rest);
+    // A program may send the text alone; the editor document is then built from it. A guest's
+    // always is, so nothing can be stored in it that is not in the text.
+    const body = { ...rest, doc: guest ? textToDoc(rest.text) : (doc ?? textToDoc(rest.text)) };
     if (body.schedule.mode !== 'draft') requireKeyScope(c, 'schedule', 'give a post a time');
     const workspaceId = c.var.workspaceId;
     // What the post was made from, to tell a repeat of the same request from another post.
@@ -115,6 +123,11 @@ export function pieceRoutes(deps: AppDeps): Hono<AppEnv> {
         if (clientRef !== undefined && bodyHash !== null) {
           const known = await findClientRef(trx, workspaceId, clientRef, bodyHash);
           if (known.kind !== 'none') return known;
+        }
+        if (guest) {
+          const place = await guestPostPlace(trx, { workspaceId, email: c.var.user.email });
+          if (place === 'ended') throw guestDemoEnded();
+          if (place === 'full') throw guestPostLimit();
         }
         const created = await createPiece(core, trx, { workspaceId, userId: c.var.user.id, source: c.var.apiKey ? 'api' : 'web' }, body);
         if (!created.created) return { kind: 'blocked' as const, results: created.results };
@@ -163,7 +176,12 @@ export function pieceRoutes(deps: AppDeps): Hono<AppEnv> {
 
   r.patch('/api/pieces/:id', async (c) => {
     const id = uuidParam(c, 'id');
-    const body = await parseJson(c, patchPieceBodySchema);
+    const { doc, ...rest } = await parseJson(c, patchPieceBodySchema);
+    const guest = c.var.guest;
+    if (guest) checkGuestPost(guest, rest);
+    // A guest's document is always built from the text, as above.
+    const newDoc = guest ? (rest.text === undefined ? undefined : textToDoc(rest.text)) : doc;
+    const body = { ...rest, ...(newDoc === undefined ? {} : { doc: newDoc }) };
     const workspaceId = c.var.workspaceId;
     if (body.schedule && body.schedule.mode !== 'draft') requireKeyScope(c, 'schedule', 'give a post a time');
     try {
@@ -199,6 +217,16 @@ export function pieceRoutes(deps: AppDeps): Hono<AppEnv> {
     } catch (err) {
       throw toServiceProblem(err);
     }
+  });
+
+  r.delete('/api/pieces/:id', async (c) => {
+    // Cloudy never deletes the record of a real post, so for anyone but a guest this does not exist.
+    if (!c.var.guest) throw problems.notFound('Endpoint');
+    const result = await deleteGuestPost(deps.dbs.app, { workspaceId: c.var.workspaceId, pieceId: uuidParam(c, 'id') });
+    if (result === 'not_found') throw problems.notFound('Piece');
+    if (result === 'in_flight') throw problems.conflict('This post is being published right now. Try again in a minute.', { code: 'publishing_in_progress' });
+    if (result === 'busy') throw tooManyAtOnce();
+    return c.body(null, 204);
   });
 
   return r;

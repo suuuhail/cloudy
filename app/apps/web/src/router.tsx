@@ -1,10 +1,12 @@
 /**
  * TanStack Router (code-based route tree) for the screens in docs/spec/ui.md §3.
  *
- * - /signin                 sign up / sign in (public)
+ * - /signin                 sign up / sign in, and the guest demo (public)
  * - /join                   create an account with an invite link, code after # (public, ADR 0009)
  * - /reset-password         new password with the owner's reset link, code after # (public)
- * - _app layout             requires a session (GET /api/me); app shell around every screen
+ * - _app layout             requires a session (GET /api/me); app shell around every screen. A guest
+ *                           of the demo (ADR 0023) finds only /, /compose, /calendar, /deliveries and
+ *                           /sandbox; the other screens are "not found" for them
  *   - /                     Dashboard ("Mission control")
  *   - /compose              Compose (?pieceId= edits an existing piece)
  *   - /calendar             Calendar (week / month)
@@ -17,7 +19,7 @@
  *   - /submissions          Content Rewards submissions and the saved sign-in (Campaign tools only, ADR 0013)
  *   - /settings             Settings (platform apps and system checks: the owner only)
  *   - /users                Users and invites (the owner only; anyone else gets "not found")
- *   - /sandbox              Sandbox feed (dev only)
+ *   - /sandbox              Sandbox feed (when the Sandbox is on)
  *
  * Each route has a loader for its main data, so loading and error states are route-level
  * (pendingComponent / errorComponent); secondary panels handle their own states.
@@ -36,6 +38,7 @@ import { SubmissionsScreen } from './features/submissions/SubmissionsScreen';
 import { JoinScreen } from './features/auth/JoinScreen';
 import { ResetPasswordScreen } from './features/auth/ResetPasswordScreen';
 import { ChannelsScreen } from './features/channels/ChannelsScreen';
+import { clearStoredDrafts } from './features/compose/draft';
 import { DashboardScreen } from './features/dashboard/DashboardScreen';
 import { DeliveriesScreen } from './features/deliveries/DeliveriesScreen';
 import { DeliveryDetailScreen } from './features/deliveries/DeliveryDetailScreen';
@@ -44,8 +47,9 @@ import { SandboxFeedScreen } from './features/sandbox/SandboxFeedScreen';
 import { SettingsScreen } from './features/settings/SettingsScreen';
 import { AppShell } from './features/shell/AppShell';
 import { UsersScreen } from './features/users/UsersScreen';
+import { forgetGuestDemo } from './lib/guest';
 import { appCredentialsQuery, campaignDetailQuery, campaignDetailsQuery, channelsQuery, clipSubmissionsQuery, deliveriesQuery, deliveryQuery, installQuery, isUnauthorized, mediaListQuery, meQuery, pieceQuery, sandboxFeedQuery, usersQuery } from './lib/queries';
-import { queryClient } from './lib/query';
+import { isGuestDemoOver, queryClient, whenGuestDemoIsOver } from './lib/query';
 import type { CalendarSearch, ChannelsSearch, DeliveriesSearch } from './lib/search';
 
 // The heaviest screens (TipTap editor, drag and drop) load on demand; the router's pending state
@@ -86,13 +90,13 @@ const rootRoute = createRootRouteWithContext<RouterContext>()({
 const signInRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/signin',
-  validateSearch: (s: Record<string, unknown>): { next?: string } => {
+  validateSearch: (s: Record<string, unknown>): { next?: string; demo?: 'ended' } => {
     const next = str(s.next);
-    return next ? { next } : {};
+    return { ...(next ? { next } : {}), ...(s.demo === 'ended' ? { demo: 'ended' as const } : {}) };
   },
   component: function SignInRoute() {
-    const { next } = signInRoute.useSearch();
-    return <AuthScreen {...(next ? { next } : {})} />;
+    const { next, demo } = signInRoute.useSearch();
+    return <AuthScreen {...(next ? { next } : {})} demoEnded={demo === 'ended'} />;
   },
 });
 
@@ -108,6 +112,17 @@ const resetPasswordRoute = createRoute({
   component: ResetPasswordScreen,
 });
 
+/** A guest's demo is over: nothing of it stays in this browser. */
+function leaveGuestDemo(): void {
+  forgetGuestDemo();
+  clearStoredDrafts(true);
+}
+
+/** For the screens a guest cannot use. The server refuses them too (ADR 0023 §4). */
+async function notForGuests(client: QueryClient): Promise<void> {
+  if ((await client.ensureQueryData(meQuery)).isGuest) throw notFound();
+}
+
 /** Layout for signed-in screens. 401 → /signin; other failures → route error boundary. */
 const appRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -119,6 +134,10 @@ const appRoute = createRoute({
       await context.queryClient.ensureQueryData(meQuery);
     } catch (err) {
       if (isRedirect(err)) throw err;
+      if (isGuestDemoOver(err)) {
+        leaveGuestDemo();
+        throw redirect({ to: '/signin', search: { demo: 'ended' } });
+      }
       if (isUnauthorized(err)) throw redirect({ to: '/signin', search: location.href === '/' ? {} : { next: location.href } });
       throw err;
     }
@@ -217,7 +236,10 @@ const channelsRoute = createRoute({
     if (error) out.error = error;
     return out;
   },
-  loader: ({ context }) => context.queryClient.ensureQueryData(channelsQuery),
+  loader: async ({ context }) => {
+    await notForGuests(context.queryClient);
+    await context.queryClient.ensureQueryData(channelsQuery);
+  },
   component: function ChannelsRoute() {
     const search = channelsRoute.useSearch();
     return <ChannelsScreen search={search} />;
@@ -227,7 +249,10 @@ const channelsRoute = createRoute({
 const mediaRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/media',
-  loader: ({ context }) => context.queryClient.ensureQueryData(mediaListQuery),
+  loader: async ({ context }) => {
+    await notForGuests(context.queryClient);
+    await context.queryClient.ensureQueryData(mediaListQuery);
+  },
   component: MediaScreen,
 });
 
@@ -274,6 +299,7 @@ const settingsRoute = createRoute({
   path: '/settings',
   // The platform apps are the owner's (ADR 0009): only the owner's Settings loads them.
   loader: async ({ context }) => {
+    await notForGuests(context.queryClient);
     const me = await context.queryClient.ensureQueryData(meQuery);
     if (me.isOwner) await context.queryClient.ensureQueryData(appCredentialsQuery);
   },
@@ -324,6 +350,19 @@ export const router = createRouter({
   defaultErrorComponent: RouteError,
   defaultNotFoundComponent: NotFound,
   scrollRestoration: true,
+});
+
+// An open page of a guest learns from whatever it asks next that the demo is over.
+let leaving = false;
+whenGuestDemoIsOver(() => {
+  if (leaving) return;
+  leaving = true;
+  void router.navigate({ to: '/signin', search: { demo: 'ended' }, replace: true }).finally(() => {
+    // After the screens are gone: they would only ask again, and the composer would save its draft.
+    leaveGuestDemo();
+    queryClient.clear();
+    leaving = false;
+  });
 });
 
 declare module '@tanstack/react-router' {

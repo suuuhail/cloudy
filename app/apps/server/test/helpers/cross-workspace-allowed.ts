@@ -48,14 +48,14 @@ export const CROSS_WORKSPACE_ALLOWED: readonly AllowedCrossWorkspaceUse[] = [
     reason: 'submissions: is a post being published in any workspace, so Chrome waits',
     tables: ['delivery', 'delivery_state_change'],
     statements: 1,
-    why: 'postingBusy() (ADR 0013 §6, ADR 0021): Chrome shares the plan with the publisher, so it never starts while any post is being published, in any workspace. It reads the ids of the publishing deliveries and when each last went publishing (each state change joined to its own delivery: the composite foreign key delivery_state_change (workspace_id, delivery_id) makes a match across workspaces impossible) or ended its last recheck, leaving out those only waiting for their recheck. The attempts and parts it reads for that are matched on the delivery workspace_id and id, so they are not exempt here and the check still reads them. Whether any exists; nothing is changed, and only the earliest time leaves the job, never a post or a workspace',
+    why: 'postingBusy() (ADR 0013 §6, ADR 0021): Chrome shares the plan with the publisher, so it never starts while any post is being published, in any workspace. It reads the ids of the publishing deliveries and when each last went publishing (each state change joined to its own delivery: the composite foreign key delivery_state_change (workspace_id, delivery_id) makes a match across workspaces impossible) or ended its last recheck, leaving out those only waiting for their recheck and those on a Sandbox channel (ADR 0023). The attempts, parts and channels it reads for that are matched on the delivery workspace_id and id, so they are not exempt here and the check still reads them. Whether any exists; nothing is changed, and only the earliest time leaves the job, never a post or a workspace',
   },
   {
     file: 'submissions/store.ts',
     reason: 'submissions: is a request being sent (an attempt dispatching) in any workspace, so Chrome waits',
     tables: ['attempt'],
     statements: 1,
-    why: 'postingBusy() (ADR 0013 §6): as above, for an attempt whose request is on its way (outcome dispatching: a send or an upload at commit time; an unknown attempt, whose request is over, is not counted). It reads one time, whether one exists; nothing is changed.',
+    why: 'postingBusy() (ADR 0013 §6): as above, for an attempt whose request is on its way (outcome dispatching: a send or an upload at commit time; an unknown attempt, whose request is over, is not counted, nor is one on a Sandbox channel, ADR 0023: its part, delivery and channel are matched on the attempt workspace_id). It reads one time, whether one exists; nothing is changed.',
   },
   {
     file: 'submissions/session.ts',

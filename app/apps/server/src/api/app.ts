@@ -6,13 +6,15 @@
  *   /api/* (mutating)    Origin must equal APP_URL's origin
  *   /api/auth/*          Better Auth, only the routes M1 uses (sign-up only while no user exists ->
  *                        else 403 problem; sign-in, sign-out, session); redirect targets off
- *                        APP_URL's origin are refused (no open redirect)
+ *                        APP_URL's origin are refused (no open redirect). Starting and ending a
+ *                        guest demo: guest-auth.ts
  *   /api/*               session required except /api/health, /api/healthz, /api/install; a
  *                        program may send an API key instead (ADR 0011), for the endpoints its
- *                        scopes allow, and is then exempt from the Origin rules
+ *                        scopes allow, and is then exempt from the Origin rules. A guest of the
+ *                        demo reaches only the endpoints marked for guests (ADR 0023)
  *   /api/...             one router per file (routes/index.ts)
- *   /sandbox-platform/*  the in-process fake platform when ENABLE_SANDBOX: only callers holding the
- *                        per-boot access key (the Sandbox connector) get through
+ *   /sandbox-platform/*  only for a copy of the fake platform kept in memory (tests), and only for
+ *                        callers holding its access key; the real programs mount nothing here
  *   /*                   apps/web/dist when serveWeb (npm start), with SPA fallback
  *
  * Errors are application/problem+json everywhere under /api.
@@ -30,7 +32,8 @@ import { WEB_DIST_DIR } from '../config/paths';
 import { SANDBOX_KEY_HEADER } from '../connectors/sandbox/api';
 import { INVITE_HEADER, SETUP_KEY_HEADER } from '@cloudclipp/shared';
 import { signedMediaHandler } from '../media/listener';
-import { authAllowList, hostCheck, isPublicApiPath, keyMatches, originCheck, requestContext, requireSessionOrKey } from './middleware';
+import { endedDemoIsSignedOut, signOutEndsDemo, startGuestDemo } from './guest-auth';
+import { authAllowList, guestAccess, hostCheck, isPublicApiPath, keyMatches, originCheck, requestContext, requireSessionOrKey } from './middleware';
 import { ProblemError, problemResponse, problems, toProblem } from './problem';
 import { mountRoutes } from './routes/index';
 import type { AppDeps, AppEnv } from './types';
@@ -124,6 +127,12 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     }
     await next();
   });
+  // The guest demo (ADR 0023). Starting one is answered here in full: the sign-in library sees only
+  // the request made for it.
+  const startDemo = startGuestDemo(deps);
+  app.post('/api/auth/sign-in/anonymous', async (c) => withoutSessionToken(await startDemo(c)));
+  app.post('/api/auth/sign-out', signOutEndsDemo(deps));
+  app.get('/api/auth/get-session', endedDemoIsSignedOut(deps));
   app.on(['GET', 'POST'], '/api/auth/*', async (c) => {
     const res = await deps.auth.handler(c.req.raw);
     return c.req.path === '/api/auth/sign-out' ? res : withoutSessionToken(res);
@@ -132,16 +141,19 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   // A session, or an API key for a program (ADR 0011: only the endpoints its scopes allow).
   const session = requireSessionOrKey(deps);
   app.use('/api/*', async (c, next) => (isPublicApiPath(c.req.path) ? next() : session(c, next)));
+  // A guest of the demo: only what the endpoint table lists for guests (ADR 0023 §4).
+  app.use('/api/*', guestAccess(deps));
   // Signed in from here on. The upload route limits its own stream (media/upload.ts).
   app.use('/api/*', async (c, next) => (isPublicApiPath(c.req.path) || isUploadRequest(c.req.method, c.req.path) ? next() : apiBodyLimit(c, next)));
 
   mountRoutes(app, deps);
   app.all('/api/*', (c) => problemResponse(c, problems.notFound('Endpoint')));
 
-  if (deps.sandbox) {
-    // The fake platform answers only the Sandbox connector, which sends the per-boot access key: no
-    // session or Origin applies here, so a page on another site (a simple text/plain POST) or a
-    // DNS-rebinding page must not be able to forge or read Sandbox posts.
+  if (deps.sandbox?.accessKey !== undefined) {
+    // A mounted fake platform answers only callers that hold its access key: no session or Origin
+    // applies here, so a page on another site (a simple text/plain POST) or a DNS-rebinding page
+    // must not be able to forge or read Sandbox posts. The stored platform of the real programs has
+    // no key and no address at all: the connector reaches it inside the program (ADR 0023 §7).
     const key = deps.sandbox.accessKey;
     app.use('/sandbox-platform/*', async (c, next) => {
       if (!keyMatches(c.req.header(SANDBOX_KEY_HEADER), key)) {

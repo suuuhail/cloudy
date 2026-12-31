@@ -8,7 +8,7 @@ const code = (statement: string): string => statement.replace(/^\s*--.*$/gm, '')
 describe('migration files (src/db/migrations-mariadb)', () => {
   it('are the MariaDB schema: uniquely numbered, in order, with a checksum', () => {
     const files = listMigrationFiles();
-    expect(files.map((f) => f.file)).toEqual(['0001_auth.sql', '0002_core.sql', '0003_engine_and_connect.sql', '0004_job_queue.sql', '0005_claim_index_and_post_ids.sql', '0006_invited_users.sql', '0008_api_keys.sql', '0009_campaign_details.sql', '0010_api_key_campaigns_scope.sql', '0011_clip_submissions.sql', '0012_take_back.sql', '0013_facebook_submissions.sql', '0014_free_files_and_retention.sql']);
+    expect(files.map((f) => f.file)).toEqual(['0001_auth.sql', '0002_core.sql', '0003_engine_and_connect.sql', '0004_job_queue.sql', '0005_claim_index_and_post_ids.sql', '0006_invited_users.sql', '0008_api_keys.sql', '0009_campaign_details.sql', '0010_api_key_campaigns_scope.sql', '0011_clip_submissions.sql', '0012_take_back.sql', '0013_facebook_submissions.sql', '0014_free_files_and_retention.sql', '0016_guest_demo.sql']);
     const versions = files.map((f) => Number(f.version));
     expect([...versions].sort((a, b) => a - b)).toEqual(versions);
     expect(new Set(versions).size).toBe(versions.length);
@@ -30,7 +30,7 @@ describe('migration files (src/db/migrations-mariadb)', () => {
         total++;
         const body = code(s);
         expect(body, f.file).toMatch(/^(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b/);
-        if (/^CREATE TRIGGER\b/.test(body)) {
+        if (/^CREATE (OR REPLACE )?TRIGGER\b/.test(body)) {
           // A trigger body has semicolons of its own and ends with END, without one.
           expect(body, f.file).toMatch(/\bEND$/);
           continue;
@@ -49,8 +49,10 @@ describe('migration files (src/db/migrations-mariadb)', () => {
     // job queue checks each dropped and made again), then the 2 of 0013 (Facebook submissions,
     // ADR 0017: the platform check dropped and made again), then the 10 of 0014 (freed files and
     // retention, ADR 0018 and 0019: two asset columns, live_sha256 with its unique key, a lookup
-    // index and the old key dropped, an index, the workspace's days and their check, maintenance_run).
-    expect(total).toBe(92);
+    // index and the old key dropped, an index, the workspace's days and their check, maintenance_run),
+    // then the 5 of 0016 (ADR 0023: the Sandbox's two tables, the mark on a guest's user, the guest
+    // table, and the sign-up guard made again with a rule for guests).
+    expect(total).toBe(97);
   });
 
   it('never use what MariaDB does not have, and never empty a table', () => {
@@ -97,7 +99,8 @@ describe('migration files (src/db/migrations-mariadb)', () => {
           inFiles.delete(dropped[1] as string);
           continue;
         }
-        const m = /CREATE TRIGGER `?(\w+)`?\s+(BEFORE|AFTER)\s+(INSERT|UPDATE|DELETE)\s+ON\s+`?(\w+)`?\s+FOR EACH ROW\s+([\s\S]+)$/.exec(s);
+        // Or replace it whole (0016 does that with user_insert_guard): the last one counts.
+        const m = /CREATE (?:OR REPLACE )?TRIGGER `?(\w+)`?\s+(BEFORE|AFTER)\s+(INSERT|UPDATE|DELETE)\s+ON\s+`?(\w+)`?\s+FOR EACH ROW\s+([\s\S]+)$/.exec(s);
         if (!m) {
           expect(s, f.file).not.toMatch(/CREATE\s+(OR\s+REPLACE\s+)?TRIGGER/i);
           continue;

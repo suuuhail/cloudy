@@ -1,10 +1,11 @@
 /**
  * Kysely database types, hand-written to match the MariaDB migrations (db/migrations-mariadb:
  * 0001 sign-in tables and the owner, 0002 core schema, 0003 engine bookkeeping and the connect
- * state, 0006 invites, disabled users, reset links and the install's platform apps). Keep in
- * sync: a migration that adds or changes a column updates this file in the same change
- * (declaration merging is NOT used; add new tables here). Table and column names are
- * written in the exact case of the schema: they are case-sensitive on Hostinger.
+ * state, 0006 invites, disabled users, reset links and the install's platform apps, 0016 the
+ * guest demo and the Sandbox's own storage). Keep in sync: a migration that adds or changes a
+ * column updates this file in the same change (declaration merging is NOT used; add new tables
+ * here). Table and column names are written in the exact case of the schema: they are
+ * case-sensitive on Hostinger.
  *
  * Conventions (the driver settings behind them are in db/pool.ts):
  * - DATETIME(3), always UTC -> Date. **Writes take a Date only.** MariaDB refuses an ISO string
@@ -68,6 +69,8 @@ export interface UserTable {
   image: string | null;
   createdAt: CreatedAt;
   updatedAt: UpdatedAt;
+  /** A guest of the demo (0016, ADR 0023). Set by the sign-in library when the user is made, never changed. */
+  isAnonymous: ColumnType<boolean, boolean | undefined, never>;
 }
 
 export interface SessionTable {
@@ -114,6 +117,17 @@ export interface InstallOwnerTable {
   slot: number;
   user_id: string;
   created_at: CreatedAt;
+}
+
+/**
+ * One guest demo and when it ends (0016_guest_demo.sql, ADR 0023), by the made-up address of its
+ * user. Written before the user (auth/guests.ts), so a row can exist without one. Belongs to the
+ * install, like the sign-in tables.
+ */
+export interface GuestTable {
+  email: string;
+  created_at: CreatedAt;
+  expires_at: Timestamp;
 }
 
 // ------------------------------------------------------------------ invited users (0006_invited_users.sql)
@@ -716,12 +730,63 @@ export interface OAuthStateTable {
   updated_at: UpdatedAt;
 }
 
+// ------------------------------------------------------------------ the guest demo (0016_guest_demo.sql, ADR 0023)
+
+/** A post the pretend platform holds (connectors/sandbox/db-store.ts). Not Cloudy's record of it: the engine never reads this. */
+export interface SandboxPostTable {
+  id: Generated<string>;
+  workspace_id: string;
+  channel_id: string;
+  /** What the request may be repeated with: `key:<idempotency key>` or `rec:<record key>`. One post per channel and key. */
+  request_key: string | null;
+  /** The part it was sent for (`cc:<part id>`). */
+  part_key: string;
+  /** The delivery it was sent for, as the connector names it. */
+  post_key: string | null;
+  kind: WithDefault<'root' | 'reply' | 'comment'>;
+  parent_id: string | null;
+  body: string;
+  media_count: WithDefault<number>;
+  /** Native scheduling: when the platform shows it. */
+  publish_at: NullableTimestamp;
+  /** From when a lookup finds it (the read-after-write delay). */
+  visible_at: NullableTimestamp;
+  /** A prepared container is good until then. */
+  expires_at: NullableTimestamp;
+  /** NULL: a container that was prepared and not published yet. */
+  published_at: NullableTimestamp;
+  /** Taken back. */
+  removed_at: NullableTimestamp;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
+/** What Cloudy asked the pretend platform about one part of a delivery. */
+export interface SandboxPartTable {
+  id: Generated<string>;
+  workspace_id: string;
+  channel_id: string;
+  part_key: string;
+  post_key: string | null;
+  /** Requests to publish it. */
+  requests: WithDefault<number>;
+  /** Checks of what became of a request whose reply was lost. */
+  checks: WithDefault<number>;
+  /** "Wait" answers (429). */
+  waits: WithDefault<number>;
+  /** How many of the post's own list of faults were used. */
+  faults_used: WithDefault<number>;
+  created_at: CreatedAt;
+  updated_at: UpdatedAt;
+}
+
 export interface DB {
   user: UserTable;
   session: SessionTable;
   account: AccountTable;
   verification: VerificationTable;
   install_owner: InstallOwnerTable;
+  guest: GuestTable;
   invite: InviteTable;
   user_status: UserStatusTable;
   password_reset_link: PasswordResetLinkTable;
@@ -758,6 +823,8 @@ export interface DB {
   oauth_state: OAuthStateTable;
   queue_job: QueueJobTable;
   engine_wake: EngineWakeTable;
+  sandbox_post: SandboxPostTable;
+  sandbox_part: SandboxPartTable;
 }
 
 /**
@@ -791,6 +858,8 @@ export const TENANT_TABLES = [
   'clip_submission',
   'marketplace_session',
   'take_back',
+  'sandbox_post',
+  'sandbox_part',
 ] as const satisfies readonly (keyof DB)[];
 export type TenantTable = (typeof TENANT_TABLES)[number];
 
@@ -830,6 +899,8 @@ export const TENANT_WORKSPACE_KEYS: Readonly<Record<TenantTable, { readonly name
   clip_submission: { name: 'clip_submission_ws_id_uq', columns: 'workspace_id,id' },
   marketplace_session: { name: 'marketplace_session_ws_id_uq', columns: 'workspace_id,id' },
   take_back: { name: 'take_back_ws_id_uq', columns: 'workspace_id,id' },
+  sandbox_post: { name: 'sandbox_post_ws_id_uq', columns: 'workspace_id,id' },
+  sandbox_part: { name: 'sandbox_part_ws_id_uq', columns: 'workspace_id,id' },
 };
 
 /** One foreign key of the schema: its name, the child table and columns, the parent table and columns, and ON DELETE. */
@@ -904,6 +975,11 @@ export const SCHEMA_FOREIGN_KEYS: readonly SchemaForeignKey[] = [
   ['queue_job_workspace_fk', 'queue_job', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['rendition_asset_fk', 'rendition', 'workspace_id,asset_id', 'asset', 'workspace_id,id', 'CASCADE'],
   ['rendition_workspace_fk', 'rendition', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['sandbox_part_channel_fk', 'sandbox_part', 'workspace_id,channel_id', 'channel', 'workspace_id,id', 'CASCADE'],
+  ['sandbox_part_workspace_fk', 'sandbox_part', 'workspace_id', 'workspace', 'id', 'CASCADE'],
+  ['sandbox_post_channel_fk', 'sandbox_post', 'workspace_id,channel_id', 'channel', 'workspace_id,id', 'CASCADE'],
+  ['sandbox_post_parent_fk', 'sandbox_post', 'workspace_id,parent_id', 'sandbox_post', 'workspace_id,id', 'CASCADE'],
+  ['sandbox_post_workspace_fk', 'sandbox_post', 'workspace_id', 'workspace', 'id', 'CASCADE'],
   ['session_user_fk', 'session', 'userId', 'user', 'id', 'CASCADE'],
   ['take_back_delivery_fk', 'take_back', 'workspace_id,delivery_id', 'delivery', 'workspace_id,id', 'CASCADE'],
   ['take_back_part_fk', 'take_back', 'workspace_id,part_id', 'part', 'workspace_id,id', 'CASCADE'],

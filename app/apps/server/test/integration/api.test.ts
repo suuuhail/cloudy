@@ -27,7 +27,7 @@ describe('API skeleton', () => {
     expect(health.status).toBe(200);
     expect(await health.json()).toMatchObject({ status: 'ok' });
     const install = await ta.app.request('/api/install');
-    expect(await install.json()).toEqual({ hasOwner: false, sandboxEnabled: true, setupKeyRequired: false });
+    expect(await install.json()).toEqual({ hasOwner: false, sandboxEnabled: true, setupKeyRequired: false, guestLogin: false });
   });
 
   it('requires a session for /api/me', async () => {
@@ -122,7 +122,8 @@ describe('API skeleton', () => {
   });
 
   it('mounts every first-run.md §8 endpoint (no 501 stubs left)', async () => {
-    const routed = Object.values(endpoints).filter((e) => !['/api/health', '/api/healthz', '/api/install'].includes(e.path));
+    // Deleting a post exists for guests of the demo only (ADR 0023 §5; guest-access.test.ts tries it as both).
+    const routed = Object.values(endpoints).filter((e) => !['/api/health', '/api/healthz', '/api/install'].includes(e.path) && e !== endpoints.deletePiece);
     expect(routed.length).toBeGreaterThan(15);
     const isUnrouted = async (res: Response) => {
       if (res.status === 501) return true;

@@ -12,7 +12,8 @@
  * PUT    /api/users/:id/campaign-tools body userCampaignToolsBodySchema -> 204 (ADR 0012: the Campaigns section)
  * DELETE /api/users/:id                -> 204; 409 while one of the user's posts is being sent or checked
  *
- * The owner's own account cannot be disabled, deleted or capped here (409). Nothing here shows
+ * The owner's own account cannot be disabled, deleted or capped here (409). A guest of the demo is
+ * not a user of this page: not listed, and 404 for every action (ADR 0023). Nothing here shows
  * another user's posts, channels or media: only counts and sizes.
  */
 import { Hono, type Context } from 'hono';
@@ -57,7 +58,7 @@ export function userRoutes(deps: AppDeps): Hono<AppEnv> {
   /** The user the owner acts on: 404 when there is none; 409 when it is the owner and `notOwner` is asked. */
   async function target(c: Context<AppEnv>, opts: { notOwner?: string } = {}): Promise<string> {
     const id = userIdParam(c);
-    const user = await deps.dbs.app.selectFrom('user').select('id').where('id', '=', id).executeTakeFirst();
+    const user = await deps.dbs.app.selectFrom('user').select('id').where('id', '=', id).where('isAnonymous', '=', false).executeTakeFirst();
     if (!user) throw problems.notFound('User');
     if (opts.notOwner && id === (await installOwnerId(deps.dbs.app))) throw problems.conflict(opts.notOwner, { code: 'owner_account' });
     return id;

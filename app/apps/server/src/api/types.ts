@@ -4,14 +4,14 @@
  * Route files export `xxxRoutes(deps: AppDeps): Hono<AppEnv>` and use full paths (`/api/...`).
  * Authenticated routes (everything under /api except /api/auth/*, /api/health, /api/healthz,
  * /api/install, /api/password-reset) run after `requireSessionOrKey`, which sets `user`,
- * `workspaceId`, `role`, `isOwner` and `apiKey`.
+ * `workspaceId`, `role`, `isOwner`, `apiKey` and `guest`.
  */
 import type { ApiKeyScope, ConnectorId, MemberRole } from '@cloudclipp/shared';
 import type { Auth } from '../auth/index';
 import type { Config } from '../config/index';
 import type { Connector } from '../connectors/sdk';
 import type { HttpClient } from '../connectors/http';
-import type { SandboxPlatform } from '../connectors/sandbox/platform';
+import type { Sandbox } from '../connectors/sandbox/platform';
 import type { Databases } from '../db/index';
 import type { Logger } from '../log';
 import type { MediaService } from '../media/index';
@@ -44,6 +44,8 @@ export type AppEnv = {
      * request runs as the key's user, in their workspace, with `isOwner` false.
      */
     apiKey: { id: string; scopes: readonly ApiKeyScope[] } | null;
+    /** Set for a guest of the demo (ADR 0023), who may use only what the endpoint table marks `guest`. */
+    guest: { endsAt: Date } | null;
   };
 };
 
@@ -57,8 +59,11 @@ export interface AppDeps {
   /** Outbound HTTP for connectors (connect flows, checks). */
   http: HttpClient;
   connectors: Readonly<Record<ConnectorId, Connector>>;
-  /** The in-process fake platform when ENABLE_SANDBOX (mounted at /sandbox-platform). */
-  sandbox?: SandboxPlatform;
+  /**
+   * This program's copy of the fake platform when ENABLE_SANDBOX: the Sandbox feed reads it. The
+   * connector reaches it through `http`, never over the network (ADR 0023 §7).
+   */
+  sandbox?: Sandbox;
   now: () => Date;
   /** Serve apps/web/dist at / (npm start). */
   serveWeb?: boolean;

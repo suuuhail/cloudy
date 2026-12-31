@@ -14,7 +14,7 @@
  * writes names the workspaces of those events.
  */
 import type { Kysely } from 'kysely';
-import type { NotificationLevel } from '@cloudclipp/shared';
+import { SANDBOX_PERMALINK, type NotificationLevel } from '@cloudclipp/shared';
 import { acrossWorkspaces, dbNow, retryOnDeadlock, type Trx } from '../db/index';
 import type { DB, EventRow, JsonObject, JsonValue } from '../db/types';
 import type { Logger } from '../log';
@@ -42,8 +42,10 @@ export function describeEvent(event: Pick<EventRow, 'type' | 'payload'>, ctx: { 
   const on = ctx.channelName ? ` on ${ctx.channelName}` : '';
   const reason = str(p, 'reason') ?? '';
   switch (event.type) {
-    case 'delivery.published':
-      return { title: `Published${on}`, body: str(p, 'permalink') ?? 'Your post is live.', level: 'success' };
+    case 'delivery.published': {
+      const permalink = str(p, 'permalink');
+      return { title: `Published${on}`, body: permalink?.startsWith(SANDBOX_PERMALINK) ? 'It is in the Sandbox feed.' : (permalink ?? 'Your post is live.'), level: 'success' };
+    }
     case 'delivery.partially_published':
       return { title: `Partly published${on}`, body: reason || 'Some parts are live; resume or stop from the delivery page.', level: 'warning' };
     case 'delivery.failed':
